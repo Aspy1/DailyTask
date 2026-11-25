@@ -43,6 +43,45 @@ CARD_MIN_HEIGHT = 135
 logger = logging.getLogger(__name__)
 
 
+def _visible_habit_entries(dm) -> list[tuple[str, dict, bool, bool, str]]:
+    """今天该显示的习惯：`(id, habit, active, done, 内容签名)`（复盘 278）。"""
+    entries: list[tuple[str, dict, bool, bool, str]] = []
+    for habit in dm.habits.habits:
+        active = dm.habits.is_active_today(habit["id"])
+        done = dm.habits.is_done_today(habit["id"])
+        if not active and not done:
+            continue
+        entries.append((habit["id"], habit, active, done,
+                        f"{habit!r}|{active}|{done}"))
+    return entries
+
+
+def _make_habit_card(panel, habit: dict, active: bool, done: bool) -> "_HabitCard":
+    """建卡并接线（只在新卡/内容变化时调用）。"""
+    card = _HabitCard(habit, active, done)
+    card.toggled.connect(panel._toggle_habit)
+    card.edit_requested.connect(panel._edit_habit)
+    card.postpone_clicked.connect(panel._postpone_habit)
+    card.skip_clicked.connect(panel._skip_habit)
+    card.setParent(panel._grid)
+    card.show()
+    return card
+
+
+def _drop_card(card) -> None:
+    """从网格摘掉一张卡（延迟销毁）。"""
+    card.hide()
+    card.setParent(None)
+    card.deleteLater()
+
+
+def _drop_stale_cards(old_cards: dict, new_cards: dict) -> None:
+    """删掉本次不再显示的卡片。"""
+    for hid, (card, _sig) in old_cards.items():
+        if hid not in new_cards:
+            _drop_card(card)
+
+
 class _HabitCard(Card):
     """Warm-paper card."""
     toggled = Signal(str)
@@ -321,30 +360,38 @@ class HabitPanel(QWidget):
                 child.deleteLater()
 
     def _refresh(self) -> None:
-        self._clear_grid()
-        visible_count = 0
-        for h in self._dm.habits.habits:
-            active = self._dm.habits.is_active_today(h["id"])
-            # Only show cards that are either active today or already done today
-            done = self._dm.habits.is_done_today(h["id"])
-            if not active and not done:
+        # 差量刷新（复盘 278）：按 habit 内容 + 今日状态的签名复用卡片，
+        # 只增删/替换变化的卡片，滚动位置与未变化卡片的状态都不动。
+        old_cards: dict[str, tuple[_HabitCard, str]] = getattr(self, "_cards", {})
+        new_cards: dict[str, tuple[_HabitCard, str]] = {}
+        for hid, habit, active, done, sig in _visible_habit_entries(self._dm):
+            card, old_sig = old_cards.get(hid, (None, ""))
+            if card is not None and old_sig == sig:
+                new_cards[hid] = (card, sig)
                 continue
-            visible_count += 1
-            card = _HabitCard(h, active, done)
-            card.toggled.connect(self._toggle_habit)
-            card.edit_requested.connect(self._edit_habit)
-            card.postpone_clicked.connect(self._postpone_habit)
-            card.skip_clicked.connect(self._skip_habit)
-            card.setParent(self._grid)
-            card.show()
-        if visible_count == 0:
+            if card is not None:                       # 内容变了：只换这一张
+                _drop_card(card)
+            new_cards[hid] = (_make_habit_card(self, habit, active, done), sig)
+
+        _drop_stale_cards(old_cards, new_cards)
+        self._cards = new_cards
+        # `raise_()` 会重排 children 顺序 → 按数据顺序摆好（FlowGrid 按 children 排布）
+        for card, _sig in new_cards.values():
+            card.raise_()
+
+        if not new_cards:
             # 空态：今天没有要做的日常（习惯不在今天 / 都已打卡）—— 不给提示的话整页空白，
             # 用户会以为面板坏了（2026-10-16 全量验收发现）
             self._add_empty_hint()
+        elif getattr(self, "_empty_hint", None) is not None:
+            self._empty_hint.deleteLater()
+            self._empty_hint = None
         self._grid._layout_children()
         self._grid.update()
 
     def _add_empty_hint(self) -> None:
+        if getattr(self, "_empty_hint", None) is not None:
+            return
         c = get_colors()
         hint = QLabel(tr("panel.habit.empty_today"))
         hint.setWordWrap(True)
@@ -353,6 +400,7 @@ class HabitPanel(QWidget):
             f" background: transparent;")
         hint.setParent(self._grid)
         hint.show()
+        self._empty_hint = hint
 
     def refresh_theme(self) -> None:
         # Rebuild grid and fab style according to new theme

@@ -815,3 +815,71 @@ def test_expense_refresh_updates_only_changed_row(qapp) -> None:
     assert panel._table.item(0, 0) is first
     assert panel._table.item(1, 0) is second
     assert panel._table.item(1, 3).text() == "地铁（涨价）"
+
+
+# ── 278: 习惯页每次刷新都重建全部卡片 ────────────────────────────────────
+
+def _fake_habit_panel(habits: list[dict]):
+    from PySide6.QtWidgets import QWidget
+
+    from src.ui.panels import habit_panel as hp
+    from src.ui.widgets.flow_grid import FlowGrid
+
+    class FakeHabits:
+        def __init__(self) -> None:
+            self.habits = habits
+
+        @staticmethod
+        def is_active_today(hid: str) -> bool:
+            return next(h["active"] for h in habits if h["id"] == hid)
+
+        @staticmethod
+        def is_done_today(hid: str) -> bool:
+            return next(h["done"] for h in habits if h["id"] == hid)
+
+    panel = QWidget()
+    panel._grid = FlowGrid()
+    panel._dm = type("DM", (), {"habits": FakeHabits()})()
+    panel._toggle_habit = lambda hid: None
+    panel._edit_habit = lambda hid: None
+    panel._postpone_habit = lambda hid: None
+    panel._skip_habit = lambda hid: None
+    panel._add_empty_hint = lambda: hp.HabitPanel._add_empty_hint(panel)
+    return hp.HabitPanel, panel
+
+
+def test_habit_refresh_reuses_unchanged_cards(qapp) -> None:
+    habits = [
+        {"id": "h1", "name": "A", "schedule": {"type": "daily"}, "streak": 1,
+         "active": True, "done": False},
+        {"id": "h2", "name": "B", "schedule": {"type": "daily"}, "streak": 2,
+         "active": True, "done": False},
+    ]
+    HabitPanel, panel = _fake_habit_panel(habits)
+    HabitPanel._refresh(panel)
+    first = {hid: card for hid, (card, _sig) in panel._cards.items()}
+
+    HabitPanel._refresh(panel)                        # 数据没变
+    assert panel._cards["h1"][0] is first["h1"]
+    assert panel._cards["h2"][0] is first["h2"]
+
+    habits[1]["streak"] = 3                           # 只改第二张的显示内容
+    HabitPanel._refresh(panel)
+    assert panel._cards["h1"][0] is first["h1"], "未变化卡片应复用"
+    assert panel._cards["h2"][0] is not first["h2"], "变化卡片应替换"
+    assert list(panel._cards) == ["h1", "h2"], "顺序应与数据一致"
+
+
+def test_habit_refresh_drops_card_and_keeps_single_empty_hint(qapp) -> None:
+    habits = [{"id": "h1", "name": "A", "schedule": {"type": "daily"},
+               "streak": 0, "active": True, "done": False}]
+    HabitPanel, panel = _fake_habit_panel(habits)
+    HabitPanel._refresh(panel)
+    assert "h1" in panel._cards
+
+    habits[0]["active"] = False                       # 今天不该显示
+    HabitPanel._refresh(panel)
+    assert panel._cards == {}
+    hint = panel._empty_hint
+    HabitPanel._refresh(panel)                        # 再刷一次不应重复加提示
+    assert panel._empty_hint is hint
