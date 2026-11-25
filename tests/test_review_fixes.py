@@ -306,3 +306,70 @@ def test_pomodoro_format_clamps_negative(qapp) -> None:
     assert w._format(-1) == "00:00"
     assert w._format(-61) == "00:00"
     assert w._format(1500) == "25:00"
+
+
+# ── 23: 跨天清理用墙上时钟，0:00-1:00 与 DDL 去重键口径不一致 ──────────────
+
+
+def test_reminder_reset_uses_logical_day() -> None:
+    from datetime import datetime
+
+    from src.services.reminder_service import ReminderService
+
+    svc = ReminderService.__new__(ReminderService)
+    svc._notified_date = "2026-11-25"
+    svc._notified_today = {"k"}
+    for name in ("_meal_sent", "_attendance_sent", "_ddl_emailed", "_ddl_mailed",
+                 "_custom_reminded"):
+        setattr(svc, name, {"x"})
+    svc._ddl_last_notified = {}
+
+    # 00:30 仍属“逻辑日 11-25” → 不该清
+    svc._reset_notified_if_new_day(datetime(2026, 11, 26, 0, 30))
+    assert svc._notified_date == "2026-11-25"
+    assert svc._notified_today == {"k"}, "逻辑日没变，不该清空"
+
+    # 01:00 进入新逻辑日 → 清空
+    svc._reset_notified_if_new_day(datetime(2026, 11, 26, 1, 0))
+    assert svc._notified_date == "2026-11-26"
+    assert svc._notified_today == set()
+
+
+# ── 230: 点已激活导航项仍发信号，上层白刷一遍 ─────────────────────────────
+
+
+def test_sidebar_click_current_nav_does_not_emit() -> None:
+    from src.ui.components.sidebar import Sidebar
+
+    emitted: list[str] = []
+    calls: list[str] = []
+
+    class Fake:
+        _current_nav = "tasks"
+        nav_changed = type("S", (), {"emit": staticmethod(emitted.append)})()
+        @staticmethod
+        def set_active(k):
+            calls.append(k)
+
+    Sidebar._on_nav_clicked(Fake(), "tasks")
+    assert emitted == [] and calls == [], "同一项：既不重设也不发信号"
+    Sidebar._on_nav_clicked(Fake(), "exams")
+    assert emitted == ["exams"] and calls == ["exams"]
+
+
+# ── 213: 「更多 → 退出」只隐藏窗口，跳过 App.quit 的清理 ───────────────────
+
+
+def test_more_menu_quit_goes_through_application(monkeypatch) -> None:
+    from src.ui import main_window as mw
+
+    class FakeApp:
+        def __init__(self) -> None:
+            self.quit_calls = 0
+        def quit(self) -> None:
+            self.quit_calls += 1
+
+    fake = FakeApp()
+    monkeypatch.setattr(mw.QApplication, "instance", staticmethod(lambda: fake))
+    mw.MainWindow._quit_from_menu(object())
+    assert fake.quit_calls == 1

@@ -367,7 +367,9 @@ class ReminderService(QObject):
         self._notify("喝水 & 起身", "该喝口水、起来动一动了 💧")
 
     def _reset_notified_if_new_day(self, now: datetime) -> None:
-        today_str = now.strftime("%Y-%m-%d")
+        # 用**逻辑日**（0:00–1:00 算前一天），与 DDL/考试/邮件去重键同一口径；
+        # 墙上时钟会让这 1 小时内“集合已清空、键还是昨天”，从而重复发信（复盘 23）。
+        today_str = schedule_date(now).isoformat()
         if today_str != self._notified_date:
             self._notified_today.clear()
             self._meal_sent.clear()      # 新的日期前缀本来就不会命中，这里顺手防无限增长

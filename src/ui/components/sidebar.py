@@ -248,6 +248,10 @@ class Sidebar(QWidget):
 
 
     def _on_nav_clicked(self, key: str) -> None:
+        # 点已激活的项：`set_active` 本来就会早退，信号若照发，上层会白刷一遍页面
+        # （10k 作业下约 9 ms，用户看不到变化）——复盘 230。
+        if key == self._current_nav:
+            return
         self.set_active(key)
         self.nav_changed.emit(key)
 

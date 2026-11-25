@@ -193,13 +193,22 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda checked, m=mode: self._switch_theme(m))
         menu.addMenu(theme_menu)
 
-        add_action(menu, tr("tray.exit"), lambda checked=False: self.close())
+        # 必须走应用级退出：`self.close()` 只会隐藏窗口（`setQuitOnLastWindowClosed(False)`），
+        # 跳过 `App.quit()` 的 flush/reminder/tray 清理——与托盘“退出”行为不一致（复盘 213）。
+        add_action(menu, tr("tray.exit"),
+                   lambda checked=False: self._quit_from_menu())
 
         anchor = self._sidebar.nav_item("more")
         if anchor is not None:
             show_below(menu, anchor)
         else:
             show_at_cursor(menu)
+
+    def _quit_from_menu(self) -> None:
+        """走 `QApplication.quit()`：App 重写了它，清理逻辑才会跑（复盘 213）。"""
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _switch_theme(self, mode: str) -> None:
         from src.ui.styles.theme import switch_theme
