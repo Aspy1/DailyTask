@@ -78,6 +78,24 @@ def paint_focus_ring(painter: QPainter, rect, radius: float) -> None:
     painter.drawRoundedRect(rect, radius, radius)
 
 
+def _state_fill(bg: dict, widget, fallback: QColor) -> QColor:
+    """按控件状态挑底色：disabled/pressed/checked/hover → normal → 透明。
+
+    只有 hover/disabled 等状态色、没有 `normal` 时也要能画（复盘 380：旧实现 KeyError 崩）。
+    """
+    if not widget.isEnabled():
+        keys = ("disabled", "normal")
+    elif widget.isDown():
+        keys = ("pressed", "hover", "normal")
+    elif widget.isChecked():
+        keys = ("checked", "hover", "normal")
+    elif widget.underMouse():
+        keys = ("hover", "normal")
+    else:
+        keys = ("normal",)
+    return next((bg[k] for k in keys if bg.get(k)), fallback)
+
+
 class RoundedButton(QPushButton):
     """带自绘抗锯齿圆角的按钮（会自动接管 QSS 里的背景/描边/圆角）。"""
 
@@ -154,16 +172,7 @@ class RoundedButton(QPushButton):
         self._absorb_qss()
         if self._bg:
             c = get_colors()
-            if not self.isEnabled():
-                fill = self._bg.get("disabled", self._bg.get("normal", QColor(0, 0, 0, 0)))
-            elif self.isDown():
-                fill = self._bg.get("pressed", self._bg.get("hover", self._bg["normal"]))
-            elif self.isChecked():
-                fill = self._bg.get("checked", self._bg.get("hover", self._bg["normal"]))
-            elif self.underMouse():
-                fill = self._bg.get("hover", self._bg["normal"])
-            else:
-                fill = self._bg["normal"]
+            fill = _state_fill(self._bg, self, QColor(0, 0, 0, 0))
             if fill.alpha() > 0:
                 painter = QPainter(self)
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)

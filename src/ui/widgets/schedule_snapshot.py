@@ -9,6 +9,7 @@
 
 from datetime import date, timedelta
 
+from src.i18n import tr
 from src.models.course import PERIOD_TIMES
 
 DAY_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -37,8 +38,12 @@ def build_snapshot(dm, target: date, days: int = 1) -> str:
 def ddl_lines(dm) -> list[str]:
     """全局 DDL（各天共用）。"""
     pending = dm.tasks.pending
-    out = [f"--- DDL/截止日期 (共{len(pending)}项, 不可移动的红线) ---"]
-    for t in pending:
+    total = len(pending)
+    # 快照是喂给人和 AI 的：全部列出会让上下文爆掉（复盘 396）。按截止时间取最近 20 条。
+    shown = sorted(pending, key=lambda t: t.get("due_date", "") or "9999")[:20]
+    note = tr("widget.schedule.snapshot_ddl_truncated", shown=len(shown)) if total > len(shown) else ""
+    out = [tr("widget.schedule.ddl_heading", total=total, note=note)]
+    for t in shown:
         due = t.get("due_date", "")[:16].replace("T", " ") if t.get("due_date") else "无截止"
         course = t.get("course_name", "") or ""
         c_str = f" [{course}]" if course else ""

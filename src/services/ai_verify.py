@@ -260,8 +260,20 @@ def _task_field_problems(args: dict, task: dict) -> list[str]:
 
 
 def _same_moment(want: str, got: str | None) -> bool:
-    """日期/时间串比较：缺秒的 `…T09:30` 与 `…T09:30:00` 算同一个时刻。"""
-    return str(got or "").startswith(str(want))
+    """日期/时间串比较：缺秒的 `…T09:30` 与 `…T09:30:00` 算同一个时刻。
+
+    ⚠ 必须是**边界前缀**：旧实现 `got.startswith(want)` 让 `want="2026-11-2"`
+    也能匹配 `"2026-11-24T09:30"`（复盘 565 实测误判通过）。
+    """
+    w = str(want or "")
+    g = str(got or "")
+    if not w or not g:
+        return False
+    if g == w:
+        return True
+    if not g.startswith(w):
+        return False
+    return g[len(w)] in ("T", " ", ":")
 
 
 def _check_complete_task(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
@@ -590,7 +602,10 @@ def _observe_set_locations(args: dict, data_dir: Path) -> dict:
 
 
 def _check_set_locations(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
-    want = [v.strip() for v in str(args.get("values", "")).split(",") if v.strip()]
+    from src.models.inventory import InventoryModel
+
+    raw = [v for v in str(args.get("values", "")).split(",")]
+    want = InventoryModel.normalize_locations(raw)   # 与写入端同一套规则（复盘 595）
     got = _read(data_dir, "inventory.json").get("locations") or []
     if got == want:
         return VERIFIED, f"位置清单已设为 {len(got)} 项"

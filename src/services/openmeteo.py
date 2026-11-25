@@ -129,4 +129,9 @@ def fetch_text_for_ai(lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON,
     except (OSError, ValueError, KeyError, TypeError) as e:
         logger.debug("Open-Meteo 请求失败", exc_info=True)
         return f"  天气信息暂不可用 ({e})"
-    return format_for_ai(data, days=days)
+    try:
+        return format_for_ai(data, days=days)
+    except (ValueError, KeyError, TypeError) as e:
+        # 数据异常（例如 hourly.time 里不是时间）也不能冒到提示词拼装（复盘 1819）
+        logger.warning("Open-Meteo 数据无法格式化", exc_info=True)
+        return f"  天气信息暂不可用 ({e})"

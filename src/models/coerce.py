@@ -9,6 +9,12 @@ from datetime import date
 
 def as_int(value: object) -> int | None:
     """宽松取整：`"5"` / `5.0` → 5；`None` / `"x"` → None。"""
+    if isinstance(value, bool):
+        return None                  # True/False 不是数字（避免 int(True)=1）
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value == int(value) else None
     try:
         return int(str(value).strip())
     except (TypeError, ValueError):

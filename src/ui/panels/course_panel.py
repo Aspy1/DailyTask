@@ -234,7 +234,11 @@ class CoursePanel(QWidget):
         )
         if ok and new_name.strip():
             self._dm.courses.update_course(course_id, {"name": new_name.strip()})
-            self._dm.courses.save()
+            if not self._dm.courses.save():
+                self._dm.courses.update_course(course_id, {"name": old_name})   # 回滚（复盘 265）
+                QMessageBox.warning(self, tr("common.save_failed_title"),
+                                    tr("common.msg_save_failed"))
+                return
             self._dm.data_changed.emit("update_course")
             self._refresh()
 

@@ -274,7 +274,9 @@ class ScheduleView(QWidget):
         return slot_for_minutes(now.hour * 60 + now.minute)
 
     def _build_slot_data(self, courses: list, plans: list, habits: list) -> dict[int, list[dict]]:
-        slot_data: dict[int, list[dict]] = {i: [] for i in range(1, 7)}
+        # 按学校实际节数建桶：校验允许到 12 节，写死 6 会让 7–12 节的课直接消失（复盘 657）
+        period_count = self._dm.courses.get_period_count()
+        slot_data: dict[int, list[dict]] = {i: [] for i in range(1, period_count + 1)}
         courses, plans, habits = ([x for x in xs if visible(self._category_filter.value, kind, x)]
                                   for xs, kind in ((courses, "course"), (plans, "plan"), (habits, "habit")))
 
