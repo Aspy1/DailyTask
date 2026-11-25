@@ -208,3 +208,54 @@ def test_describe_schedule_reuses_weekly_text(qapp) -> None:
 
     text = _describe_schedule({"type": "weekly", "days": [2, "x", 9]})
     assert "二" in text and "一" not in text
+
+
+# ── 307: 金额 :g 超过 6 位有效数字会变科学计数法 ──────────────────────────
+
+
+def test_billing_text_avoids_scientific_notation() -> None:
+    from src.ui.panels.inventory_text import billing_text
+
+    item = {"id": "i1", "name": "网盘", "billing_type": "monthly",
+            "amount": 1234567.89, "due_day": 5, "installments": 0,
+            "paid_count": 0, "billing_active": True}
+    text = billing_text(item)
+    assert "e+" not in text.lower() and "E" not in text, text
+    assert "1,234,567.89" in text or "1234567.89" in text
+
+
+# ── 342/345/348/350: settings.save() 失败照样弹“已保存” ──────────────────
+
+
+def test_settings_save_failure_does_not_claim_saved(qapp, monkeypatch) -> None:
+    from src.ui.panels import settings_panel as sp
+
+    class FakeSettings:
+        file_path = Path("x/settings.ini")
+
+        def set(self, *a) -> None:
+            pass
+
+        def save(self) -> bool:
+            return False
+
+    panel = sp.SettingsPanel.__new__(sp.SettingsPanel)
+    panel._settings = FakeSettings()
+    warned: list[tuple] = []
+    informed: list[tuple] = []
+    monkeypatch.setattr(sp.QMessageBox, "warning", staticmethod(lambda *a, **k: warned.append(a)))
+    monkeypatch.setattr(sp.QMessageBox, "information", staticmethod(lambda *a, **k: informed.append(a)))
+    assert panel._save_settings_or_warn() is False
+    assert warned and not informed
+
+
+def test_all_four_settings_saves_use_guard() -> None:
+    import inspect
+
+    from src.ui.panels.settings_panel import SettingsPanel
+
+    for name in ("_save_general_settings", "_save_email_settings",
+                 "_save_weather_settings", "_save_balance_settings"):
+        src = inspect.getsource(getattr(SettingsPanel, name))
+        assert "_save_settings_or_warn()" in src, f"{name} 必须走统一保存守卫"
+        assert "self._settings.save()" not in src

@@ -318,12 +318,25 @@ class SettingsPanel(QWidget):
         self._email_test_worker.finished.connect(self._email_test_worker.deleteLater)
         self._email_test_worker.start()
 
+    def _save_settings_or_warn(self) -> bool:
+        """设置落盘；失败时提示并返回 False（调用方据此**不弹“已保存”**）。
+
+        此前四处 `settings.save()` 的返回值都被丢弃，磁盘写失败也照样弹成功
+        （复盘 342/345/348/350）。
+        """
+        if self._settings.save():
+            return True
+        QMessageBox.warning(self, tr("common.save_failed_title"),
+                            tr("common.msg_save_failed"))
+        return False
+
     def _save_email_settings(self) -> None:
         self._settings.set("Email", "smtp_host", self._smtp_host.text().strip())
         self._settings.set("Email", "smtp_port", self._smtp_port.text().strip())
         self._settings.set("Email", "smtp_user", self._smtp_user.text().strip())
         self._settings.set("Email", "smtp_pass", self._smtp_pass.text().strip())
-        self._settings.save()
+        if not self._save_settings_or_warn():
+            return
         QMessageBox.information(self, tr("panel.settings.dialog_title"), tr("panel.settings.msg_email_saved"))
 
     def _build_weather_card(self) -> QFrame:
@@ -432,7 +445,8 @@ class SettingsPanel(QWidget):
             except ValueError:
                 raw = default
             setattr(self._settings, attr, raw)
-        self._settings.save()
+        if not self._save_settings_or_warn():
+            return
         self._update_weather_stats()
         QMessageBox.information(self, tr("panel.settings.dialog_title"), tr("panel.settings.msg_weather_saved"))
 
@@ -653,7 +667,8 @@ class SettingsPanel(QWidget):
             self._settings.set("Balance", f"{key}_enabled", str(w["enabled"].isChecked()).lower())
             self._settings.set("Balance", f"{key}_balance", w["balance"].text().strip())
             self._settings.set("Balance", f"{key}_threshold", w["threshold"].text().strip())
-        self._settings.save()
+        if not self._save_settings_or_warn():
+            return
         QMessageBox.information(self, tr("panel.settings.dialog_title"), tr("panel.settings.msg_balance_saved"))
 
 
@@ -666,7 +681,8 @@ class SettingsPanel(QWidget):
         self._settings.set("General", "animations_enabled",
                            str(self._animations.isChecked()).lower())
         animations.set_enabled(self._animations.isChecked())
-        self._settings.save()
+        if not self._save_settings_or_warn():
+            return
         publish_reminder_preference(self._settings.file_path.parent, self._reminder.isChecked())
         from src.app import set_autostart
         set_autostart(self._auto_start.isChecked())

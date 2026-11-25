@@ -44,7 +44,9 @@ def billing_text(it: dict) -> str:
     """
     if not is_billing(it):
         return ""
-    amount = f"{monthly_amount(it):g}"
+    # `:g` 只有 6 位有效数字，1234567 会显示成 1.23457e+06（复盘 307）；
+    # 金额最多两位小数，按定点显示并去掉多余的 0。
+    amount = f"{monthly_amount(it):,.2f}".rstrip("0").rstrip(".")
     day = due_day_of(it) or 0
     total = installments_of(it)
     if not is_active(it):
