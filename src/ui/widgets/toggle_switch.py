@@ -48,6 +48,10 @@ class ToggleSwitch(QWidget):
 
     def keyPressEvent(self, event) -> None:
         """Space / Enter 也能切（U7：不能只有鼠标路径）。"""
+        if event.isAutoRepeat():
+            # 按住不放会按系统重复率连续切换（2026-11-25 复盘 1928）；只认第一次。
+            event.accept()
+            return
         if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._toggle_by_user()
             event.accept()

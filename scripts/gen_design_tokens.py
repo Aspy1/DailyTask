@@ -139,7 +139,13 @@ def main() -> None:
     doc = _replace_between(doc, "motion", _motion_table(data))
 
     DOC_FILE.write_text(doc, encoding="utf-8", newline="")
-    print(f"updated {DOC_FILE.relative_to(ROOT)}")
+    # 文件可能被 `--out`/测试指到 ROOT 之外：写盘已经完成，这里再抛 ValueError
+    # 会让 CI 误判失败（2026-11-25 复盘 1877）。
+    try:
+        shown = DOC_FILE.relative_to(ROOT)
+    except ValueError:
+        shown = DOC_FILE
+    print(f"updated {shown}")
     print(f"  colors: {len(data['colors']['light'])} tokens (light) / {len(data['colors']['dark'])} (dark)")
     print(f"  surfaces: {len(data.get('surfaces', {}))} roles")
     print(f"  sizes : {len(data['sizes'])} tokens")

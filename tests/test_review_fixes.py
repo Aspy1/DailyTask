@@ -177,3 +177,64 @@ def test_balance_text_tolerates_non_numeric_balance(monkeypatch) -> None:
     monkeypatch.setattr(deepseek, "fetch_balance",
                         lambda key: {"balance_infos": [{"total_balance": "12.345"}]})
     assert deepseek.balance_text("sk-x") == "¥12.35"
+
+
+# ── 1984: tr 不兜 ValueError（模板格式说明写坏就崩界面） ─────────────────────
+
+
+def test_tr_tolerates_bad_format_spec(monkeypatch) -> None:
+    from src.i18n import loader
+
+    t = loader.I18nLoader()
+    t.load("zh-CN")
+    monkeypatch.setitem(t._strings, "__probe.bad__", "值 {n:!} 结束")
+    assert t.tr("__probe.bad__", n=1) == "值 {n:!} 结束"     # 原样返回，不抛
+    assert t.tr("__probe.bad__", a=1) == "值 {n:!} 结束"
+
+
+# ── 1928: 按住 Space 会按系统重复率连续切换 ────────────────────────────────
+
+
+def test_toggle_switch_ignores_auto_repeat(qapp) -> None:
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    from src.ui.widgets.toggle_switch import ToggleSwitch
+
+    sw = ToggleSwitch()
+    sw.setChecked(False)
+    ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier,
+                   " ", True)
+    sw.keyPressEvent(ev)
+    assert sw.isChecked() is False, "自动重复不该切换"
+    ev2 = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+    sw.keyPressEvent(ev2)
+    assert sw.isChecked() is True
+
+
+# ── 1877: gen_design_tokens 在 DOC_FILE 位于 ROOT 外时写盘后抛 ValueError ───
+
+
+def test_design_tokens_handles_outside_root(tmp_path, monkeypatch, capsys) -> None:
+    import json as _json
+    import shutil
+    import sys as _sys
+
+    _sys.path.insert(0, str(ROOT / "scripts"))
+    from scripts import gen_design_tokens as gen
+
+    tokens = ROOT / "design" / "tokens.json"
+    doc = ROOT / "design" / "DESIGN_TOKENS.md"
+    out = tmp_path / "tokens.md"
+    shutil.copy(doc, out)
+    monkeypatch.setattr(gen, "TOKENS_FILE", tokens)
+    monkeypatch.setattr(gen, "DOC_FILE", out)
+    assert out.read_text(encoding="utf-8") == doc.read_text(encoding="utf-8")
+
+    gen.main()                      # 不应抛 ValueError
+    printed = capsys.readouterr().out
+    assert "updated" in printed and str(out) in printed
+    repo_doc_before = doc.read_text(encoding="utf-8")
+    assert "<!-- TOKENS:colors:BEGIN -->" in out.read_text(encoding="utf-8")
+    assert _json.loads(tokens.read_text(encoding="utf-8"))     # 令牌文件未被改
+    assert doc.read_text(encoding="utf-8") == repo_doc_before, "仓库内文档不该被改"

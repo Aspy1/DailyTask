@@ -72,7 +72,9 @@ class I18nLoader:
         if fmt:
             try:
                 text = text.format(**fmt)
-            except (KeyError, IndexError):
+            except (KeyError, IndexError, ValueError):
+                # ValueError：模板里的格式说明写坏（例如 {n:!}）。tr 出现在槽函数与
+                # paintEvent 里，一条坏翻译不该让界面崩（2026-11-25 复盘 1984）。
                 logger.warning("i18n 占位符不匹配: %s（%s）", key, fmt)
         return text
 
