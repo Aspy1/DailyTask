@@ -1200,3 +1200,10 @@ execution`（`cc6a9e4`，2026-10-17）：`chat()` 不再把 `reasoning_content` 
 - 门禁：`compileall` / ruff / `check_ui_tokens --strict --check-px` / `check_quality --strict` /
   `pytest`（876 passed）全绿。
 
+## P25 复盘整改收尾（2026-11-26）
+
+- **日期口径**：用户裁定「按用途分」——日程/提醒用 `schedule_date()`，记账/历史用 `date.today()`
+  （规范见 `CODE_STANDARDS Q-A7`，已修 244/247/414）。
+- **输入框样式**：`theme.input_qss()` 为唯一外观来源，全局 QSS 只留字体/高度兜底（633 已修）。
+- **性能项**：逐项改增量刷新（275 考试卡、327 三态切换已完成）；其余按面板排队。
+- **415 计划归属**：接受现状（按课程名关联），记「取舍不改」。

@@ -1,7 +1,6 @@
 """Popup showing schedules + tasks for a specific course."""
 
 import logging
-from datetime import date
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.i18n.loader import tr
+from src.models.course import schedule_date
 from src.services.data_manager import DataManager
 from src.ui.styles.theme import LAYOUT, SIZE_BODY_S, SIZE_TITLE, font, get_colors
 from src.ui.widgets.rounded_button import RoundedButton
@@ -28,7 +28,7 @@ class CourseDetailDialog(QDialog):
         super().__init__(parent)
         self._dm = dm
         self._course_name = course_name
-        self._today = date.today().isoformat()
+        self._today = schedule_date().isoformat()
 
         c = get_colors()
         self.setWindowTitle(tr("dialog.course.window_title", name=course_name))

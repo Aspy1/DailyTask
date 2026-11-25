@@ -500,8 +500,7 @@ QListWidget::item:hover {{ background-color: {t["bg_hover"]}; }}
 /* ── Inputs ──────────────────────────────── */
 QTextEdit, QPlainTextEdit {{ background-color: {t["input_bg"]}; color: {t["fg_primary"]}; border: 1px solid {t["border"]}; border-radius: 4px; padding: 8px 12px; font-size: {SIZE_BODY}px; selection-background-color: {t["selection_bg"]}; selection-color: {t["fg_primary"]}; }}
 QTextEdit:focus, QPlainTextEdit:focus {{ border-color: {t["focus_ring"]}; }}
-QLineEdit {{ background-color: {t["input_bg"]}; color: {t["fg_primary"]}; border: 1px solid {t["border"]}; border-radius: {RADIUS["radius_md"]}px; padding: 0 10px; font-size: {SIZE_BODY_S}px; min-height: {FIELD_H}px; }}
-QLineEdit:focus {{ border-color: {t["focus_ring"]}; }}
+QLineEdit {{ background: transparent; color: {t["fg_primary"]}; border: none; padding: 0 10px; font-size: {SIZE_BODY_S}px; min-height: {FIELD_H}px; }}
 
 /* ── Scroll bars ─────────────────────────── */
 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 4px 0; }}
@@ -621,9 +620,11 @@ def btn_ghost_qss() -> str:
 
 
 def input_qss() -> str:
-    """**唯一**的输入框样式（Q-H18）。各面板不要自己再写一份。
+    """**唯一**的输入框外观（Q-H18）：透明无边框 + 统一高度/字号。
 
-    统一半径 / 高度 / 字号 / 边框；`:focus` 用强调色。
+    ⚠ 外框（圆角/描边/聚焦色）由 `RoundedLineEdit` 自绘（Q-H17 抗锯齿），
+    所以这里**不写** `border` / `border-radius`；全局 QSS 的 QLineEdit 规则
+    只保留字体与最小高度兜底（复盘 633）。
     """
     c = get_colors()
     return f"""
@@ -708,17 +709,6 @@ def dialog_qss() -> str:
             color: {c['fg_primary']};
             font-size: {SIZE_BODY_S}px;
             background: transparent;
-        }}
-        QLineEdit {{
-            background-color: {c['bg_input']};
-            border: 1px solid {c['border']};
-            border-radius: 4px;
-            padding: 8px 12px;
-            font-size: {SIZE_BODY_S}px;
-            color: {c['fg_primary']};
-        }}
-        QLineEdit:focus {{
-            border: 1px solid {c['focus_ring']};
         }}
         QListWidget {{
             background-color: {c['bg_input']};

@@ -9,7 +9,7 @@
 """
 
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import timedelta
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QFont
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.i18n.loader import tr
+from src.models.course import schedule_date
 from src.services.attachments import human_size
 from src.ui.styles.theme import (
     CONTROLS,
@@ -102,7 +103,7 @@ def is_near_ddl(due_date, highlight: bool) -> bool:
     """是否按 DDL 临期（3 天内）高亮截止列（`due_date` 已由面板解析成 date/None）。"""
     if not highlight or due_date is None:
         return False
-    return due_date <= date.today() + timedelta(days=3)
+    return due_date <= schedule_date() + timedelta(days=3)
 
 
 def make_course_item(task: dict) -> QTableWidgetItem:

@@ -115,6 +115,14 @@ class RoutineCard(Card):
         row.addLayout(self._text_column(item), 1)
         row.addWidget(_DragHandle(self), 0, Qt.AlignmentFlag.AlignVCenter)
 
+    def set_status(self, status: str) -> None:
+        """原地更新三态（复盘 327）：勾选/跳过只需换一个框，不必重建整页卡片。"""
+        self._status = status
+        self._bg = "bg_surface" if status else "bg_card"
+        self._box.setText(_BOX_TEXT.get(status, ""))
+        self._box.setStyleSheet(self._box_qss())
+        self.update()
+
     def _text_column(self, item: dict) -> QVBoxLayout:
         c = get_colors()
         done = self._status == STATUS_DONE
@@ -190,6 +198,10 @@ class RoutineBoard(QWidget):
 
     def cards(self) -> list[RoutineCard]:
         return list(self._cards)
+
+    def card(self, rid: str) -> RoutineCard | None:
+        """按 id 找已挂载的卡片（原地更新用）。"""
+        return next((c for c in self._cards if c._rid == rid), None)
 
     def add_card(self, card: RoutineCard) -> None:
         self._layout.insertWidget(len(self._cards), card)
@@ -332,8 +344,18 @@ class RoutinePanel(QWidget):
         self._refresh()
 
     def _on_cycle(self, rid: str) -> None:
-        self._dm.routines.cycle_status(rid)
-        self._save_and_refresh()
+        status = self._dm.routines.cycle_status(rid)
+        if not self._dm.routines.save():
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            return
+        self._dm.data_changed.emit("routine")
+        card = self._board.card(rid)
+        if card is None:
+            self._refresh()              # 异常情况（卡片不在屏上）才重建
+            return
+        card.set_status(status)          # 只换一个框，不重建整页（复盘 327）
+        self._update_count()
 
     def _on_reorder(self, rid: str, index: int) -> None:
         if self._dm.routines.move(rid, index):

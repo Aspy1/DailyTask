@@ -480,3 +480,134 @@ def test_exam_panel_refresh_theme_reuses_cards(qapp) -> None:
 
     ep.ExamPanel.refresh_theme(panel)
     assert panel._card_layout.itemAt(0).widget() is card
+
+
+# ── 327: 三态切换重建整页卡片 ────────────────────────────────────────────
+
+def test_routine_card_set_status_updates_in_place(qapp) -> None:
+    from src.ui.panels.routine_panel import _BOX_TEXT, RoutineCard
+
+    card = RoutineCard({"id": "r1", "title": "背单词"}, "")
+    card.set_status("done")
+    assert card._bg == "bg_surface"
+    assert card._box.text() == _BOX_TEXT["done"]
+
+    card.set_status("")
+    assert card._bg == "bg_card"
+    assert card._box.text() == ""
+
+
+def test_routine_cycle_does_not_rebuild_board(qapp, monkeypatch) -> None:
+    from src.ui.panels import routine_panel as rp
+
+    updated: list[str] = []
+    emitted: list[str] = []
+
+    class FakeRoutines:
+        def cycle_status(self, rid: str) -> str:
+            return "done"
+
+        def save(self) -> bool:
+            return True
+
+    class FakeCard:
+        def set_status(self, status: str) -> None:
+            updated.append(status)
+
+    class FakeBoard:
+        def card(self, rid: str):
+            return FakeCard() if rid == "r1" else None
+
+    panel = rp.RoutinePanel.__new__(rp.RoutinePanel)
+    panel._dm = type("DM", (), {"routines": FakeRoutines(),
+                                "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
+    panel._board = FakeBoard()
+    panel._update_count = lambda: None
+    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该重建整页"))
+
+    rp.RoutinePanel._on_cycle(panel, "r1")
+    assert updated == ["done"] and emitted == ["routine"]
+
+
+# ── 633: 输入框外观有两份来源（全局 QSS vs input_qss） ───────────────────
+
+def test_input_appearance_has_single_source() -> None:
+    import re
+
+    from src.ui.styles import theme
+
+    qss = theme.build_theme("light")
+    block = re.search(r"QLineEdit \{([^}]*)\}", qss)
+    assert block is not None
+    inner = block.group(1)
+    assert "border-radius" not in inner and "1px solid" not in inner, inner
+
+    assert "border: none" in theme.input_qss()
+    assert "QLineEdit" not in theme.dialog_qss()
+
+
+# ── 日期口径：任务临期按日程日算 ─────────────────────────────────────────
+
+def test_near_ddl_uses_schedule_date(monkeypatch) -> None:
+    from datetime import date, timedelta
+
+    from src.ui.panels import task_cells
+
+    fixed = date(2026, 11, 26)
+    monkeypatch.setattr(task_cells, "schedule_date", lambda: fixed)
+    assert task_cells.is_near_ddl(fixed + timedelta(days=2), True)
+    assert not task_cells.is_near_ddl(fixed + timedelta(days=5), True)
+    assert not task_cells.is_near_ddl(fixed + timedelta(days=2), False)
+
+
+# ── 244: 截止列“还有几天”用自然日而非日程日 ─────────────────────────────
+
+def test_due_cell_uses_schedule_date(qapp, monkeypatch) -> None:
+    from datetime import date, timedelta
+
+    from PySide6.QtGui import QFont
+
+    from src.ui.panels import task_cells, task_panel
+
+    fixed = date(2026, 11, 26)
+    monkeypatch.setattr(task_cells, "schedule_date", lambda: fixed)
+    got: dict[str, tuple] = {}
+
+    class FakeTable:
+        def setItem(self, *args) -> None:
+            got["item"] = args
+
+        def setCellWidget(self, *args) -> None:
+            got["widget"] = args
+
+        def columnWidth(self, _col: int) -> int:
+            return 120
+
+        def font(self) -> QFont:
+            return QFont()
+
+    panel = task_panel.TaskPanel.__new__(task_panel.TaskPanel)
+    panel._table = FakeTable()
+    panel._highlight_ddl = True
+    task_panel.TaskPanel._fill_due_cell(
+        panel, 0, {"due_date": (fixed + timedelta(days=2)).isoformat()},
+        task_panel.get_colors())
+    assert "widget" in got, got            # 临期 → 富文本单元格
+    assert got["item"][2].text() == ""     # 原 item 被清空
+
+
+# ── 414: 课程详情用自然日，凌晨 0–1 点会错位 ─────────────────────────────
+
+def test_course_detail_uses_schedule_date(qapp, monkeypatch) -> None:
+    from datetime import date
+
+    from src.ui.widgets import course_detail_dialog as cdd
+
+    monkeypatch.setattr(cdd, "schedule_date", lambda: date(2026, 11, 26))
+
+    class FakeDM:
+        daily_logs = type("D", (), {"_data": {}})()
+        tasks = type("T", (), {"active": []})()
+
+    dlg = cdd.CourseDetailDialog(FakeDM(), "高数")
+    assert dlg._today == "2026-11-26"

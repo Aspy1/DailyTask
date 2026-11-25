@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.i18n.loader import tr
+from src.models.course import schedule_date
 from src.services.data_manager import DataManager
 from src.ui.panels.task_cells import (
     COLUMN_COUNT,
@@ -419,7 +420,7 @@ class TaskPanel(QWidget):
             self._table.setCellWidget(
                 row, DUE_COL,
                 make_ddl_cell(self._table.font(), self._table.columnWidth(DUE_COL),
-                              due_display, (due_date - date.today()).days, colors))
+                              due_display, (due_date - schedule_date()).days, colors))
         else:
             self._table.setItem(row, DUE_COL, make_due_item(due_display))
 
