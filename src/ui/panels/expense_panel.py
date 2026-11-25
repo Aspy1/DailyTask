@@ -45,6 +45,40 @@ from src.ui.widgets.rounded_button import RoundedButton
 logger = logging.getLogger(__name__)
 
 
+def _row_values(record: dict, cat_names: dict[str, str]) -> tuple[str, str, str, str]:
+    """一条记录 → 表格四列文本（分类查字典，不再逐行线性扫 categories，复盘 287）。"""
+    cat_id = record.get("category", "other")
+    amount = record.get("amount", 0)
+    return (record.get("date", "")[:10], cat_names.get(cat_id, cat_id),
+            f"¥{amount:.2f}", record.get("note", ""))
+
+
+def _sync_table(table, rows: list[tuple[str, str, str, str]], cache: list[tuple]) -> None:
+    """把表格同步到 `rows`：行数一致且内容相同的行整行跳过（复盘 287）。"""
+    if rows == cache:
+        return
+    table.setRowCount(len(rows))
+    for i, values in enumerate(rows):
+        if i < len(cache) and values == cache[i]:
+            continue
+        _write_row(table, i, values)
+
+
+def _write_row(table, i: int, values: tuple[str, str, str, str]) -> None:
+    """写一行；已有 item 复用，只改变化的文本（保住选中/滚动与 item 身份）。"""
+    aligns = (Qt.AlignmentFlag.AlignCenter, Qt.AlignmentFlag.AlignCenter,
+              Qt.AlignmentFlag.AlignCenter,
+              Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+    for col, (text, align) in enumerate(zip(values, aligns, strict=True)):
+        item = table.item(i, col)
+        if item is None:
+            item = QTableWidgetItem()
+            item.setTextAlignment(align)
+            table.setItem(i, col, item)
+        if item.text() != text:
+            item.setText(text)
+
+
 class ExpensePanel(QWidget):
     def __init__(self, dm: DataManager, parent=None) -> None:
         super().__init__(parent)
@@ -236,34 +270,17 @@ class ExpensePanel(QWidget):
         return records
 
     def _refresh(self) -> None:
-        self._table.setRowCount(0)
         records = self._get_filtered()
+        cat_names = {cat["id"]: cat["name"] for cat in self._dm.expenses.categories}
+        rows: list[tuple[str, str, str, str]] = []
         total = 0.0
-        for i, r in enumerate(records):
-            self._table.insertRow(i)
-            date_item = QTableWidgetItem(r.get("date", "")[:10])
-            date_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._table.setItem(i, 0, date_item)
+        for record in records:
+            total += record.get("amount", 0)
+            rows.append(_row_values(record, cat_names))
 
-            cat_id = r.get("category", "other")
-            cat_name = cat_id
-            for cat in self._dm.expenses.categories:
-                if cat["id"] == cat_id:
-                    cat_name = cat["name"]
-                    break
-            cat_item = QTableWidgetItem(cat_name)
-            cat_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._table.setItem(i, 1, cat_item)
-
-            amt = r.get("amount", 0)
-            total += amt
-            amt_item = QTableWidgetItem(f"¥{amt:.2f}")
-            amt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._table.setItem(i, 2, amt_item)
-
-            note_item = QTableWidgetItem(r.get("note", ""))
-            note_item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-            self._table.setItem(i, 3, note_item)
+        # 差量：行没变就不动表格（复盘 287：旧实现每次都清空重建全部行）
+        _sync_table(self._table, rows, getattr(self, "_row_cache", []))
+        self._row_cache = rows
 
         # Summary cards
         month_total = self._dm.expenses.month_total()

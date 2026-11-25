@@ -739,3 +739,79 @@ def test_expense_refresh_theme_does_not_rebuild_table(qapp) -> None:
     ep.ExpensePanel.refresh_theme(panel)
     assert calls == ["chrome"]
     assert panel._table.rowCount() == 3, "原有行应保留"
+
+
+# ── 287: 支出表每次刷新都清空重建全部行 ──────────────────────────────────
+
+def _fake_expense_panel() -> object:
+    from PySide6.QtWidgets import QLabel, QTableWidget, QWidget
+
+    from src.ui.panels.expense_panel import ExpensePanel
+
+    records = [
+        {"date": "2026-11-26", "category": "food", "amount": 12.5, "note": "午饭"},
+        {"date": "2026-11-25", "category": "traffic", "amount": 3.0, "note": "地铁"},
+    ]
+
+    class FakeExpenses:
+        categories = [{"id": "food", "name": "餐饮"}, {"id": "traffic", "name": "交通"}]
+        budget = {"monthly": 1000}
+        finance = {"balance": 0, "monthly_income": 0, "fixed_expenses": 0}
+
+        def __init__(self) -> None:
+            self.records = records
+
+        def month_total(self) -> float:
+            return 15.5
+
+        def today_total(self) -> float:
+            return 12.5
+
+    class FakeDaily:
+        @staticmethod
+        def today_savings_total() -> float:
+            return 0.0
+
+    class FakeForecast:
+        def update_summary(self, _summary) -> None:
+            pass
+
+    labels: dict[str, QLabel] = {}
+    panel = QWidget()
+    panel._dm = type("DM", (), {"expenses": FakeExpenses(), "daily_logs": FakeDaily()})()
+    panel._filter_category = ""
+    panel._filter_start = ""
+    panel._filter_end = ""
+    panel._table = QTableWidget(0, 4)
+    panel._forecast = FakeForecast()
+    panel._get_filtered = lambda: ExpensePanel._get_filtered(panel)
+    panel._find_sum_label = lambda key: labels.setdefault(key, QLabel())
+    panel._total_label = QLabel()
+    return ExpensePanel, panel, records
+
+
+def test_expense_refresh_reuses_rows_when_unchanged(qapp) -> None:
+    ExpensePanel, panel, _records = _fake_expense_panel()
+
+    ExpensePanel._refresh(panel)
+    first = panel._table.item(0, 0)
+    second = panel._table.item(1, 0)
+    assert first.text() == "2026-11-26"
+
+    ExpensePanel._refresh(panel)                      # 数据没变
+    assert panel._table.item(0, 0) is first, "未变化的行应复用 item"
+    assert panel._table.item(1, 0) is second
+
+
+def test_expense_refresh_updates_only_changed_row(qapp) -> None:
+    ExpensePanel, panel, records = _fake_expense_panel()
+
+    ExpensePanel._refresh(panel)
+    first = panel._table.item(0, 0)
+    second = panel._table.item(1, 0)
+
+    records[1]["note"] = "地铁（涨价）"
+    ExpensePanel._refresh(panel)
+    assert panel._table.item(0, 0) is first
+    assert panel._table.item(1, 0) is second
+    assert panel._table.item(1, 3).text() == "地铁（涨价）"
