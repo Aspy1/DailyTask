@@ -60,6 +60,7 @@ class StudyPanel(QWidget):
         self._dm = dm
         self._stat_labels: dict[str, QLabel] = {}
         self._buttons: list[tuple[RoundedButton, bool]] = []
+        self._last_days: int | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -182,6 +183,7 @@ class StudyPanel(QWidget):
 
     def _render_countdown(self, summary: dict) -> None:
         days = summary.get("days_left")
+        self._last_days = days
         if days is None:
             self._countdown.setText(tr("study.countdown_none"))
             return
@@ -354,5 +356,9 @@ class StudyPanel(QWidget):
             self._save()
 
     def refresh_theme(self) -> None:
+        # 卡片内联色由全局 `remap_stylesheets()` 换新；只重绘，不重建整页（复盘 320）。
         self._style()
-        self._refresh()
+        if self._last_days is not None:
+            self._style_countdown(self._last_days)   # `_style` 会重置成次要色
+        for widget in self._content.findChildren(Card):
+            widget.update()

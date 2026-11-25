@@ -695,3 +695,26 @@ def test_habit_cards_get_remapped_to_new_theme(qapp, monkeypatch) -> None:
 
     theme.remap_stylesheets(QApplication.instance(), "light", "dark")
     assert dark_fg in name.styleSheet(), name.styleSheet()
+
+
+# ── 320: 换肤时整页重建学习面板 ──────────────────────────────────────────
+
+def test_study_refresh_theme_does_not_rebuild(qapp) -> None:
+    from PySide6.QtWidgets import QWidget
+
+    from src.ui.panels import study_panel as sp
+    from src.ui.styles.cards import Card
+
+    content = QWidget()
+    Card("item", pad="spacing_sm", parent=content)
+    calls: list[int] = []
+
+    panel = sp.StudyPanel.__new__(sp.StudyPanel)
+    panel._content = content
+    panel._last_days = 45
+    panel._style = lambda: None
+    panel._style_countdown = calls.append
+    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该重建整页"))
+
+    sp.StudyPanel.refresh_theme(panel)
+    assert calls == [45], "紧急倒计时颜色要在换肤后恢复"
