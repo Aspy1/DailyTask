@@ -114,6 +114,13 @@ def _check_pages(mw) -> None:
           f"isSortingEnabled={panel._table.isSortingEnabled()}")
 
 
+def _shot_problem(shots: Path, name: str) -> str:
+    """截图读不到时说明**为什么**：可能只有 `-ai` 后缀的旧图，或这轮没重跑 ui_render。"""
+    path = shots / name
+    near = sorted(p.name for p in shots.glob(f"{path.stem}*.png")) if shots.exists() else []
+    return f"文件不存在：{path}（同名近亲：{near or '无'}；请重跑 ui_render 刷新截图）"
+
+
 def _check_screenshots() -> None:
     shots = ROOT / "shots-modern"
     images = sorted(shots.glob("*.png")) if shots.exists() else []
@@ -122,10 +129,7 @@ def _check_screenshots() -> None:
                  "light-routines.png", "light-settings-0.5.png"):
         path = shots / name
         if not path.exists():
-            # 说明**为什么**读不到：目录里可能只有 `-ai` 后缀的旧图，或这轮没重跑 ui_render
-            near = sorted(p.name for p in shots.glob(f"{path.stem}*.png")) if shots.exists() else []
-            check(f"截图 {name} 可读/非空", False,
-                  f"文件不存在：{path}（同名近亲：{near or '无'}；请重跑 ui_render 刷新截图）")
+            check(f"截图 {name} 可读/非空", False, _shot_problem(shots, name))
             continue
         image = QImage(str(path))
         colors = set()
