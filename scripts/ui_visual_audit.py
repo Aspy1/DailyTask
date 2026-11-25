@@ -121,7 +121,13 @@ def _check_screenshots() -> None:
     for name in ("dialog-weather.png", "light-narrow-expenses.png",
                  "light-routines.png", "light-settings-0.5.png"):
         path = shots / name
-        image = QImage(str(path)) if path.exists() else QImage()
+        if not path.exists():
+            # 说明**为什么**读不到：目录里可能只有 `-ai` 后缀的旧图，或这轮没重跑 ui_render
+            near = sorted(p.name for p in shots.glob(f"{path.stem}*.png")) if shots.exists() else []
+            check(f"截图 {name} 可读/非空", False,
+                  f"文件不存在：{path}（同名近亲：{near or '无'}；请重跑 ui_render 刷新截图）")
+            continue
+        image = QImage(str(path))
         colors = set()
         if not image.isNull():
             colors = {image.pixel(x, y) for x in range(0, image.width(), 20)

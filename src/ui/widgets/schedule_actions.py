@@ -173,10 +173,11 @@ def add_email_reminder_dialog(dm, parent, item_type: str, item_name: str,
 
 def _default_notify_datetime(item_date: str) -> datetime:
     """默认提醒时间：30 分钟后；若看的是未来日期，则用当天 08:00。"""
-    default = datetime.now() + timedelta(minutes=30)
+    now = datetime.now()          # 只取一次：跨零点那一瞬两次 now() 会判错方向（复盘 1943）
+    default = now + timedelta(minutes=30)
     try:
         target = datetime.fromisoformat(item_date + "T08:00:00")
-        if target.date() > datetime.now().date():
+        if target.date() > now.date():
             default = target
     # 边界捕获：item_date 可能是空/异常格式，退回"30 分钟后"即可
     except ValueError:

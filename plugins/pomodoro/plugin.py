@@ -35,6 +35,7 @@ class PomodoroWidget(QWidget):
         layout.addLayout(btns)
 
     def _format(self, s: int) -> str:
+        s = max(0, int(s))          # 负数不校验会显示成 "-1:59"（复盘 2020）
         m = s // 60
         sec = s % 60
         return f"{m:02d}:{sec:02d}"

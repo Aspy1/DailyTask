@@ -238,3 +238,71 @@ def test_design_tokens_handles_outside_root(tmp_path, monkeypatch, capsys) -> No
     assert "<!-- TOKENS:colors:BEGIN -->" in out.read_text(encoding="utf-8")
     assert _json.loads(tokens.read_text(encoding="utf-8"))     # 令牌文件未被改
     assert doc.read_text(encoding="utf-8") == repo_doc_before, "仓库内文档不该被改"
+
+
+# ── 1903: 截图缺失时说明原因（并列出同名近亲） ─────────────────────────────
+
+
+def test_screenshot_check_explains_missing_file(tmp_path, monkeypatch, qapp) -> None:
+    import sys as _sys
+
+    _sys.path.insert(0, str(ROOT / "scripts"))
+    from PySide6.QtGui import QColor, QImage
+
+    from scripts import ui_visual_audit as va
+
+    shots = tmp_path / "shots-modern"
+    shots.mkdir()
+    for i in range(41):
+        img = QImage(40, 30, QImage.Format.Format_RGB32)
+        img.fill(QColor(10 + i, 20, 30))
+        img.save(str(shots / f"x{i}.png"))
+    for name in ("dialog-weather.png", "light-routines.png", "light-settings-0.5.png"):
+        img = QImage(40, 30, QImage.Format.Format_RGB32)
+        img.fill(QColor(1, 2, 3))
+        img.save(str(shots / name))
+    img = QImage(40, 30, QImage.Format.Format_RGB32)
+    img.fill(QColor(4, 5, 6))
+    img.save(str(shots / "light-narrow-expenses-ai.png"))     # 旧命名
+
+    monkeypatch.setattr(va, "ROOT", tmp_path)
+    va.CHECKS.clear()
+    va._check_screenshots()
+    fail = next(c for c in va.CHECKS if c[0] == "截图 light-narrow-expenses.png 可读/非空")
+    assert fail[1] is False
+    assert "文件不存在" in fail[2] and "light-narrow-expenses-ai.png" in fail[2]
+
+
+# ── 1943: 默认提醒时间两次 now() 改一次 ────────────────────────────────────
+
+
+def test_default_notify_datetime_uses_single_now(monkeypatch) -> None:
+    from datetime import date, datetime, timedelta
+
+    from src.ui.widgets import schedule_actions as sa
+
+    calls = {"n": 0}
+
+    class FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            calls["n"] += 1
+            return datetime(2026, 11, 25, 23, 50, 0)
+
+    monkeypatch.setattr(sa, "datetime", FakeDT)
+    future = (date(2026, 11, 25) + timedelta(days=1)).isoformat()
+    got = sa._default_notify_datetime(future)
+    assert calls["n"] == 1, "只该取一次 now()"
+    assert got.hour == 8 and got.date().isoformat() == future
+
+
+# ── 2020: _format 负数显示成 "-1:59" ──────────────────────────────────────
+
+
+def test_pomodoro_format_clamps_negative(qapp) -> None:
+    from plugins.pomodoro.plugin import PomodoroWidget
+
+    w = PomodoroWidget(None, None, None)
+    assert w._format(-1) == "00:00"
+    assert w._format(-61) == "00:00"
+    assert w._format(1500) == "25:00"
