@@ -4,5 +4,7 @@
   "app.sync.synced": " — 已同步 ✓",
   "app.sync.done_title": "同步完成",
   "app.sync.done_body": "数据已推送到 GitHub",
-  "app.sync.failed": " — 同步失败"
+  "app.sync.failed": " — 同步失败",
+  "common.save_failed_title": "没保存成功",
+  "common.msg_save_failed": "保存被拒（数据可能被其它程序改过），这次修改没有写进磁盘。请重试。"
 }

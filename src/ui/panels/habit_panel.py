@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -144,14 +145,17 @@ class _HabitCard(Card):
     @staticmethod
     def _weekly_tag_text(sched: dict) -> str:
         """「每周一二三」形式的标签文本。"""
-        days = sched.get("days", [])
+        # 脏数据（None / "2" / 9）会让 `dn[d - 1]` 抛 IndexError/TypeError，
+        # 而这条路径在刷新列表时执行 → 整个习惯页白屏（2026-11-25 复盘 283）。
+        raw = sched.get("days") or []
+        days = sorted({d for d in raw if isinstance(d, int) and 1 <= d <= 7})
         dn = [
             tr("panel.habit.day_mon"), tr("panel.habit.day_tue"),
             tr("panel.habit.day_wed"), tr("panel.habit.day_thu"),
             tr("panel.habit.day_fri"), tr("panel.habit.day_sat"),
             tr("panel.habit.day_sun"),
         ]
-        return tr("panel.habit.weekly_prefix") + "".join(dn[d - 1] for d in sorted(days))
+        return tr("panel.habit.weekly_prefix") + "".join(dn[d - 1] for d in days)
 
     def _build_action_row(self, c: dict) -> QHBoxLayout:
         """活跃且未完成时的「完成打卡 / 推迟 / 跳过」按钮行。"""
@@ -213,14 +217,9 @@ class _HabitCard(Card):
 def _describe_schedule(sched: dict) -> str:
     st = sched.get("type", "daily")
     if st == "weekly":
-        days = sched.get("days", [])
-        dn = [
-            tr("panel.habit.day_mon"), tr("panel.habit.day_tue"),
-            tr("panel.habit.day_wed"), tr("panel.habit.day_thu"),
-            tr("panel.habit.day_fri"), tr("panel.habit.day_sat"),
-            tr("panel.habit.day_sun"),
-        ]
-        return tr("panel.habit.weekly_prefix") + "".join(dn[d - 1] for d in sorted(days))
+        # 复用 `_HabitCard._weekly_tag_text`：那份已经过滤脏值，别再复制一套
+        # （两份实现漂移正是 283 的来源；同时把本函数的复杂度压回 C 以下）。
+        return _HabitCard._weekly_tag_text(sched)
     elif st == "monthly":
         return tr("panel.habit.freq_monthly", n=sched.get('value', 4))
     elif st == "interval":
@@ -393,11 +392,19 @@ class HabitPanel(QWidget):
     def _toggle_habit(self, hid: str) -> None:
         done = self._dm.habits.is_done_today(hid)
         attached = self._dm.habits.log(hid, not done)
-        self._dm.habits.save()
+        if not self._dm.habits.save():
+            self._dm.habits.log(hid, done)          # 回滚内存，别让界面状态领先磁盘
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            return
         for at in attached:
             self._dm.tasks.add(at)
-        if attached:
-            self._dm.tasks.save()
+        if attached and not self._dm.tasks.save():
+            # 打卡已落盘，附加任务没写进去：提示一下，别让用户以为全成功（复盘 279）
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            self._refresh()
+            return
         self._dm.data_changed.emit("habit")
         self._refresh()
 

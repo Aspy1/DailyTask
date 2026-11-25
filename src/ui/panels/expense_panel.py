@@ -223,7 +223,9 @@ class ExpensePanel(QWidget):
     # ── data ───────────────────────────────────────────────
 
     def _get_filtered(self) -> list[dict]:
-        records = self._dm.expenses.records
+        # ⚠ 先复制：没有筛选条件时 records **就是模型里的那个 list**，
+        # 直接 sort 会把模型顺序改掉（复盘 286 实测的副作用）。
+        records = list(self._dm.expenses.records)
         if self._filter_category:
             records = [r for r in records if r.get("category") == self._filter_category]
         if self._filter_start:
@@ -301,11 +303,14 @@ class ExpensePanel(QWidget):
         category = self._cat_combo.currentData()
         note = self._note_input.text().strip()
         self._dm.expenses.add({"amount": amount, "category": category, "note": note})
-        self._dm.expenses.save()
+        if not self._dm.expenses.save():
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            return                      # 不清输入框：用户可以直接重试
         self._amount_input.clear()
         self._note_input.clear()
+        self._dm.data_changed.emit("expense")   # 先发事件，再兜底刷新（复盘 288）
         self._refresh()
-        self._dm.data_changed.emit("expense")
 
     def _add_saving(self) -> None:
         text = self._sav_amount.text().strip()

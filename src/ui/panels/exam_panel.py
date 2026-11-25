@@ -254,7 +254,11 @@ class ExamPanel(QWidget):
                 self._dm.exams.update_exam(exam["id"], data)
             else:
                 self._dm.exams.add_exam(data)
-            self._dm.exams.save()
+            if not self._dm.exams.save():
+                # 保存被拒（磁盘被外部改过）：不能装作成功（同族 P1，复盘 270）
+                QMessageBox.warning(self, tr("common.save_failed_title"),
+                                    tr("common.msg_save_failed"))
+                return
             self._dm.data_changed.emit("exam")
             self._refresh()
 
@@ -270,13 +274,24 @@ class ExamPanel(QWidget):
             if e["id"] == eid:
                 name = e.get("course_name", eid)
                 break
-        if QMessageBox.question(
-                self, tr("panel.exam.msg_confirm_delete_title"),
-                tr("panel.exam.msg_confirm_delete", name=name)) == QMessageBox.StandardButton.Yes:
-            self._dm.exams.delete_exam(eid)
-            self._dm.exams.save()
-            self._dm.data_changed.emit("exam")
-            self._refresh()
+        box = QMessageBox(QMessageBox.Icon.Question,
+                          tr("panel.exam.msg_confirm_delete_title"),
+                          tr("panel.exam.msg_confirm_delete", name=name),
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                          self)
+        # 默认按钮给 No：误按 Enter 不该删掉考试（数据破坏性操作，复盘 274）
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        before = list(self._dm.exams.exams)
+        self._dm.exams.delete_exam(eid)
+        if not self._dm.exams.save():
+            self._dm.exams.data["exams"] = before      # 回滚：内存与磁盘保持一致
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            return
+        self._dm.data_changed.emit("exam")
+        self._refresh()
 
     def refresh_theme(self) -> None:
         self._refresh()
