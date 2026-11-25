@@ -259,3 +259,99 @@ def test_all_four_settings_saves_use_guard() -> None:
         src = inspect.getsource(getattr(SettingsPanel, name))
         assert "_save_settings_or_warn()" in src, f"{name} 必须走统一保存守卫"
         assert "self._settings.save()" not in src
+
+
+# ── 319: study 保存失败后仍 emit/刷新 ─────────────────────────────────────
+
+
+def test_study_save_failure_does_not_emit(qapp, monkeypatch) -> None:
+    from src.ui.panels import study_panel
+
+    emitted: list[str] = []
+
+    class FakeStudy:
+        def save(self) -> bool:
+            return False
+
+    panel = study_panel.StudyPanel.__new__(study_panel.StudyPanel)
+    panel._dm = type("DM", (), {"study": FakeStudy(),
+                                "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
+    panel._refresh = lambda: None
+    warned: list[tuple] = []
+    monkeypatch.setattr(study_panel.QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: warned.append(a)))
+    panel._save()
+    assert warned and emitted == []
+
+
+# ── 298: 清单外分类被藏起来 ──────────────────────────────────────────────
+
+
+def test_inventory_category_names_include_used_ones() -> None:
+    from src.ui.panels.inventory_panel import _category_names
+
+    got = _category_names(["日常消耗品", "衣物"], {"衣物": 2, "药品": 1})
+    assert got == ["日常消耗品", "衣物", "药品"], got
+
+
+# ── 301: 右键也会展开（应只认左键） ──────────────────────────────────────
+
+
+def test_expandable_card_only_expands_on_left_click(qapp) -> None:
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from src.ui.panels.inventory_panel import InventoryPanel
+    from src.ui.styles.theme import get_colors
+
+    calls: list[str] = []
+    panel = QWidget()
+    panel._expanded_items = set()
+    panel._card_layout = QVBoxLayout(panel)
+    panel._card_layout.addStretch(1)
+    panel._toggle_expand = calls.append
+
+    InventoryPanel._render_expandable_card(
+        panel, get_colors(), {"id": "i1", "name": "抽纸", "quantity": 1, "status": "充足"})
+    card = panel._card_layout.itemAt(panel._card_layout.count() - 2).widget()
+
+    def press(button):
+        ev = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(1, 1), QPointF(1, 1),
+                         button, button, Qt.KeyboardModifier.NoModifier)
+        card.mousePressEvent(ev)
+
+    press(Qt.MouseButton.RightButton)
+    assert calls == [], "右键不该展开"
+    press(Qt.MouseButton.LeftButton)
+    assert calls == ["i1"], "左键展开一次"
+
+
+# ── 303: 菜单用裸 status（日期驱动的状态会过期） ──────────────────────────
+
+
+def test_inventory_context_menu_uses_effective_status(qapp, monkeypatch) -> None:
+    from datetime import date, timedelta
+
+    from src.ui.panels import inventory_panel as ip
+
+    labels: list[str] = []
+    monkeypatch.setattr(ip, "add_action", lambda menu, text, *a, **k: labels.append(text))
+    monkeypatch.setattr(ip, "add_separator", lambda menu: None)
+    monkeypatch.setattr(ip, "new_menu", lambda *a, **k: object())
+    monkeypatch.setattr(ip, "show_at_cursor", lambda menu: None)
+
+    panel = ip.InventoryPanel.__new__(ip.InventoryPanel)
+    panel._quick_update = lambda *a, **k: None
+    panel._set_location = lambda *a, **k: None
+    panel._email_reminder = lambda *a, **k: None
+    panel._edit_tags = lambda *a, **k: None
+    panel._edit_membership = lambda *a, **k: None
+    panel._delete_item = lambda *a, **k: None
+
+    # 存储的 status 是“充足”，但会员昨天到期 → effective_status 应为“需购”
+    item = {"id": "i1", "name": "网盘", "category": "会员订阅", "status": "充足",
+            "expires_on": (date.today() - timedelta(days=1)).isoformat()}
+    panel._context_menu(item)
+    need_buy = ip.InventoryPanel.CATEGORY_LABELS[ip.MEMBERSHIP_CATEGORY]["需购"]
+    assert need_buy not in labels, f"当前状态已是需购，不该再给“需购”项：{labels}"

@@ -308,6 +308,7 @@ class StudyPanel(QWidget):
         if not self._dm.study.save():
             QMessageBox.warning(self, tr("study.dialog.error_title"),
                                 tr("study.msg_save_conflict"))
+            return                       # 保存失败不 emit、不刷新（复盘 319：磁盘是真值）
         self._dm.data_changed.emit("study")
         self._refresh()
 

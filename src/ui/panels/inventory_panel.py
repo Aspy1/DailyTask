@@ -83,6 +83,20 @@ def _detail_parts(it: dict) -> list[str]:
     return [*parts, member] if member else parts
 
 
+def _category_names(declared, counts) -> list[str]:
+    """声明的分类 + 实际出现过的分类（去重保序）。
+
+    数据里出现清单外分类时，旧实现会把那一类物品整个藏起来（复盘 298）。
+    """
+    return list(dict.fromkeys([*declared, *counts]))
+
+
+def _card_pressed(panel, iid: str, event) -> None:
+    """类型卡：**只有左键**才展开（右键用于上下文菜单，复盘 301）。"""
+    if event.button() == Qt.MouseButton.LeftButton:
+        panel._toggle_expand(iid)
+
+
 class InventoryPanel(QWidget):
     def __init__(self, dm: DataManager, parent=None) -> None:
         super().__init__(parent)
@@ -382,7 +396,6 @@ class InventoryPanel(QWidget):
     def _refresh_categories(self, c: dict) -> None:
         self._update_breadcrumb()
 
-        cats = self._dm.inventory.categories
         side_items = self._side_items()
         total_items = len(side_items)
 
@@ -393,6 +406,7 @@ class InventoryPanel(QWidget):
                 continue
             counts[it.get("category", "其他")] += 1
 
+        cats = _category_names(self._dm.inventory.categories, counts)
         for cat_name in cats:
             count = counts.get(cat_name, 0)
 
@@ -584,7 +598,7 @@ class InventoryPanel(QWidget):
         card = make_card("item", pad="spacing_none")
         card.setMinimumHeight(LAYOUT["card_min_height_md"])
         card.setCursor(Qt.CursorShape.PointingHandCursor)
-        card.mousePressEvent = lambda e, id=iid: self._toggle_expand(id)
+        card.mousePressEvent = lambda e, id=iid: _card_pressed(self, id, e)
 
         cl = QHBoxLayout(card)
         cl.setContentsMargins(16, 10, 16, 10)
@@ -654,7 +668,7 @@ class InventoryPanel(QWidget):
     def _context_menu(self, item: dict) -> None:
         cat = item.get("category", "其他")
         labels = self.CATEGORY_LABELS.get(cat, {"需购": "需购", "不足": "不足", "充足": "充足"})
-        st = item.get("status", "充足")
+        st = InventoryModel.effective_status(item)   # 裸 status 是写入时的快照（复盘 303）
 
         menu = new_menu(self)
 
