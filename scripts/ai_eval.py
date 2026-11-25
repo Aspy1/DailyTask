@@ -37,10 +37,6 @@ ROOT = Path(__file__).resolve().parent.parent
 # ── 场景 ────────────────────────────────────────────────────
 # 每个场景：id / 说明 / 播种函数（改沙箱初始状态）/ 提示词 / 目标检查（看最终状态）
 
-def _seed_plain(dm: DataManager) -> None:
-    """默认沙箱：两件消耗品 + 一条计划。"""
-
-
 SCENARIOS = [
     dict(n=1, title="只说已记录、没有动作",
          seed=lambda dm: None,

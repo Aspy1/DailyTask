@@ -412,7 +412,7 @@
 
 ## P. 目录与文件结构
 
-**Q-P1 顶层目录白名单**：`src/ scripts/ tests/ plugins/ data/ resources/ MD-files/ dev-logs/ .github/ design/ docs/`
+**Q-P1 顶层目录白名单**：`src/ scripts/ tests/ plugins/ data/ resources/ MD-files/ dev-logs/ .github/ design/ docs/ 复盘记录/`
 + 约定根文件（`main.py` `AGENTS.md` `README.md` `PLAN.md` `ERRORS.md` `pyproject.toml` `requirements*.txt`
   `.gitignore` `.importlinter` `.secrets.baseline` `.venv.cmd`）；新增顶层目录必须同步 `AllTheFiles.md` / `README.md` / 本文件
   （`.venv.cmd` 是 Restart 门禁的 cmd 前向器：`.venv/Scripts/python.exe` 在 cmd 里会被解析成命令 `.venv`）

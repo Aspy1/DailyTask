@@ -1,4 +1,8 @@
-"""Build search index for fuzzy matching — call after adding new courses/habits/items."""
+"""Build search index for fuzzy matching — call after adding new courses/habits.
+
+⚠ 只索引 `courses` / `habits`：`items`（物品）从未实现过，旧版本却输出一个恒空的
+`"items": {}`，让调用方以为“物品也能模糊匹配”（2026-11-25 复盘 2017）。已删除该键。
+"""
 import json
 import sys
 from pathlib import Path
@@ -12,7 +16,7 @@ DATA = Path(__file__).parent.parent / "data"
 
 
 def build_index() -> None:
-    index = {"courses": {}, "habits": {}, "items": {}}
+    index = {"courses": {}, "habits": {}}
 
     # Courses（按学期分文件：读**当前学期**那份）
     with open(semester_paths.resolve(DATA, "courses.json"), encoding="utf-8") as f:
@@ -44,8 +48,11 @@ def build_index() -> None:
         for k in keys:
             index["habits"].setdefault(k, []).append(name)
 
-    with open(DATA / "search_index.json", "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False, indent=2)
+    # 原子写：先写 .tmp 再替换，写一半崩溃不会留下坏 JSON（R-002 的同一套思路）。
+    target = DATA / "search_index.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
     print(f"Index built: {len(index['courses'])} course keys, {len(index['habits'])} habit keys")
 
 if __name__ == "__main__":

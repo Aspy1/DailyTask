@@ -70,4 +70,10 @@ def balance_text(api_key: str) -> str:
     infos = result.get("balance_infos") or []
     if not infos:
         return "未知"
-    return f"¥{float(infos[0].get('total_balance', 0)):.2f}"
+    try:
+        balance = float(infos[0].get("total_balance") or 0)
+    except (TypeError, ValueError):
+        # 契约是“永不抛”：上游把余额当字符串/None 透传时，不能把异常抛进提示词拼装
+        # （2026-11-25 复盘 2007：实测 ValueError: could not convert string to float）。
+        return "未知"
+    return f"¥{balance:.2f}"

@@ -85,10 +85,10 @@ def _buttons(root) -> list[QAbstractButton]:
 
 
 def _patch_environment(mw) -> None:
+    """把一切会阻塞/联网/落盘的副作用换成替身。"""
     from src.ui.panels import settings_panel
 
     settings_panel.launch_gateway = lambda **_kwargs: "launched"
-    """把一切会阻塞/联网/落盘的副作用换成替身。"""
     from src.ui import main_window
     from src.ui.panels import (
         exam_panel,

@@ -111,3 +111,69 @@ def test_category_filter_ignores_unknown_key(qapp) -> None:
     f._pick("weird")
     assert f.value == LIFE, "未知 key 不该改变当前档位"
     assert picked == [LIFE], "未知 key 不该触发回调"
+
+
+# ── 1906: _patch_environment 的 docstring 写在赋值之后，成了裸表达式 ──────────
+
+
+def test_patch_environment_has_docstring() -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from scripts import ui_button_smoke
+
+    doc = ui_button_smoke._patch_environment.__doc__
+    assert doc and "副作用" in doc
+
+
+# ── 2059: _seed_plain 是空函数，docstring 却声称会播种 ─────────────────────
+
+
+def test_ai_eval_has_no_dead_seed_plain() -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from scripts import ai_eval
+
+    assert not hasattr(ai_eval, "_seed_plain"), "空函数已删除（文档与实现不符）"
+
+
+# ── 2017: build_index 输出恒空的 items、且用裸 open 写 ─────────────────────
+
+
+def test_build_index_drops_items_and_writes_atomically(tmp_path, monkeypatch) -> None:
+    import json as _json
+    import sys as _sys
+
+    _sys.path.insert(0, str(ROOT / "scripts"))
+    from scripts import build_index
+    from src.models import semester_paths
+
+    monkeypatch.setattr(build_index, "DATA", tmp_path)
+    sid = semester_paths.ensure_current(tmp_path)
+    folder = semester_paths.semester_dir(tmp_path, sid)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "courses.json").write_text(
+        _json.dumps({"courses": [{"name": "高等数学"}]}, ensure_ascii=False), encoding="utf-8")
+    (tmp_path / "habits.json").write_text(
+        _json.dumps({"habits": [{"name": "喝水"}]}, ensure_ascii=False), encoding="utf-8")
+
+    build_index.build_index()
+    data = _json.loads((tmp_path / "search_index.json").read_text(encoding="utf-8"))
+    assert set(data) == {"courses", "habits"}
+    assert not (tmp_path / "search_index.json.tmp").exists(), "临时文件应已被原子替换"
+
+
+# ── 2007: balance_text 的“永不抛”在余额是非数字时不成立 ────────────────────
+
+
+def test_balance_text_tolerates_non_numeric_balance(monkeypatch) -> None:
+    from src.services import deepseek
+
+    for bad in ("abc", {"x": 1}):
+        monkeypatch.setattr(deepseek, "fetch_balance",
+                            lambda key, b=bad: {"balance_infos": [{"total_balance": b}]})
+        assert deepseek.balance_text("sk-x") == "未知"
+    # 显式 None 表示“没有余额”，按 0 展示（而不是“未知”）
+    monkeypatch.setattr(deepseek, "fetch_balance",
+                        lambda key: {"balance_infos": [{"total_balance": None}]})
+    assert deepseek.balance_text("sk-x") == "¥0.00"
+    monkeypatch.setattr(deepseek, "fetch_balance",
+                        lambda key: {"balance_infos": [{"total_balance": "12.345"}]})
+    assert deepseek.balance_text("sk-x") == "¥12.35"
