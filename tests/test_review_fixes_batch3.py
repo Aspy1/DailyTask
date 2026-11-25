@@ -611,3 +611,44 @@ def test_course_detail_uses_schedule_date(qapp, monkeypatch) -> None:
 
     dlg = cdd.CourseDetailDialog(FakeDM(), "高数")
     assert dlg._today == "2026-11-26"
+
+
+# ── 305: 换肤时整页重建库存卡片 ──────────────────────────────────────────
+
+def test_inventory_refresh_theme_does_not_rebuild(qapp) -> None:
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from src.ui.panels import inventory_panel as ip
+
+    holder = QWidget()
+    panel = ip.InventoryPanel.__new__(ip.InventoryPanel)
+    panel._card_layout = QVBoxLayout(holder)
+    card = QWidget()
+    panel._card_layout.addWidget(card)
+    calls: list[str] = []
+    panel._restyle_chrome = lambda: calls.append("chrome")
+    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该重建整页"))
+
+    ip.InventoryPanel.refresh_theme(panel)
+    assert calls == ["chrome"]
+    assert panel._card_layout.count() == 1          # 卡片仍在原处
+
+
+def test_inventory_badge_uses_token_tint(qapp) -> None:
+    from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+
+    from src.ui.panels import inventory_panel as ip
+    from src.ui.styles.theme import get_colors
+
+    holder = QWidget()
+    panel = ip.InventoryPanel.__new__(ip.InventoryPanel)
+    panel._card_layout = QVBoxLayout(holder)
+    panel._context_menu = lambda item: None
+    item = {"id": "i1", "name": "洗手液", "quantity": 1, "unit": "瓶",
+            "status": "需购", "remaining_doses": 1, "category": "日常消耗品"}
+    ip.InventoryPanel._render_item_card(panel, get_colors(), item)
+
+    badge = next(w for w in holder.findChildren(QLabel) if w.text() == "需购")
+    style = badge.styleSheet()
+    assert get_colors()["red_tint"] in style
+    assert "0.100" not in style          # 不再用 rgba(bc, 0.1) 现算（旧实现）

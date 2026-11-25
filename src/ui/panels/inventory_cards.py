@@ -17,10 +17,10 @@ from src.ui.styles.theme import (
     SIZE_CAPTION,
     SIZE_TINY,
     SPACING,
-    rgba,
 )
 
 STATUS_COLORS = {"需购": "red", "不足": "orange", "充足": "green"}
+STATUS_TINTS = {"需购": "red_tint", "不足": "orange_tint", "充足": "green_tint"}
 BADGE_RADIUS = 8
 
 
@@ -45,7 +45,7 @@ def render_instance_card(panel, c: dict, parent_id: str, idx: int, inst: dict,
         t = QLabel(tag)
         t.setStyleSheet(
             f"color: {c['accent_text']}; font-size: {SIZE_TINY}px; font-weight: 500;"
-            f" background: {rgba(c['accent'], 0.1)}; border-radius: {BADGE_RADIUS}px;"
+            f" background: {c['accent_bg']}; border-radius: {BADGE_RADIUS}px;"
             " padding: 1px 8px; border: none;")
         cl.addWidget(t)
 
@@ -54,7 +54,8 @@ def render_instance_card(panel, c: dict, parent_id: str, idx: int, inst: dict,
     badge = QLabel(status)
     badge.setStyleSheet(
         f"color: {bc}; font-size: {SIZE_TINY}px; font-weight: 600;"
-        f" background: {rgba(bc, 0.1)}; border-radius: {BADGE_RADIUS}px;"
+        f" background: {c[STATUS_TINTS.get(status, 'green_tint')]};"
+        f" border-radius: {BADGE_RADIUS}px;"
         " padding: 1px 6px; border: none;")
     cl.addWidget(badge)
 

@@ -44,7 +44,6 @@ from src.ui.styles.theme import (
     SIZE_TINY,
     font,
     get_colors,
-    rgba,
 )
 from src.ui.widgets.flow_grid import FlowGrid
 from src.ui.widgets.menu import (
@@ -95,6 +94,14 @@ def _card_pressed(panel, iid: str, event) -> None:
     """类型卡：**只有左键**才展开（右键用于上下文菜单，复盘 301）。"""
     if event.button() == Qt.MouseButton.LeftButton:
         panel._toggle_expand(iid)
+
+
+def _redraw_cards(panel) -> None:
+    """换肤后让卡片重绘（不重建）：`Card` 在 paint 里现取令牌（复盘 305）。"""
+    for i in range(panel._card_layout.count()):
+        widget = panel._card_layout.itemAt(i).widget()
+        if widget is not None:
+            widget.update()
 
 
 class InventoryPanel(QWidget):
@@ -547,7 +554,7 @@ class InventoryPanel(QWidget):
         badge = QLabel({"需购": "需购", "不足": "不足", "充足": "充足"}.get(status, status))
         badge.setFixedWidth(LAYOUT["badge_width"])
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet(f"color: {bc}; font-size: {SIZE_TINY}px; font-weight: 600; background: {rgba(bc, 0.1)}; border-radius: 10px; padding: 2px 0; border: none;")
+        badge.setStyleSheet(f"color: {bc}; font-size: {SIZE_TINY}px; font-weight: 600; background: {c[{'需购': 'red_tint', '不足': 'orange_tint', '充足': 'green_tint'}.get(status, 'green_tint')]}; border-radius: 10px; padding: 2px 0; border: none;")
         hdr.addWidget(badge)
         cl.addLayout(hdr)
 
@@ -565,7 +572,7 @@ class InventoryPanel(QWidget):
             tag_grid = FlowGrid(uniform=False)
             for tag in tags:
                 t = QLabel(tag)
-                t.setStyleSheet(f"color: {c['accent_text']}; font-size: {SIZE_TINY}px; font-weight: 500; background: {rgba(c['accent'], 0.1)}; border-radius: 8px; padding: 1px 8px; border: none;")
+                t.setStyleSheet(f"color: {c['accent_text']}; font-size: {SIZE_TINY}px; font-weight: 500; background: {c['accent_bg']}; border-radius: 8px; padding: 1px 8px; border: none;")
                 t.setParent(tag_grid)
             cl.addWidget(tag_grid)
 
@@ -772,4 +779,4 @@ class InventoryPanel(QWidget):
 
     def refresh_theme(self) -> None:
         self._restyle_chrome()
-        self._refresh()
+        _redraw_cards(self)
