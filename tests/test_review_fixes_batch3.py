@@ -964,3 +964,59 @@ def test_study_mocks_reuse_labels(qapp) -> None:
     StudyPanel._render_mocks(panel)
     assert panel._mock_labels[0][0] is first[0][0], "同一标签应只改文本"
     assert panel._mock_labels[0][1] != first[0][1]
+
+
+# ── 269: 考试页每次刷新都重建全部卡片 ────────────────────────────────────
+
+def _fake_exam_panel(exams: list[dict]):
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from src.ui.panels import exam_panel as ep
+
+    panel = QWidget()
+    panel._card_layout = QVBoxLayout(panel)
+    panel._card_layout.addStretch(1)
+    panel._dm = type("DM", (), {"exams": type("E", (), {"exams": exams})()})()
+    panel._context_menu = lambda *args: None
+    panel._add_exam = lambda *args: None
+    return ep.ExamPanel, panel
+
+
+def test_exam_refresh_reuses_unchanged_cards(qapp) -> None:
+    exams = [{"id": "e1", "course_name": "高数", "exam_date": "2026-12-01"},
+             {"id": "e2", "course_name": "英语", "exam_date": "2026-12-05"}]
+    ExamPanel, panel = _fake_exam_panel(exams)
+    ExamPanel._refresh(panel)
+    first = dict(panel._exam_cards)
+
+    ExamPanel._refresh(panel)                        # 数据没变
+    assert panel._exam_cards["e1"][0] is first["e1"][0]
+    assert panel._exam_cards["e2"][0] is first["e2"][0]
+
+    exams[1]["course_name"] = "英语（二）"
+    ExamPanel._refresh(panel)
+    assert panel._exam_cards["e1"][0] is first["e1"][0], "未变化卡片应复用"
+    assert panel._exam_cards["e2"][0] is not first["e2"][0], "变化卡片应替换"
+
+
+def test_exam_refresh_keeps_single_empty_widget(qapp) -> None:
+    exams: list[dict] = []
+    ExamPanel, panel = _fake_exam_panel(exams)
+    ExamPanel._refresh(panel)
+    empty = panel._empty_widget
+
+    ExamPanel._refresh(panel)
+    assert panel._empty_widget is empty, "空态卡片不应重复创建"
+
+    exams.append({"id": "e1", "course_name": "高数", "exam_date": "2026-12-01"})
+    ExamPanel._refresh(panel)
+    assert "e1" in panel._exam_cards
+    assert getattr(panel, "_empty_widget", None) is None
+
+
+def test_exam_refresh_puts_past_exams_last(qapp) -> None:
+    exams = [{"id": "old", "course_name": "旧考试", "exam_date": "2025-06-01"},
+             {"id": "new", "course_name": "新考试", "exam_date": "2026-12-01"}]
+    ExamPanel, panel = _fake_exam_panel(exams)
+    ExamPanel._refresh(panel)
+    assert list(panel._exam_cards) == ["new", "old"], "未来考试应排在过期考试之前"

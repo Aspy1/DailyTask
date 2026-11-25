@@ -39,6 +39,78 @@ from src.ui.widgets.rounded_input import RoundedLineEdit
 logger = logging.getLogger(__name__)
 
 
+def _exam_sort_key(exam: dict) -> tuple[int, int]:
+    """未来考试在前（按日期升序），过期考试在后（最近的过期在前），脏日期垫底。"""
+    try:
+        d = date.fromisoformat(exam.get("exam_date", ""))
+    except (ValueError, TypeError):
+        return 2, 0
+    if d < date.today():
+        return 1, -d.toordinal()
+    return 0, d.toordinal()
+
+
+def _exam_days_left(exam: dict) -> int:
+    try:
+        return (date.fromisoformat(exam.get("exam_date", "")) - date.today()).days
+    except (ValueError, TypeError):
+        logger.debug("考试日期无法解析", exc_info=True)
+        return 999
+
+
+def _exam_card_for(panel, exam: dict, days_left: int, cache: dict) -> tuple["_ExamCard", str]:
+    """内容+剩余天数签名相同就复用；否则只重建这一张（复盘 269）。"""
+    cid = exam["id"]
+    card, old_sig = cache.get(cid, (None, ""))
+    sig = f"{exam!r}|{days_left}"
+    if card is not None and old_sig == sig:
+        return card, sig
+    if card is not None:
+        panel._card_layout.removeWidget(card)
+        card.setParent(None)
+        card.deleteLater()
+    card = _ExamCard(exam, days_left)
+    card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    # pos 是**卡片**局部坐标 → 必须拿卡片当锚点（拿面板会偏）
+    card.customContextMenuRequested.connect(
+        lambda pos, ex=exam, c=card: panel._context_menu(pos, ex, c))
+    return card, sig
+
+
+def _sync_empty(panel, needed: bool) -> None:
+    """空态卡片单例：需要时建一次，有考试时删掉。"""
+    current = getattr(panel, "_empty_widget", None)
+    if needed and current is None:
+        from src.ui.widgets.empty_state import empty_state
+
+        current = empty_state(
+            tr("panel.exam.empty_title"), tr("panel.exam.empty_body"),
+            tr("panel.exam.btn_add"), lambda: panel._add_exam(), panel)
+        panel._card_layout.insertWidget(0, current, alignment=Qt.AlignmentFlag.AlignHCenter)
+        panel._empty_widget = current
+    elif not needed and current is not None:
+        panel._card_layout.removeWidget(current)
+        current.setParent(None)
+        current.deleteLater()
+        panel._empty_widget = None
+
+
+def _sync_exams(panel) -> None:
+    """考试列表差量刷新：复用量未变化的卡片，只增删/替换变化项（复盘 269）。"""
+    exams = sorted(panel._dm.exams.exams, key=_exam_sort_key)
+    cache: dict[str, tuple[_ExamCard, str]] = getattr(panel, "_exam_cards", {})
+    new = {e["id"]: _exam_card_for(panel, e, _exam_days_left(e), cache) for e in exams}
+    for eid, (card, _sig) in cache.items():
+        if eid not in new:
+            panel._card_layout.removeWidget(card)
+            card.setParent(None)
+            card.deleteLater()
+    for index, (card, _sig) in enumerate(new.values()):
+        panel._card_layout.insertWidget(index, card)
+    _sync_empty(panel, not new)
+    panel._exam_cards = new
+
+
 class _ExamCard(Card):
     """Card widget for one exam."""
 
@@ -243,37 +315,7 @@ class ExamPanel(QWidget):
         self._refresh()
 
     def _refresh(self) -> None:
-        # Clear old cards (keep stretch)
-        while self._card_layout.count() > 1:
-            item = self._card_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        exams = sorted(self._dm.exams.exams, key=lambda e: e.get("exam_date", ""))
-        today = date.today()
-
-        for e in exams:
-            exam_date = e.get("exam_date", "")
-            days_left = 999
-            try:
-                days_left = (date.fromisoformat(exam_date) - today).days
-            except (ValueError, TypeError):
-                logger.debug("ExamPanel._refresh 中忽略异常", exc_info=True)
-
-            card = _ExamCard(e, days_left)
-            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            # pos 是**卡片**局部坐标 → 必须拿卡片当锚点（拿面板会偏）
-            card.customContextMenuRequested.connect(
-                lambda pos, ex=e, c=card: self._context_menu(pos, ex, c))
-            self._card_layout.insertWidget(self._card_layout.count() - 1, card)
-
-        if not exams:
-            from src.ui.widgets.empty_state import empty_state
-
-            self._card_layout.insertWidget(0, empty_state(
-                tr("panel.exam.empty_title"), tr("panel.exam.empty_body"),
-                tr("panel.exam.btn_add"), lambda: self._add_exam(), self),
-                alignment=Qt.AlignmentFlag.AlignHCenter)
+        _sync_exams(self)
 
     def _add_exam(self, exam: dict | None = None) -> None:
         dlg = ExamDialog(exam, self)
