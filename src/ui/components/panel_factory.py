@@ -74,10 +74,12 @@ class PanelSlot(QWidget):
         `decided` 是**调用方已经算好的判断**（合并路径用它避免重复分派）：
         `True` = 该刷，`False` = 不该刷，`None` = 交给 `refresh` 回调自己判断。
         """
+        # ⚠ `decided=False` 要**先判**：调用方已判定不该刷，就不该进待办队列
+        # （否则等面板构造出来会补刷一次——2026-11-25 复盘 1918 实测）。
+        if decided is False:
+            return
         if self._panel is None:
             self._pending.append(event)
-            return
-        if decided is False:
             return
         if decided is True:
             self._refresh_direct(self._panel)

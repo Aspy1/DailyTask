@@ -297,12 +297,14 @@ def _counts(runs: list[dict]) -> dict:
             out["failed"] += 1
             continue
         out["ok"].append(run)
-        out["goals"] += run["met"]
-        out["total"] += run["total"]
-        out["latency"] += run["elapsed"]
-        out["wrong"] += 1 if (run["claimed_done"] and run["met"] < run["total"]) else 0
-        out["reworked"] += 1 if run["reworked"] else 0
-        out["doubled"] += 1 if run["double_effect"] else 0
+        met = int(run.get("met") or 0)
+        total = int(run.get("total") or 0)
+        out["goals"] += met
+        out["total"] += total
+        out["latency"] += float(run.get("elapsed") or 0.0)
+        out["wrong"] += 1 if (run.get("claimed_done") and met < total) else 0
+        out["reworked"] += 1 if run.get("reworked") else 0
+        out["doubled"] += 1 if run.get("double_effect") else 0
     return out
 
 

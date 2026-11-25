@@ -29,6 +29,12 @@ def add_course_to_slots(slot_data: dict[int, list[dict]], course: dict) -> None:
 def add_plan_to_slots(slot_data: dict[int, list[dict]], plan: dict) -> None:
     """把单条计划写入其时段。"""
     ts = plan.get("time_slot", 0)
+    # ⚠ 脏数据（None / "3" / 3.7）会让 `1 <= ts <= 6` 抛 TypeError，整页刷新失败
+    # （2026-11-25 复盘 2002）。这里统一折成 int：字符串数字可用，其余按 0 丢弃。
+    try:
+        ts = int(ts) if not isinstance(ts, bool) else 0
+    except (TypeError, ValueError):
+        ts = 0
     if 1 <= ts <= 6:
         slot_data[ts].append({
             "type": "plan",

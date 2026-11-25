@@ -110,14 +110,16 @@ def count_to(label, value: float, fmt: str = "{:.0f}",
         label.setText(fmt.format(value))
         return None
     match = re.search(r"-?\d+(?:\.\d+)?", label.text() or "")
-    start = float(match.group()) if match else value
+    start = float(match.group()) if match else float(value)
     if start == value:
         label.setText(fmt.format(value))
         return None
 
+    # ⚠ 两端都必须是 float：QVariantAnimation 对「起点 float / 终点 int」**不插值也不报错**
+    # （实测 valueChanged 0 次，数字停在旧值）——2026-11-25 复盘 1911。
     var = QVariantAnimation(label)
     var.setStartValue(start)
-    var.setEndValue(value)
+    var.setEndValue(float(value))
     var.setDuration(duration)
     var.setEasingCurve(EASING)
     var.valueChanged.connect(lambda v: label.setText(fmt.format(float(v))))

@@ -45,8 +45,11 @@ def decide(rows: list[dict]) -> dict:
     for label, key, allowed, note in BUDGETS:
         row = measured.get(key)
         if row is None:
-            results.append({"indicator": label, "measured": None, "pass": False,
-                            "note": f"没有测到「{key}」"})
+            # ⚠ 缺项也要给**同构的键**：`main` 会按 `budget_pct` 打印，
+            # 少一个键就是 KeyError 崩溃（2026-11-25 复盘 1998/1999 实测）。
+            results.append({"indicator": label, "measured": None,
+                            "improvement_pct": None, "budget_pct": allowed,
+                            "pass": False, "note": f"没有测到「{key}」"})
             continue
         p95 = row["p95_improvement_pct"]
         results.append({"indicator": label, "improvement_pct": p95,

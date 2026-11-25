@@ -71,6 +71,10 @@ class CategoryFilter(QWidget):
         return self._value
 
     def _pick(self, key: str) -> None:
+        # ⚠ 未知 key 必须忽略：否则 value 变成一个无按钮匹配的值，
+        # 三档全无高亮、`visible()` 又会把三页内容全滤掉（2026-11-25 复盘 1954）。
+        if key not in self._buttons:
+            return
         if key == self._value:
             return
         self._value = key
