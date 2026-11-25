@@ -365,9 +365,11 @@ class HabitPanel(QWidget):
             """)
         except Exception:
             logger.debug("HabitPanel.refresh_theme 中忽略异常", exc_info=True)
-        # Rebuild cards to pick up colors
+        # 卡片内联色已由全局 `remap_stylesheets()` 换成新主题色；只需重绘，
+        # 不再重建整页（复盘 280：旧实现在这里调用 `_refresh()`）。
         try:
-            self._refresh()
+            for card in self._grid.findChildren(_HabitCard):
+                card.update()
         except Exception:
             logger.debug("HabitPanel.refresh_theme 中忽略异常", exc_info=True)
 

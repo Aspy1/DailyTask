@@ -652,3 +652,46 @@ def test_inventory_badge_uses_token_tint(qapp) -> None:
     style = badge.styleSheet()
     assert get_colors()["red_tint"] in style
     assert "0.100" not in style          # 不再用 rgba(bc, 0.1) 现算（旧实现）
+
+
+# ── 280: 换肤时整页重建习惯卡片 ──────────────────────────────────────────
+
+def test_habit_refresh_theme_does_not_rebuild(qapp) -> None:
+    from PySide6.QtWidgets import QWidget
+
+    from src.ui.panels import habit_panel as hp
+
+    class FakeFab:
+        def setStyleSheet(self, _css: str) -> None:
+            pass
+
+    panel = hp.HabitPanel.__new__(hp.HabitPanel)
+    panel._fab = FakeFab()
+    panel._grid = QWidget()
+    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该重建整页"))
+
+    hp.HabitPanel.refresh_theme(panel)
+
+
+def test_habit_cards_get_remapped_to_new_theme(qapp, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication, QLabel, QWidget
+
+    from src.ui.panels.habit_panel import _HabitCard
+    from src.ui.styles import theme
+
+    # 别的测试可能已切到深色：本用例只验证 light→dark 映射，先固定 light
+    monkeypatch.setattr(theme, "_current_mode", "light")
+    monkeypatch.setattr(theme, "_color_cache", None)
+
+    holder = QWidget()
+    card = _HabitCard({"id": "h1", "name": "背单词", "schedule": {"type": "daily"}},
+                      True, False, parent=holder)
+    holder.show()
+    name = next(lbl for lbl in card.findChildren(QLabel) if lbl.text() == "背单词")
+
+    light_fg = theme.TOKENS["light"]["fg_primary"]
+    dark_fg = theme.TOKENS["dark"]["fg_primary"]
+    assert light_fg in name.styleSheet()
+
+    theme.remap_stylesheets(QApplication.instance(), "light", "dark")
+    assert dark_fg in name.styleSheet(), name.styleSheet()
