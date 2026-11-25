@@ -421,8 +421,6 @@ class ExpensePanel(QWidget):
         except Exception:
             logger.debug("ExpensePanel.refresh_theme 中忽略异常", exc_info=True)
 
-        # Refresh content to pick up any color changes
-        try:
-            self._refresh()
-        except Exception:
-            logger.debug("ExpensePanel.refresh_theme 中忽略异常", exc_info=True)
+        # 表格/汇总数字与数据无关，换肤只需重绘（内联色由全局 remap 覆盖）；
+        # 旧实现调 `_refresh()` 重建全表行（复盘 290）。
+        self._table.viewport().update()

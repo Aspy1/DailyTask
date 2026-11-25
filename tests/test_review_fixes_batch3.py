@@ -718,3 +718,24 @@ def test_study_refresh_theme_does_not_rebuild(qapp) -> None:
 
     sp.StudyPanel.refresh_theme(panel)
     assert calls == [45], "紧急倒计时颜色要在换肤后恢复"
+
+
+# ── 290: 换肤时重建整张支出表 ────────────────────────────────────────────
+
+def test_expense_refresh_theme_does_not_rebuild_table(qapp) -> None:
+    from PySide6.QtWidgets import QTableWidget, QWidget
+
+    from src.ui.panels import expense_panel as ep
+
+    calls: list[str] = []
+    panel = QWidget()
+    panel._restyle_chrome = lambda: calls.append("chrome")
+    panel._table = QTableWidget(3, 4)
+    panel._btn_qss = lambda: "QPushButton {}"
+    panel._input_qss = lambda: ""
+    panel._combo_qss = lambda: ""
+    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该重建表格"))
+
+    ep.ExpensePanel.refresh_theme(panel)
+    assert calls == ["chrome"]
+    assert panel._table.rowCount() == 3, "原有行应保留"
