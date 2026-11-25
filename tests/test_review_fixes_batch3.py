@@ -1,5 +1,5 @@
 """第三批整改的回归测试（复盘 329/388/409/427/431/450）。"""
-# ruff: noqa: ANN003, ANN202, RUF012
+# ruff: noqa: ANN002, ANN003, ANN202, RUF012
 from __future__ import annotations
 
 from pathlib import Path
@@ -356,3 +356,127 @@ def test_build_slot_data_uses_period_count(qapp) -> None:
         [], [])
     assert data.get(7), "第 7 节应落在 7 号桶"
     assert len(data) == 8
+
+
+# ── 628: build_theme("dark") 里混进浅色 surface ──────────────────────────
+
+def test_build_theme_uses_argument_mode_for_surfaces() -> None:
+    from src.ui.styles import theme
+
+    dark_page = theme.TOKENS["dark"][theme.SURFACES["page"]]
+    light_page = theme.TOKENS["light"][theme.SURFACES["page"]]
+    assert dark_page != light_page
+
+    qss = theme.build_theme("dark")          # 全局 mode 仍是默认 light
+    assert f"QMainWindow {{ background-color: {dark_page}; }}" in qss
+    assert f"QMainWindow {{ background-color: {light_page}; }}" not in qss
+
+
+# ── 370: 开关几何写死 44/24，令牌改了会错位 ─────────────────────────────
+
+def test_toggle_switch_geometry_follows_tokens(qapp, monkeypatch) -> None:
+    from src.ui.widgets import toggle_switch as ts
+
+    calls: dict[str, list[tuple]] = {"round": [], "ellipse": []}
+
+    class FakePainter:
+        class RenderHint:
+            Antialiasing = 0
+
+        def __init__(self, *_a, **_k) -> None:
+            pass
+
+        def setRenderHint(self, *_a) -> None:
+            pass
+
+        def setBrush(self, *_a) -> None:
+            pass
+
+        def setPen(self, *_a) -> None:
+            pass
+
+        def drawRoundedRect(self, *args) -> None:
+            calls["round"].append(args)
+
+        def drawEllipse(self, *args) -> None:
+            calls["ellipse"].append(args)
+
+        def end(self) -> None:
+            pass
+
+    monkeypatch.setattr(ts, "QPainter", FakePainter)
+    monkeypatch.setattr(ts, "TOGGLE_W", 60)
+    monkeypatch.setattr(ts, "TOGGLE_H", 30)
+    monkeypatch.setattr(ts, "get_colors", lambda: {
+        "accent": "#111111", "fg_disabled": "#222222",
+        "fg_on_fill": "#333333", "focus_ring": "#444444"})
+
+    w = ts.ToggleSwitch()
+    w._checked = True
+    w.paintEvent(None)
+
+    assert calls["round"][0][:4] == (0, 0, 60, 30), calls["round"][0]
+    assert calls["round"][0][4:] == (15.0, 15.0)
+    # 滑块 = h-4 = 26，开态贴右侧：60-26-2 = 32
+    assert calls["ellipse"][0][:5] == (32, 2, 26, 26), calls["ellipse"][0]
+
+
+# ── 395: 换肤一整段 try，前面失败后面不刷新 ─────────────────────────────
+
+def test_schedule_refresh_theme_isolates_each_part(monkeypatch, caplog) -> None:
+    from src.ui.widgets.schedule_view import ScheduleView
+
+    ran: list[str] = []
+
+    def boom() -> None:
+        raise ValueError("脏数据")
+
+    view = ScheduleView.__new__(ScheduleView)
+    view._style_mode_buttons = lambda: ran.append("buttons")
+    view._hint_bar = type("H", (), {"refresh": staticmethod(lambda: ran.append("hint"))})()
+    view._category_filter = type("F", (), {"refresh_theme": staticmethod(boom)})()
+    view._course_panel = type("C", (), {"refresh_theme": staticmethod(lambda: ran.append("course"))})()
+    view._refresh = lambda force=False: ran.append(f"refresh:{force}")
+
+    viewer = ScheduleView.refresh_theme
+    with caplog.at_level("WARNING"):
+        viewer(view)
+
+    # 中间一步失败，后面的课程面板与内容刷新仍要执行
+    assert ran == ["buttons", "hint", "course", "refresh:True"], ran
+    assert any("category_filter" in r.getMessage() for r in caplog.records)
+
+
+# ── 275: 换主题整页重建考试卡 ────────────────────────────────────────────
+
+def test_exam_card_refresh_theme_restyles_labels(qapp, monkeypatch) -> None:
+    from src.ui.panels import exam_panel as ep
+
+    card = ep._ExamCard({"id": "e1", "course_name": "高数",
+                         "exam_date": "2026-12-01"}, 3)
+    real = ep.get_colors()
+    monkeypatch.setattr(ep, "get_colors", lambda: {
+        **real, "fg_primary": "#010203", "fg_secondary": "#040506",
+        "fg_hint": "#070809", "fg_on_fill": "#0a0b0c"})
+
+    card.refresh_theme()
+    assert "#010203" in card._name_lbl.styleSheet()
+    assert "#010203" in card._badge.styleSheet() or "#0a0b0c" in card._badge.styleSheet()
+
+
+def test_exam_panel_refresh_theme_reuses_cards(qapp) -> None:
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from src.ui.panels import exam_panel as ep
+
+    holder = QWidget()
+    panel = ep.ExamPanel.__new__(ep.ExamPanel)
+    panel._card_layout = QVBoxLayout(holder)
+    panel._card_layout.addStretch(1)
+    card = ep._ExamCard({"id": "e1", "course_name": "高数",
+                         "exam_date": "2026-12-01"}, 3)
+    panel._card_layout.insertWidget(0, card)
+    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该整页重建"))
+
+    ep.ExamPanel.refresh_theme(panel)
+    assert panel._card_layout.itemAt(0).widget() is card

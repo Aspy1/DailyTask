@@ -63,17 +63,23 @@ class ToggleSwitch(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
+        # 几何全部从令牌推导：设计改开关尺寸时轨道/滑块/焦点环才不会错位（复盘 370）
+        w, h = TOGGLE_W, TOGGLE_H
+        radius = h / 2
+        knob = h - 4
+        knob_x = w - knob - 2 if self._checked else 2
+
         track_color = QColor(c["accent"]) if self._checked else QColor(c["fg_disabled"])
         painter.setBrush(track_color)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(0, 0, 44, 24, 12, 12)
+        painter.drawRoundedRect(0, 0, w, h, radius, radius)
 
         painter.setBrush(QColor(c["fg_on_fill"]))
-        painter.drawEllipse(22 if self._checked else 2, 2, 20, 20)
+        painter.drawEllipse(knob_x, 2, knob, knob)
 
         if self.hasFocus():
             # 焦点环：全局关掉了系统焦点框却没补，键盘用户看不到自己在哪（U7）
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor(c["focus_ring"]), 2))
-            painter.drawRoundedRect(1, 1, 42, 22, 11, 11)
+            painter.drawRoundedRect(1, 1, w - 2, h - 2, (h - 2) / 2, (h - 2) / 2)
         painter.end()

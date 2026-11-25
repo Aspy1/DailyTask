@@ -97,13 +97,18 @@ def get_colors() -> dict:
     return _color_cache
 
 
-def surface_color(role: str) -> str:
-    """Resolve a surface role to the current theme's color value.
+def surface_color(role: str, mode: str | None = None) -> str:
+    """Resolve a surface role to a theme's color value.
 
     SURFACES holds token names, never raw color values; colors stay in one place,
     so theme switching needs no call-site changes. Unknown roles raise KeyError.
+
+    ⚠ 传 `mode` 时**只依赖入参**（不读全局 `_current_mode`）——`build_theme(mode)`
+    必须用它，否则会产出「深色 QSS 里混着浅色 surface」的混色表（复盘 628）。
     """
-    return get_colors()[SURFACES[role]]
+    if mode is None:
+        return get_colors()[SURFACES[role]]
+    return TOKENS.get(mode, TOKENS["light"])[SURFACES[role]]
 
 
 def elide_text(text: str, font: QFont, max_width: int) -> str:
@@ -455,7 +460,7 @@ def build_theme(mode: str) -> str:
 
 QFrame[frameShape="4"] {{ border: none; background: transparent; color: transparent; }} /* HLine dividers */
 
-QMainWindow {{ background-color: {surface_color("page")}; }}
+QMainWindow {{ background-color: {surface_color("page", mode)}; }}
 
 /* ── Top nav bar ─────────────────────────── */
 #topNav {{ background-color: {t["nav_bg"]}; border-bottom: 1px solid {t["border"]}; }}
@@ -538,21 +543,21 @@ QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QAbstractScrollArea::corner {{ background: transparent; }}
 
 /* ── Table ───────────────────────────────── */
-QTableWidget {{ background-color: {surface_color("content")}; alternate-background-color: {surface_color("row_alt")}; color: {t["fg_primary"]}; gridline-color: {t["divider"]}; border: none; font-size: {SIZE_BODY_S}px; }}
-QHeaderView::section {{ background-color: {surface_color("chrome")}; color: {t["fg_secondary"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: {LAYOUT["table_cell_pad_v"]}px {LAYOUT["table_cell_pad_h"]}px; min-height: {LAYOUT["table_header_height"]}px; font-weight: 600; font-size: {SIZE_BODY_S}px; }}
-QToolTip {{ background-color: {surface_color("elevated")}; color: {t["fg_primary"]}; border: 1px solid {t["border_strong"]}; border-radius: 8px; padding: 6px 10px; font-size: {SIZE_CAPTION}px; }}
+QTableWidget {{ background-color: {surface_color("content", mode)}; alternate-background-color: {surface_color("row_alt", mode)}; color: {t["fg_primary"]}; gridline-color: {t["divider"]}; border: none; font-size: {SIZE_BODY_S}px; }}
+QHeaderView::section {{ background-color: {surface_color("chrome", mode)}; color: {t["fg_secondary"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: {LAYOUT["table_cell_pad_v"]}px {LAYOUT["table_cell_pad_h"]}px; min-height: {LAYOUT["table_header_height"]}px; font-weight: 600; font-size: {SIZE_BODY_S}px; }}
+QToolTip {{ background-color: {surface_color("elevated", mode)}; color: {t["fg_primary"]}; border: 1px solid {t["border_strong"]}; border-radius: 8px; padding: 6px 10px; font-size: {SIZE_CAPTION}px; }}
 
 /* ── Named widgets ───────────────────────── */
 #fnTabs, #aiPanel {{ background-color: transparent; }}
-#courseBar, #taskBar {{ background-color: {surface_color("chrome")}; border-bottom: 1px solid {t["divider"]}; }}  /* static chrome shares the footer surface */
-#courseFooter, #taskFooter {{ background-color: {surface_color("chrome")}; border-top: 1px solid {t["divider"]}; }}
+#courseBar, #taskBar {{ background-color: {surface_color("chrome", mode)}; border-bottom: 1px solid {t["divider"]}; }}  /* static chrome shares the footer surface */
+#courseFooter, #taskFooter {{ background-color: {surface_color("chrome", mode)}; border-top: 1px solid {t["divider"]}; }}
 #aiChat {{ background-color: {t["chat_bg"]}; border: none; }}
 #aiHeader {{ background-color: {t["sidebar_bg"]}; border-bottom: 1px solid {t["border"]}; }}
 #aiInputContainer {{ background-color: {t["sidebar_bg"]}; border-top: 1px solid {t["border"]}; }}
 #courseCount, #taskCount {{ color: {t["fg_hint"]}; font-size: {SIZE_TINY}px; border: none; }}  /* footer font size has one source (A5) */
-#taskTable {{ background-color: {surface_color("content")}; color: {t["fg_primary"]}; border: none; font-size: {SIZE_CAPTION}px; }}
+#taskTable {{ background-color: {surface_color("content", mode)}; color: {t["fg_primary"]}; border: none; font-size: {SIZE_CAPTION}px; }}
 #taskTable::item {{ padding: {LAYOUT["table_cell_pad_v"]}px {LAYOUT["table_cell_pad_h"]}px; min-height: {LAYOUT["table_row_height"]}px; border-bottom: 1px solid {t["divider"]}; }}
-#taskTable::item:alternate {{ background-color: {surface_color("row_alt")}; }}
+#taskTable::item:alternate {{ background-color: {surface_color("row_alt", mode)}; }}
 """
 
 

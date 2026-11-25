@@ -530,14 +530,24 @@ class ScheduleView(QWidget):
 
 
     def refresh_theme(self) -> None:
-        try:
-            self._style_mode_buttons()
-            self._hint_bar.refresh()
-            self._category_filter.refresh_theme()
-            self._course_panel.refresh_theme()
-            self._refresh(force=True)
-        except Exception:
-            logger.debug("ScheduleView.refresh_theme 中忽略异常", exc_info=True)
+        # 逐部件隔离：旧实现一整段 try，前面一步抛异常 → 后面的内容刷新不执行，
+        # 用户看到「工具栏变了、内容没变」（复盘 395）。
+        steps = (
+            ("mode_buttons", self._style_mode_buttons),
+            ("hint_bar", self._hint_bar.refresh),
+            ("category_filter", self._category_filter.refresh_theme),
+            ("course_panel", self._course_panel.refresh_theme),
+            ("refresh", lambda: self._refresh(force=True)),
+        )
+        failed: list[str] = []
+        for name, step in steps:
+            try:
+                step()
+            except Exception:
+                failed.append(name)
+                logger.warning("日程页换肤失败：%s", name, exc_info=True)
+        if failed:
+            logger.warning("日程页换肤有 %d 个部件失败：%s", len(failed), "、".join(failed))
 
     # ── Right-click menus ──────────────────────────────────
 

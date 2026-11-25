@@ -50,6 +50,7 @@ class _ExamCard(Card):
         super().__init__("item", pad="spacing_none", bg=bg_key,
                          hover_bg="accent_bg", parent=parent)
         self._exam = exam
+        self._days_left = days_left
 
         self.setMinimumHeight(LAYOUT["card_min_height_xxl"])
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -62,26 +63,50 @@ class _ExamCard(Card):
         layout.setSpacing(12)
 
         # Left: countdown badge
-        layout.addWidget(self._make_badge(days_left, c))
+        self._badge = self._make_badge(days_left, c)
+        layout.addWidget(self._badge)
 
         # Center: info
         info = QVBoxLayout()
         info.setSpacing(4)
 
-        name_lbl = QLabel(exam.get("course_name", ""))
-        name_lbl.setStyleSheet(f"color: {c['fg_primary'] if days_left >= 0 else c['fg_secondary']}; font-size: {SIZE_BODY_M}px; font-weight: 600; border: none; background: transparent;")
-        info.addWidget(name_lbl)
+        self._name_lbl = QLabel(exam.get("course_name", ""))
+        self._name_lbl.setStyleSheet(f"color: {c['fg_primary'] if days_left >= 0 else c['fg_secondary']}; font-size: {SIZE_BODY_M}px; font-weight: 600; border: none; background: transparent;")
+        info.addWidget(self._name_lbl)
 
-        date_lbl = QLabel(f"📅 {exam.get('exam_date', '')}")
-        date_lbl.setStyleSheet(f"color: {accent_color}; font-size: {SIZE_BODY_S}px; border: none; background: transparent;")
-        info.addWidget(date_lbl)
+        self._date_lbl = QLabel(f"📅 {exam.get('exam_date', '')}")
+        self._date_lbl.setStyleSheet(f"color: {accent_color}; font-size: {SIZE_BODY_S}px; border: none; background: transparent;")
+        info.addWidget(self._date_lbl)
 
-        detail = self._make_detail_label(exam, c)
-        if detail is not None:
-            info.addWidget(detail)
+        self._detail_lbl = self._make_detail_label(exam, c)
+        if self._detail_lbl is not None:
+            info.addWidget(self._detail_lbl)
 
         layout.addLayout(info, stretch=1)
         layout.addStretch()
+
+    def refresh_theme(self) -> None:
+        """只重设子标签颜色，不重建卡片（复盘 275）。
+
+        换主题时整页重建会丢掉滚动位置与悬停状态，考试越多越慢；
+        卡片底色本来就在 `paintEvent` 里现取令牌，这里只需把写死 QSS 的标签重刷。
+        """
+        c = get_colors()
+        _, accent_key = self._make_urgency_keys(self._days_left)
+        positive = self._days_left >= 0
+        self._name_lbl.setStyleSheet(
+            f"color: {c['fg_primary'] if positive else c['fg_secondary']};"
+            f" font-size: {SIZE_BODY_M}px; font-weight: 600;"
+            " border: none; background: transparent;")
+        self._date_lbl.setStyleSheet(
+            f"color: {c[accent_key]}; font-size: {SIZE_BODY_S}px;"
+            " border: none; background: transparent;")
+        if self._detail_lbl is not None:
+            self._detail_lbl.setStyleSheet(
+                f"color: {c['fg_hint']}; font-size: {SIZE_CAPTION}px;"
+                " border: none; background: transparent;")
+        self._badge.setStyleSheet(self._badge_qss(self._days_left, c))
+        self.update()
 
     @staticmethod
     def _make_urgency_keys(days_left: int) -> tuple[str, str]:
@@ -111,27 +136,31 @@ class _ExamCard(Card):
         **圆角方块**而不是圆（2026-10-18 用户看渲染图发现的）。
         """
         if days_left < 0:
-            text, fg, bg, weight = tr("panel.exam.badge_past"), c["fg_hint"], c["bg_input"], 600
+            text = tr("panel.exam.badge_past")
         elif days_left == 0:
-            text, fg, bg, weight = (tr("panel.exam.badge_today"),
-                                    c["fg_on_fill"], c["red_fill"], 700)
-        elif days_left <= 7:
-            text, fg, bg, weight = (tr("panel.exam.badge_days_left", days=days_left),
-                                    c["fg_on_fill"], c["red_fill"], 700)
-        elif days_left <= 15:
-            text, fg, bg, weight = (tr("panel.exam.badge_days_left", days=days_left),
-                                    c["fg_on_fill"], c["orange_fill"], 700)
+            text = tr("panel.exam.badge_today")
         else:
-            text, fg, bg, weight = (tr("panel.exam.badge_days_left", days=days_left),
-                                    c["fg_secondary"], c["bg_input"], 600)
+            text = tr("panel.exam.badge_days_left", days=days_left)
 
         badge = QLabel(text)
         badge.setFixedSize(CIRCLE_BADGE, CIRCLE_BADGE)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setStyleSheet(
-            f"color: {fg}; font-size: {SIZE_BODY_S}px; font-weight: {weight};"
-            f" background: {bg}; border-radius: {CIRCLE_BADGE // 2}px;")
+        badge.setStyleSheet(_ExamCard._badge_qss(days_left, c))
         return badge
+
+    @staticmethod
+    def _badge_qss(days_left: int, c: dict) -> str:
+        """徽章样式（创建与换肤共用，避免两份颜色表）。"""
+        if days_left < 0:
+            fg, bg, weight = c["fg_hint"], c["bg_input"], 600
+        elif days_left <= 7:
+            fg, bg, weight = c["fg_on_fill"], c["red_fill"], 700
+        elif days_left <= 15:
+            fg, bg, weight = c["fg_on_fill"], c["orange_fill"], 700
+        else:
+            fg, bg, weight = c["fg_secondary"], c["bg_input"], 600
+        return (f"color: {fg}; font-size: {SIZE_BODY_S}px; font-weight: {weight};"
+                f" background: {bg}; border-radius: {CIRCLE_BADGE // 2}px;")
 
     @staticmethod
     def _make_detail_label(exam: dict, c: dict) -> QLabel | None:
@@ -294,7 +323,15 @@ class ExamPanel(QWidget):
         self._refresh()
 
     def refresh_theme(self) -> None:
-        self._refresh()
+        # 有考试卡就原地换色（复盘 275）；空状态/无卡时才整页重建
+        cards = [self._card_layout.itemAt(i).widget()
+                 for i in range(self._card_layout.count())]
+        cards = [w for w in cards if isinstance(w, _ExamCard)]
+        if not cards:
+            self._refresh()
+            return
+        for card in cards:
+            card.refresh_theme()
 
 
 class ExamDialog(QDialog):
