@@ -238,7 +238,8 @@ def cmd_consume(args) -> None:
     （`inventory.apply_consume`）—— 老实现两边各写一份，且用整除把散片丢掉（F1 / P1）。
     """
     data = load("inventory.json")
-    amount = args.amount or 1
+    # AI 的命名空间只带显式传入的选项 → `args.amount` 可能不存在（复盘 427）
+    amount = int(getattr(args, "amount", 1) or 1)
     for it in data.get("items", []):
         if it["id"] != args.id:
             continue

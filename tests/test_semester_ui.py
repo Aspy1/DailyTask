@@ -78,8 +78,13 @@ def test_week_label_active_shows_plain_week(qapp, tmp_path) -> None:
 
 # ── 对话框 ──────────────────────────────────────────────────
 
-def test_dialog_creates_semester_and_sets_current(qapp, tmp_path) -> None:
+def test_dialog_creates_semester_and_sets_current(qapp, tmp_path, monkeypatch) -> None:
     from src.models.semester import season_start_for
+    from src.ui.widgets import semester_dialog
+
+    # 新建学期现在先弹确认（复盘 409）：测试里直接答 Yes
+    monkeypatch.setattr(semester_dialog.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: semester_dialog.QMessageBox.StandardButton.Yes))
     from src.ui.widgets.semester_dialog import SemesterDialog
 
     dm = DataManager(tmp_path)

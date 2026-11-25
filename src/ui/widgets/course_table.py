@@ -221,8 +221,11 @@ def toggle_course_attendance(dm, course_id: str) -> bool:
     conf = dict(course.get("reminders") or {})
     conf["attendance"] = not conf.get("attendance", False)
     conf.setdefault("lead_minutes", ATTENDANCE_LEAD_MINUTES)
+    before = dict(course.get("reminders") or {})
     dm.courses.update_course(course_id, {"reminders": conf})
-    dm.courses.save()
+    if not dm.courses.save():
+        dm.courses.update_course(course_id, {"reminders": before})   # 回滚（复盘 450）
+        return bool(before.get("attendance", False))
     dm.data_changed.emit("course")
     return bool(conf["attendance"])
 
@@ -231,6 +234,23 @@ def toggle_course_attendance(dm, course_id: str) -> bool:
 # 保证"内容所需宽度"，装不下时由表格自己的滚动条接手。
 DAY_COL_MIN_WIDTH = 96
 ROW_MIN_HEIGHT = 56
+
+
+def _slot_bounds(slot: dict, period_count: int) -> tuple[int, int, int] | None:
+    """把一节课的 `start/end` 折成 0 基行号；脏数据返回 None（复盘 388）。
+
+    单门课的坏数据不该让整张课表画不出来。
+    """
+    try:
+        raw_start = int(slot.get("start") or 0)
+        raw_end = int(slot.get("end") or 0)
+    except (TypeError, ValueError):
+        return None
+    start = raw_start - 1
+    end = min(raw_end, period_count)
+    if start < 0 or start >= end:
+        return None
+    return start, end, raw_start
 
 
 class CourseTable(QTableWidget):
@@ -389,11 +409,11 @@ class CourseTable(QTableWidget):
             if day < 0 or day > 6:
                 continue
             for slot in course.get("time_slots", []):
-                start = slot["start"] - 1
-                end = min(slot["end"], self._period_count)
-                if start < 0 or start >= end:
+                bounds = _slot_bounds(slot, self._period_count)
+                if bounds is None:
                     continue
-                cell = (course.get("day_of_week", 1), slot["start"])
+                start, end, raw_start = bounds
+                cell = (course.get("day_of_week", 1), raw_start)
                 if cell in self._last_conflicts:
                     if cell in drawn:
                         continue

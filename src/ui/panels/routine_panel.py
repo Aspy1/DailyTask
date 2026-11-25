@@ -324,7 +324,10 @@ class RoutinePanel(QWidget):
     # ── 交互 ────────────────────────────────────────────────
 
     def _save_and_refresh(self) -> None:
-        self._dm.routines.save()
+        if not self._dm.routines.save():
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            return                      # 写盘失败不 emit、不刷新（复盘 329）
         self._dm.data_changed.emit("routine")
         self._refresh()
 

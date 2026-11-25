@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QSpinBox,
     QVBoxLayout,
 )
@@ -232,11 +233,22 @@ class SemesterDialog(QDialog):
         qdate = self._start_input.date()
         start = date(qdate.year(), qdate.month(), qdate.day())
         name = self._name_input.text().strip() or start.isoformat()
-        self._dm.create_semester(
-            name=name, start=start,
-            total_weeks=self._weeks_input.value(),
-            period_count=self._periods_input.value(),
-            exam_weeks=self._exam_input.value())
+        weeks = self._weeks_input.value()
+        periods = self._periods_input.value()
+        exam = self._exam_input.value()
+        # 破坏性操作：先让人看清"要建什么、切到哪里"（复盘 409）
+        answer = QMessageBox.question(
+            self, tr("dialog.semester.confirm_create_title"),
+            tr("dialog.semester.confirm_create_body", name=name,
+               start=start.isoformat(), weeks=weeks, exam=exam, periods=periods))
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        sid = self._dm.create_semester(
+            name=name, start=start, total_weeks=weeks,
+            period_count=periods, exam_weeks=exam)
+        if not sid:
+            self._issues_label.setText(tr("dialog.semester.create_failed"))
+            return
         self._refresh()
         self._issues_label.setText(tr("dialog.semester.created", name=name))
         self._issues_label.setStyleSheet(

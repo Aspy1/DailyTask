@@ -6,7 +6,6 @@
   "semester.state.exam": "期末周",
   "semester.state.expired": "学期已结束",
   "semester.tooltip": "点击管理学期（新建 / 切换 / 查看数据问题）",
-
   "semester.issue.id_missing": "学期缺少 id",
   "semester.issue.start_date_missing": "学期缺少开始日期",
   "semester.issue.start_date_unparsable": "开始日期无法识别（应为 YYYY-MM-DD）",
@@ -22,7 +21,6 @@
   "semester.issue.course_weeks_out_of_range": "有课程的周次范围超出学期",
   "semester.issue.course_day_out_of_range": "有课程的星期不在 1–7",
   "semester.issue.course_slots_invalid": "有课程的节次无效（空 / 起止颠倒 / 超出节次上限）",
-
   "dialog.semester.title": "学期管理",
   "dialog.semester.issue_course_weeks_detail": "：{courses}，共 {count} 门",
   "dialog.semester.section_current": "当前学期",
@@ -45,5 +43,8 @@
   "dialog.semester.switch_failed": "切换失败：学期不存在",
   "dialog.semester.range_hint": "起止 {start} ~ {end}（{total} 教学周 + {exam} 期末周）",
   "dialog.semester.current_marker": "（当前）",
-  "dialog.semester.current_missing_hint": "当前没有可用学期，请新建一个，或在下面选择一个"
+  "dialog.semester.current_missing_hint": "当前没有可用学期，请新建一个，或在下面选择一个",
+  "dialog.semester.confirm_create_title": "新建学期？",
+  "dialog.semester.confirm_create_body": "将创建并切换到学期「{name}」\n起始 {start} · {weeks} 教学周 + {exam} 期末周 · 每天 {periods} 节\n\n新学期的课程/作业/考试从空白开始，共享数据（习惯/记账/库存等）保留。",
+  "dialog.semester.create_failed": "新建失败：学期没有创建出来，请检查数据目录权限后重试。"
 }

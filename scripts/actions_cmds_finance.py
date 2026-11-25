@@ -30,7 +30,7 @@ def cmd_finance_set(args) -> None:
         finance[field] = _money(raw, field)
         changed.append(field)
     if not changed:
-        raise ActionError("finance_set 至少要给一个：--balance / --income / --fixed")
+        raise ActionError("finance_set 至少要给一个：--balance / --monthly-income / --fixed-expenses")
     finance["updated_at"] = now_iso()
     save("expenses.json", data)
     emit("OK finance_set | " + "、".join(
