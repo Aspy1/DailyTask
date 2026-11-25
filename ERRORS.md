@@ -83,6 +83,7 @@
 | 性能对照边界含数据准备/两种实现量出无差别/回退开关失效 | #066 | 性能/测量 |
 | 导航键当事件域名比对/数据事件静默不刷/只有同名面板生效 | #067 | UI/事件 |
 | 同进程连跑两种模式测内存/后跑那次永远更高/Qt 原生内存不计入 tracemalloc | #068 | 性能/测量 |
+| 控件只摘出布局不解除父子/延迟销毁时访问冲突/测试 teardown 崩进程 | #069 | UI/内存 |
 
 ---
 
@@ -1253,3 +1254,20 @@ CI/本机没有同名服务在跑；"本机偶尔红"往往不是 flaky，而是
 
 **教训**：内存对照必须"一次测量一个进程"。另外口径要按手册要求用**进程树私有提交量**
 （系统指标），`tracemalloc` 只能用来定位"是不是 Python 对象泄漏"，不能当总内存。
+
+### #069 | 2026-11-26 | 控件只 `removeWidget` 不 `setParent(None)` → 延迟销毁时进程崩溃
+
+**症状**：把学习面板的三段列表改成"按签名复用控件"后，`pytest` 在
+`test_study_panel.py::test_panel_review_button_advances_mistake` 的 cleanup 阶段
+稳定 `Windows fatal exception: access violation`（单跑该文件也复现）。
+
+**根因**：复用控件时用 `layout.removeWidget(w)` 把旧控件摘出布局，但**没有解除父子关系**，
+随后 `w.deleteLater()`。控件仍是面板子控件，Qt 在 `sendPostedEvents(DeferredDelete)`
+里销毁它时，Python 侧仍有包装器引用（列表缓存/局部变量）→ 双重释放。
+
+**修复**：`_drop_widget` 按旧 `_clear()` 的顺序执行：`removeWidget` → `setParent(None)`
+→ `deleteLater()`。改后全量 `pytest` 1557 passed。
+
+**教训**：Qt 控件"从布局移除"≠"从父对象移除"。延迟销毁前要么先断开父子
+（本项目旧代码的约定），要么确认没有任何 Python 侧引用；两者缺一都可能崩在
+`DeferredDelete` 处理阶段，而不是抛出可捕获的异常。

@@ -883,3 +883,84 @@ def test_habit_refresh_drops_card_and_keeps_single_empty_hint(qapp) -> None:
     hint = panel._empty_hint
     HabitPanel._refresh(panel)                        # 再刷一次不应重复加提示
     assert panel._empty_hint is hint
+
+
+# ── 316: 学习页每次刷新都重建到期/本周/模考 ──────────────────────────────
+
+def _fake_study_panel():
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from src.ui.panels import study_panel as sp
+
+    due = [{"id": "m1", "subject": "s1", "topic": "函数", "next_review": "2026-11-26"},
+           {"id": "m2", "subject": "s2", "topic": "积分", "next_review": "2026-11-27"}]
+    subjects = [{"id": "s1", "name": "数学", "target_minutes": 60},
+                {"id": "s2", "name": "英语", "target_minutes": 30}]
+    mocks = [{"date": "2026-11-20", "subject": "s1", "score": 100,
+              "full_score": 150, "duration_minutes": 180}]
+
+    class FakeStudy:
+        @staticmethod
+        def subject_name(sid: str) -> str:
+            return {"s1": "数学", "s2": "英语"}.get(sid, sid)
+
+        @staticmethod
+        def mock_history(limit: int) -> list[dict]:
+            return mocks[:limit]
+
+    FakeStudy.subjects = subjects
+
+    holder = QWidget()
+    main = QVBoxLayout(holder)
+    panel = QWidget()
+    panel._dm = type("DM", (), {"study": FakeStudy()})()
+    panel._due_layout = QVBoxLayout()
+    panel._week_layout = QVBoxLayout()
+    panel._mock_layout = QVBoxLayout()
+    for sub in (panel._due_layout, panel._week_layout, panel._mock_layout):
+        main.addLayout(sub)
+    panel._progress_qss = lambda: ""
+    panel._due_card = lambda mistake: sp.StudyPanel._due_card(panel, mistake)
+    panel._review = lambda mid: None
+    panel._master = lambda mid: None
+    return sp.StudyPanel, panel, holder, due, mocks
+
+
+def test_study_due_cards_reuse_unchanged(qapp) -> None:
+    StudyPanel, panel, _holder, due, _mocks = _fake_study_panel()
+    StudyPanel._render_due(panel, due)
+    first = dict(panel._due_cards)
+    StudyPanel._render_due(panel, due)
+    assert panel._due_cards["m1"][0] is first["m1"][0]
+    assert panel._due_cards["m2"][0] is first["m2"][0]
+
+    due[1]["topic"] = "积分（换元）"
+    StudyPanel._render_due(panel, due)
+    assert panel._due_cards["m1"][0] is first["m1"][0], "未变化卡片应复用"
+    assert panel._due_cards["m2"][0] is not first["m2"][0], "变化卡片应替换"
+
+
+def test_study_week_rows_reuse_unchanged(qapp) -> None:
+    StudyPanel, panel, _holder, _due, _mocks = _fake_study_panel()
+    StudyPanel._render_week(panel, {"s1": 120, "s2": 30})
+    first = dict(panel._week_rows)
+    StudyPanel._render_week(panel, {"s1": 120, "s2": 30})
+    assert panel._week_rows["s1"][0] is first["s1"][0]
+    assert panel._week_rows["s2"][0] is first["s2"][0]
+
+    StudyPanel._render_week(panel, {"s1": 180, "s2": 30})
+    assert panel._week_rows["s1"][0] is not first["s1"][0]
+    assert panel._week_rows["s2"][0] is first["s2"][0], "其它科不应重建"
+
+
+def test_study_mocks_reuse_labels(qapp) -> None:
+    StudyPanel, panel, _holder, _due, mocks = _fake_study_panel()
+    StudyPanel._render_mocks(panel)
+    first = list(panel._mock_labels)
+    StudyPanel._render_mocks(panel)
+    assert panel._mock_labels[0][0] is first[0][0]
+
+    mocks[0]["score"] = 120
+    StudyPanel._render_mocks(panel)
+    assert panel._mock_labels[0][0] is first[0][0], "同一标签应只改文本"
+    assert panel._mock_labels[0][1] != first[0][1]

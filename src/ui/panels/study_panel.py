@@ -52,6 +52,147 @@ def _clear(layout: QVBoxLayout) -> None:
             widget.deleteLater()
 
 
+def _place_in_order(layout, mapping: dict) -> None:
+    """按 `mapping` 的顺序把控件摆进 layout（`insertWidget` 会移动已有控件）。"""
+    for index, (widget, _sig) in enumerate(mapping.values()):
+        layout.insertWidget(index, widget)
+
+
+def _ensure_placeholder(panel, layout, attr: str, text: str, needed: bool) -> None:
+    """空态标签的单例管理：需要时只建一次，不需要时删掉。"""
+    label = getattr(panel, attr, None)
+    if needed and label is None:
+        label = QLabel(text)
+        label.setStyleSheet(f"color: {get_colors()['fg_hint']}; font-size: {SIZE_BODY_S}px;")
+        layout.addWidget(label)
+        setattr(panel, attr, label)
+    elif not needed and label is not None:
+        layout.removeWidget(label)
+        label.deleteLater()
+        setattr(panel, attr, None)
+
+
+def _drop_widget(layout, widget) -> None:
+    # 与旧 `_clear()` 同一顺序：先摘出布局、断开父子、再延迟销毁
+    layout.removeWidget(widget)
+    widget.setParent(None)
+    widget.deleteLater()
+
+
+def _due_card_for(panel, mistake: dict, cache: dict) -> tuple[QWidget, str]:
+    card, old_sig = cache.get(mistake["id"], (None, ""))
+    sig = repr(mistake)
+    if card is not None and old_sig == sig:
+        return card, sig
+    if card is not None:
+        _drop_widget(panel._due_layout, card)
+    return panel._due_card(mistake), sig
+
+
+def _sync_due(panel, due: list[dict]) -> None:
+    """到期复习卡：按 `repr(mistake)` 复用，只替换变化的卡（复盘 316）。"""
+    layout = panel._due_layout
+    cache: dict[str, tuple[QWidget, str]] = getattr(panel, "_due_cards", {})
+    new = {m["id"]: _due_card_for(panel, m, cache) for m in due[:10]}
+    for mid, (old_card, _sig) in cache.items():
+        if mid not in new:
+            _drop_widget(layout, old_card)
+    _ensure_placeholder(panel, layout, "_due_empty", tr("study.due_empty"), not new)
+    _place_in_order(layout, new)
+    panel._due_cards = new
+
+
+def _make_week_row(panel, subject: dict, minutes: int, target: int) -> QWidget:
+    """一行「科目 + 进度条 + 分钟数」（最小单位，供 `_sync_week` 复用）。"""
+    row = QWidget()
+    row.setStyleSheet("background: transparent;")
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(4, 2, 4, 2)
+    layout.setSpacing(8)
+    name = QLabel(str(subject.get("name") or subject["id"]))
+    name.setFixedWidth(LAYOUT["name_width"])
+    name.setStyleSheet(f"color: {get_colors()['fg_primary']}; font-size: {SIZE_BODY_S}px;")
+    layout.addWidget(name)
+    bar = QProgressBar()
+    bar.setTextVisible(False)
+    bar.setRange(0, 100)
+    bar.setValue(min(100, int(minutes * 100 / target)) if target else 0)
+    bar.setFixedHeight(LAYOUT["progress_height"])
+    bar.setStyleSheet(panel._progress_qss())
+    layout.addWidget(bar, stretch=1)
+    value = QLabel(tr("study.week_line", minutes=minutes, target=target))
+    value.setStyleSheet(f"color: {get_colors()['fg_secondary']};"
+                        f" font-size: {SIZE_CAPTION}px;")
+    layout.addWidget(value)
+    return row
+
+
+def _week_row_for(panel, subject: dict, minutes: int, target: int,
+                  cache: dict) -> tuple[QWidget, str]:
+    sid = str(subject["id"])
+    sig = f"{minutes}|{target}|{subject.get('name')}"
+    row, old_sig = cache.get(sid, (None, ""))
+    if row is not None and old_sig == sig:
+        return row, sig
+    if row is not None:
+        _drop_widget(panel._week_layout, row)
+    return _make_week_row(panel, subject, minutes, target), sig
+
+
+def _sync_week(panel, week_by_subject: dict[str, int]) -> None:
+    """本周各科：按「分钟/目标/科名」签名复用整行（复盘 316）。"""
+    layout = panel._week_layout
+    cache: dict[str, tuple[QWidget, str]] = getattr(panel, "_week_rows", {})
+    new = {}
+    for subject in panel._dm.study.subjects:
+        sid = str(subject["id"])
+        minutes = int(week_by_subject.get(sid, 0))
+        target = int(subject.get("target_minutes") or 0) * 7
+        new[sid] = _week_row_for(panel, subject, minutes, target, cache)
+    for sid, (row, _sig) in cache.items():
+        if sid not in new:
+            _drop_widget(layout, row)
+    _place_in_order(layout, new)
+    panel._week_rows = new
+
+
+def _mock_texts(panel) -> list[str]:
+    return [tr("study.mock_line", date=m.get("date", ""),
+               subject=panel._dm.study.subject_name(str(m.get("subject") or "")),
+               score=int(m.get("score") or 0),
+               full=int(m.get("full_score") or 150),
+               duration=int(m.get("duration_minutes") or 0))
+            for m in panel._dm.study.mock_history(limit=5)]
+
+
+def _sync_mock_labels(panel, texts: list[str]) -> None:
+    layout = panel._mock_layout
+    labels: list[tuple[QLabel, str]] = getattr(panel, "_mock_labels", [])
+    for index, text in enumerate(texts):
+        if index < len(labels):
+            label, old = labels[index]
+            if old != text:
+                label.setText(text)
+            labels[index] = (label, text)
+        else:
+            label = QLabel(text)
+            label.setStyleSheet(f"color: {get_colors()['fg_secondary']};"
+                                f" font-size: {SIZE_BODY_S}px;")
+            layout.addWidget(label)
+            labels.append((label, text))
+    for label, _sig in labels[len(texts):]:
+        _drop_widget(layout, label)
+    panel._mock_labels = labels[:len(texts)]
+
+
+def _sync_mocks(panel) -> None:
+    """最近模考：按文本签名复用标签（复盘 316）。"""
+    texts = _mock_texts(panel)
+    _ensure_placeholder(panel, panel._mock_layout, "_mock_empty",
+                        tr("study.mock_empty"), not texts)
+    _sync_mock_labels(panel, texts)
+
+
 class StudyPanel(QWidget):
     """备考页面：一屏内先看"还剩多久 / 今天做什么 / 各科够不够"。"""
 
@@ -198,14 +339,7 @@ class StudyPanel(QWidget):
             f"color: {color}; font-size: {SIZE_BODY_S}px; font-weight: 600; border: none;")
 
     def _render_due(self, due: list[dict]) -> None:
-        _clear(self._due_layout)
-        if not due:
-            empty = QLabel(tr("study.due_empty"))
-            empty.setStyleSheet(f"color: {get_colors()['fg_hint']}; font-size: {SIZE_BODY_S}px;")
-            self._due_layout.addWidget(empty)
-            return
-        for mistake in due[:10]:
-            self._due_layout.addWidget(self._due_card(mistake))
+        _sync_due(self, due)
 
     def _due_card(self, mistake: dict) -> QWidget:
         c = get_colors()
@@ -231,50 +365,10 @@ class StudyPanel(QWidget):
         return box
 
     def _render_week(self, week_by_subject: dict[str, int]) -> None:
-        _clear(self._week_layout)
-        for subject in self._dm.study.subjects:
-            sid = str(subject["id"])
-            minutes = int(week_by_subject.get(sid, 0))
-            target = int(subject.get("target_minutes") or 0) * 7
-            row = QWidget()
-            row.setStyleSheet("background: transparent;")
-            layout = QHBoxLayout(row)
-            layout.setContentsMargins(4, 2, 4, 2)
-            layout.setSpacing(8)
-            name = QLabel(str(subject.get("name") or sid))
-            name.setFixedWidth(LAYOUT["name_width"])
-            name.setStyleSheet(f"color: {get_colors()['fg_primary']}; font-size: {SIZE_BODY_S}px;")
-            layout.addWidget(name)
-            bar = QProgressBar()
-            bar.setTextVisible(False)
-            bar.setRange(0, 100)
-            bar.setValue(min(100, int(minutes * 100 / target)) if target else 0)
-            bar.setFixedHeight(LAYOUT["progress_height"])
-            bar.setStyleSheet(self._progress_qss())
-            layout.addWidget(bar, stretch=1)
-            value = QLabel(tr("study.week_line", minutes=minutes, target=target))
-            value.setStyleSheet(f"color: {get_colors()['fg_secondary']};"
-                                f" font-size: {SIZE_CAPTION}px;")
-            layout.addWidget(value)
-            self._week_layout.addWidget(row)
+        _sync_week(self, week_by_subject)
 
     def _render_mocks(self) -> None:
-        _clear(self._mock_layout)
-        mocks = self._dm.study.mock_history(limit=5)
-        if not mocks:
-            empty = QLabel(tr("study.mock_empty"))
-            empty.setStyleSheet(f"color: {get_colors()['fg_hint']}; font-size: {SIZE_BODY_S}px;")
-            self._mock_layout.addWidget(empty)
-            return
-        for mock in mocks:
-            subject = self._dm.study.subject_name(str(mock.get("subject") or ""))
-            label = QLabel(tr(
-                "study.mock_line", date=mock.get("date", ""), subject=subject,
-                score=int(mock.get("score") or 0), full=int(mock.get("full_score") or 150),
-                duration=int(mock.get("duration_minutes") or 0)))
-            label.setStyleSheet(
-                f"color: {get_colors()['fg_secondary']}; font-size: {SIZE_BODY_S}px;")
-            self._mock_layout.addWidget(label)
+        _sync_mocks(self)
 
     @staticmethod
     def _progress_qss() -> str:
