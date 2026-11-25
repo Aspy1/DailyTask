@@ -33,25 +33,24 @@ def test_routine_save_failure_does_not_emit(qapp, monkeypatch) -> None:
 # ── 388: 脏 time_slots 让整张课表画不出来 ─────────────────────────────────
 
 
-def test_place_all_skips_dirty_slots(qapp, monkeypatch) -> None:
+def test_place_all_skips_dirty_slots(qapp) -> None:
     from PySide6.QtWidgets import QWidget
 
     from src.ui.widgets.course_table import CourseTable
 
-    placed: list[tuple] = []
     holder = QWidget()
     holder._period_count = 6
     holder._last_conflicts = {}
-    holder._place_course = lambda *a, **k: placed.append(a)
-    holder._place_conflict = lambda *a, **k: None
-
-    CourseTable._place_all(holder, [
+    holder._specs_for_course = lambda course, drawn: CourseTable._specs_for_course(
+        holder, course, drawn)
+    holder._conflict_spec = lambda day, cell: CourseTable._conflict_spec(holder, day, cell)
+    specs = CourseTable._chip_specs(holder, [
         {"day_of_week": 1, "time_slots": [{"start": "x", "end": 2}]},
         {"day_of_week": 1, "time_slots": [{"start": 2, "end": None}]},
         {"day_of_week": 2, "time_slots": [{"start": 3, "end": 4}]},
     ])
-    assert len(placed) == 1, "只有合法那一节应被放置"
-    assert placed[0][2] == 1                    # day index = day_of_week-1
+    assert len(specs) == 1, "只有合法那一节应被放入"
+    assert specs[0]["col"] == 1 and specs[0]["start"] == 2
 
 
 # ── 409: 新建学期没有确认、也不检查 id ────────────────────────────────────
@@ -1020,3 +1019,74 @@ def test_exam_refresh_puts_past_exams_last(qapp) -> None:
     ExamPanel, panel = _fake_exam_panel(exams)
     ExamPanel._refresh(panel)
     assert list(panel._exam_cards) == ["new", "old"], "未来考试应排在过期考试之前"
+
+
+# ── 331: 空标题先关窗再校验，用户看不到提示 ─────────────────────────────
+
+def test_routine_dialog_blocks_empty_title(qapp) -> None:
+    from src.ui.panels import routine_dialog as rd
+
+    class FakeTitle:
+        def __init__(self, text: str) -> None:
+            self._text = text
+            self.focused = False
+
+        def text(self) -> str:
+            return self._text
+
+        def setFocus(self) -> None:
+            self.focused = True
+
+    class FakeHint:
+        def __init__(self) -> None:
+            self.text = ""
+            self.visible = False
+
+        def setText(self, text: str) -> None:
+            self.text = text
+
+        def show(self) -> None:
+            self.visible = True
+
+    class FakeDlg:
+        def __init__(self) -> None:
+            self.accepted = False
+
+        def accept(self) -> None:
+            self.accepted = True
+
+    dlg, hint = FakeDlg(), FakeHint()
+    title = FakeTitle("   ")
+    rd._confirm_routine(dlg, title, hint)
+    assert not dlg.accepted, "空标题不应关闭弹窗"
+    assert hint.visible and hint.text, "要给出可见提示"
+    assert title.focused
+
+    rd._confirm_routine(dlg, FakeTitle(" 背单词 "), FakeHint())
+    assert dlg.accepted, "有标题时正常保存"
+
+
+# ── 387: 每次切周/刷新都全量重建课程块 ───────────────────────────────────
+
+def test_course_table_reuses_unchanged_chips(qapp) -> None:
+    from src.ui.widgets.course_table import CourseTable
+
+    table = CourseTable(period_count=5)
+    courses = [
+        {"id": "c1", "name": "高数", "day_of_week": 1,
+         "time_slots": [{"start": 1, "end": 2, "location": "A101"}]},
+        {"id": "c2", "name": "英语", "day_of_week": 2,
+         "time_slots": [{"start": 3, "end": 4, "location": "B202"}]},
+    ]
+    table.set_courses(courses, week=12)
+    first = dict(table._chips)
+
+    table.set_courses(courses, week=12)               # 课程集合没变
+    assert table._chips[(0, 0)] is first[(0, 0)]
+    assert table._chips[(2, 1)] is first[(2, 1)]
+
+    renamed = [dict(courses[0]), courses[1]]
+    renamed[0]["name"] = "高数（下）"
+    table.set_courses(renamed, week=12)
+    assert table._chips[(0, 0)] is not first[(0, 0)], "变化课程应换块"
+    assert table._chips[(2, 1)] is first[(2, 1)], "未变化课程应复用"

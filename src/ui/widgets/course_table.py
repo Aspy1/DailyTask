@@ -388,40 +388,95 @@ class CourseTable(QTableWidget):
         self._last_markers = markers or {}
         self._last_conflicts = conflicts or {}
 
-        self._clear_cells()
-        self._place_all(courses)
+        self._apply_chip_specs(self._chip_specs(courses))
         self._render_markers()
 
-    def _clear_cells(self) -> None:
-        self.clearSpans()
-        for chip in self._chips.values():
-            chip.setParent(None)
-            chip.deleteLater()
-        self._chips.clear()
-        self._cell_courses.clear()
-        self.clearContents()
-
-    def _place_all(self, courses: list[dict]) -> None:
-        """逐门课放块；冲突格只画一次（一个块里列出两门课）。"""
+    def _chip_specs(self, courses: list[dict]) -> list[dict]:
+        """把课程/冲突折成「格子 → 块」清单（复盘 387：先算签名，再决定复用谁）。"""
+        specs: list[dict] = []
         drawn: set[tuple[int, int]] = set()
         for course in courses:
-            day = course.get("day_of_week", 1) - 1
-            if day < 0 or day > 6:
+            specs.extend(self._specs_for_course(course, drawn))
+        return specs
+
+    def _specs_for_course(self, course: dict, drawn: set[tuple[int, int]]) -> list[dict]:
+        day = course.get("day_of_week", 1) - 1
+        if day < 0 or day > 6:
+            return []
+        specs: list[dict] = []
+        for slot in course.get("time_slots", []):
+            bounds = _slot_bounds(slot, self._period_count)
+            if bounds is None:
                 continue
-            for slot in course.get("time_slots", []):
-                bounds = _slot_bounds(slot, self._period_count)
-                if bounds is None:
+            start, end, raw_start = bounds
+            cell = (course.get("day_of_week", 1), raw_start)
+            if cell in self._last_conflicts:
+                if cell in drawn:
                     continue
-                start, end, raw_start = bounds
-                cell = (course.get("day_of_week", 1), raw_start)
-                if cell in self._last_conflicts:
-                    if cell in drawn:
-                        continue
-                    drawn.add(cell)
-                    self._place_conflict(day, self._last_conflicts[cell])
-                    continue
-                location = slot.get("location", course.get("location", ""))
-                self._place_course(start, end, day, course, location)
+                drawn.add(cell)
+                specs.append(self._conflict_spec(day, cell))
+                continue
+            location = slot.get("location", course.get("location", ""))
+            specs.append({"key": (start, day), "start": start, "end": end,
+                          "col": day, "kind": "course", "course": course,
+                          "location": location,
+                          "sig": ("course", repr(course), location, start, end)})
+        return specs
+
+    def _conflict_spec(self, day: int, cell: tuple[int, int]) -> dict:
+        group = self._last_conflicts[cell]
+        rows = [n for course in group for n in slots_of(course)]
+        start = max(0, (min(rows) if rows else 1) - 1)
+        end = min(self._period_count, max(rows) if rows else 1)
+        if start >= end:
+            end = start + 1
+        return {"key": (start, day), "start": start, "end": end, "col": day,
+                "kind": "conflict", "courses": group,
+                "sig": ("conflict", repr(group), start, end)}
+
+    def _apply_chip_specs(self, specs: list[dict]) -> None:
+        """只替换签名变化的块；未变化的 chip 原对象保留（复盘 387）。"""
+        desired = {spec["key"]: spec for spec in specs}
+        sigs: dict[tuple[int, int], tuple] = getattr(self, "_chip_sigs", {})
+        self._remove_changed_chips(desired, sigs)
+        self.clearSpans()
+        for spec in specs:
+            self._place_or_reuse(spec, sigs)
+        self._rebuild_cell_courses(specs)
+        self._chip_sigs = sigs
+
+    def _remove_changed_chips(self, desired: dict, sigs: dict) -> None:
+        for key, old_sig in list(sigs.items()):
+            spec = desired.get(key)
+            if spec is not None and spec["sig"] == old_sig:
+                continue
+            chip = self._chips.pop(key, None)
+            if chip is not None:
+                chip.setParent(None)
+                chip.deleteLater()
+            item = self.item(key[0], key[1])
+            if item is not None:
+                self.takeItem(key[0], key[1])
+            del sigs[key]
+
+    def _place_or_reuse(self, spec: dict, sigs: dict) -> None:
+        key = spec["key"]
+        if key not in sigs:
+            if spec["kind"] == "course":
+                self._place_course(spec["start"], spec["end"], spec["col"],
+                                   spec["course"], spec["location"])
+            else:
+                self._place_conflict(spec["col"], spec["courses"])
+            sigs[key] = spec["sig"]
+        elif spec["end"] - spec["start"] > 1:
+            self.setSpan(spec["start"], spec["col"], spec["end"] - spec["start"], 1)
+
+    def _rebuild_cell_courses(self, specs: list[dict]) -> None:
+        self._cell_courses.clear()
+        for spec in specs:
+            course = spec["course"] if spec["kind"] == "course" else spec["courses"][0]
+            for row in range(spec["start"], spec["end"]):
+                self._cell_courses[(row, spec["col"])] = course
 
     def _place_conflict(self, col: int, courses: list[dict]) -> None:
         """冲突格：按两门课合起来的节次范围放一个"列出两门课"的块。"""
