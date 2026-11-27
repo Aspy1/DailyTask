@@ -1,0 +1,828 @@
+{
+  "status": "proposal_only_not_production_policy",
+  "head": "593131bd7112aa3f9c7339e569eda799ca36eeda",
+  "snapshot": "import-records.json#/hashes",
+  "summary": {
+    "crossTopStatements": 287,
+    "byClass": {
+      "D-I18N": 43,
+      "D-CORE": 3,
+      "D-UI": 1,
+      "D-PRIVATE": 1,
+      "A-COMMAND": 2,
+      "R-CANDIDATE": 237,
+      "R-SUBPACKAGE": 0
+    },
+    "debtStatements": 48,
+    "debtFingerprints": 47,
+    "commandBridgeStatements": 2,
+    "apiCandidateStatements": 237,
+    "exactPackageStatements": 415
+  },
+  "entries": [
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.app",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "t"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "c9bc4607232bf85ede0cbd1c37300f69863df14d915b0f0d5120d6e91e8c6eed",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/app.py:13"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.app",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "a5f9ea3d20beb9c0b21e2b09ef6f95e36a2d8aad8d7d988ed99b9a0c3f91722b",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/app.py:14"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-CORE",
+      "caller_module": "src.services.ai_guard",
+      "target_module": "scripts.actions_core",
+      "symbols": [
+        "(module)"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "c9af43c5cb07d81bd55e64081eda9c5db7390c3ee2e710c2b4f691b2fe73f9ea",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/services/ai_guard.py:251"
+      ],
+      "reason": "反向实现依赖，保留同源语义后迁移",
+      "responsibility_domain": "actions/AI verification",
+      "removal_condition": "Extract shared pure normalization or a stable receipt accessor; preserve semantics",
+      "permitted_attributes": [
+        "last_commit"
+      ]
+    },
+    {
+      "rule_id": "D-CORE",
+      "caller_module": "src.services.ai_verify_plans",
+      "target_module": "scripts.actions_core",
+      "symbols": [
+        "match_course_from",
+        "parse_date"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "63456904084d40be034d19fed2ab9b5dbbe8e844ff96c42784830149448641c1",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/services/ai_verify_plans.py:40"
+      ],
+      "reason": "反向实现依赖，保留同源语义后迁移",
+      "responsibility_domain": "actions/AI verification",
+      "removal_condition": "Extract shared pure normalization or a stable receipt accessor; preserve semantics"
+    },
+    {
+      "rule_id": "D-CORE",
+      "caller_module": "src.services.ai_verify",
+      "target_module": "scripts.actions_core",
+      "symbols": [
+        "parse_date"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "835b36b6fa8620f21046a68c869d2ce9e94275647bc37b68a528b7677e707cfd",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/services/ai_verify.py:247"
+      ],
+      "reason": "反向实现依赖，保留同源语义后迁移",
+      "responsibility_domain": "actions/AI verification",
+      "removal_condition": "Extract shared pure normalization or a stable receipt accessor; preserve semantics"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.components.ai_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "65e7276e1651035945766fb271a3f31dfae8890e6345465fb849f7db0e214f1d",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/components/ai_panel.py:18"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.components.main_workspace",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "f8240ca2505e2960ec4fbdddd278867ebaa199552c04cfeadf52a2ab70834ec3",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/components/main_workspace.py:13"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.components.semester_text",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "8d2bea20e90d5293d797a33e434429ddde824b4d12277d8405db53cdb885e205",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/components/semester_text.py:7"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.components.sidebar",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "68565e77036ab897fd03b25dbc593bef0ce26ef2bba85625035c27d09c6614fb",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/components/sidebar.py:13"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.main_window",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "fcd64b298e50731f3673925b4294d75212863e09dab5f3eaab08db9900ca1085",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/main_window.py:18"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.course_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "e2c3a078a83254be9b56f93f189ae2cba52cdb2b086fbe7afe8648c4c26b9bcf",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/course_panel.py:17"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.exam_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "a9118edc107f60e63a0808c010b8a98b5021ffdb05b9d32a4956000b1389de40",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/exam_panel.py:18"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.expense_cards",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "894bd8675549f91f08dcbaf268918ae621b297a6f334c947effb2c8eac5a8c55",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/expense_cards.py:11"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.expense_inputs",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "7fe94cd2f163a8f11283e46266c569dc7ebbf2eb7fca47ba1a8be74f68a8593c",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/expense_inputs.py:8"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.expense_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "04d8c884b1526e04ddc043c1e2ed75361e0578ed7135fe175b91d37ac8d31a48",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/expense_panel.py:22"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.habit_dialogs",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "cddf2ee035b9d183eecadac30f4830f248ce9c4e3cead86e8374c44246ef1923",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/habit_dialogs.py:20"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.habit_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "a841417d05b9c149acd7a871589cd44696aba496a4d54f961f3c14637a93345c",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/habit_panel.py:16"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.inventory_cards",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "1a6f1912b3b9ebef0d49a4ca21e026da764bc1b8077270530f60944f9bd7d5f3",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/inventory_cards.py:12"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.inventory_dialogs",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "ac159d9c827b8a99f070837cd259daf8a7f9c56e84593c5610b47edcdcfae7dc",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/inventory_dialogs.py:26"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.inventory_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "c47fba9c9390ff05ee92fb296f8e0122c4898e9054b31de884b5d022eb5d39f9",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/inventory_panel.py:16"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.inventory_text",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "9aaeccc452b909648a2dbd995b9fcf80fb4a0e1f2ba486d9fcc09523ce6a8ad5",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/inventory_text.py:13"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.plugins_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "5aeb5820f14429220aa4bec78565599dfc6186a2f73f75da5a6e18f050b04adc",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/plugins_panel.py:19"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.provider_catalog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "3da7eee4e09c0624536dd5fded57dc18275d0c7da5009e5f2d3366ae9a7561d8",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/provider_catalog.py:7"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.routine_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "81794864245cd48ef070f29715a8257829183e2765b0d93dffd978e7e1b9e90d",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/routine_dialog.py:9"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.routine_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "02fb47cec3826d84a5b61657e31d9814f3e72311d32811ad55bbca3deb35f210",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/routine_panel.py:25"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.settings_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "703dd7835187521cf6251f6aa97ce18b4143b411479a17148700f076b1e289d5",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/settings_panel.py:21"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-UI",
+      "caller_module": "src.ui.panels.settings_panel",
+      "target_module": "src.app",
+      "symbols": [
+        "set_autostart"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "3069e1214b19908b051f6bdce623d619401912618cd71821229324891a806e53",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/settings_panel.py:687"
+      ],
+      "reason": "UI 反向依赖组合根",
+      "responsibility_domain": "UI/application composition",
+      "removal_condition": "Move OS integration or inject its callback; preserve settings behavior"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.study_dialogs",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "95849cd5149a291f045434e70308b8d81d32431b7f1003cf5b549b59e98ef104",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/study_dialogs.py:11"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.study_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "63421879e5425b5d78ee29be794bb8e5ec4e20ca875b2a8024f2dff250f6341d",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/study_panel.py:20"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.task_cells",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "0b042f18fb9484b484f6fe8089711ccaee45d9b1f8dd3e12c200d47325561f3c",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/task_cells.py:25"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.task_detail_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "edf5d7195ecb8754eb3a1eddb426f34eaea79b29482cd1a19963f2b1e0697c5a",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/task_detail_dialog.py:32"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.panels.task_panel",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "38535278a5b2027c9cea31161335ea97194cfb73f23cec7e216bdeab0e4fce7b",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/panels/task_panel.py:19"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.ai_approval_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "e19a5e6c1a43a393d64e2369848863d6ae61f621a1540b2a34b06bc9327e92fa",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/ai_approval_dialog.py:20"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.api_test_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "7b2651291f2251756769284e37f1d7aa079c23334d6d295d652e4110894e7c9a",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/api_test_dialog.py:13"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.course_detail_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "ff9309a5b2dc26334373d2e564d3309d303de2838d8d1b2792689b62c44fea61",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/course_detail_dialog.py:17"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.course_table",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "cf9a83d1241b8b02022b582684926b2fad30c4b48261c0154e43afa0f4c15eaa",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/course_table.py:29"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.dialog_shell",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "73fd839ad45001a2197f45a9f9badeb8eadb076d6db81ba5c8557e43960fb93d",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/dialog_shell.py:29"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.email_test_worker",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "89228bb788cf829fdab81891180682ceaca41894c286430c1cafca9a1b88c6f7",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/email_test_worker.py:9"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.schedule_actions",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "74d6b15f608f256c73eb957f42c828b9e67c0dcc1e995d9e7bd0e219761d69b8",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/schedule_actions.py:23"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.schedule_filter",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "f2a55fe6ab6ba400125d34bf6a226310b4df520bd3cad6412051cfd60ad24679",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/schedule_filter.py:17"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.schedule_focus",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "edce98ad10883960529505272edcca3458edf6a6875b5be45c517381687d697c",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/schedule_focus.py:8"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.schedule_view",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "29f384c591c015980ad9868bb58d10e861d393924a008b2d57ee7028ffea7957",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/schedule_view.py:16"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.semester_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "7deac80f0625806ed91a6215a91fafceb918e56771423bd41f70afa5db3ac941",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/semester_dialog.py:24"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.toggle_switch",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "7ceaf3ea369bf2f5da719c93255ac5c6850ea37871dd0582fe41b47aec636b8a",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/toggle_switch.py:7"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.weather_dialog",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "a32832da21af7fc2de7291c09edf2f835f8b22d25f50ac380c07201105c93d9c",
+      "max_occurrences": 1,
+      "evidence": [
+        "src/ui/widgets/weather_dialog.py:11"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-I18N",
+      "caller_module": "src.ui.widgets.week_web_prototype",
+      "target_module": "src.i18n.loader",
+      "symbols": [
+        "tr"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "cfa75717e390c7b8e25275708b42ae28502fad4dce536a81947245d56269d2ee",
+      "max_occurrences": 2,
+      "evidence": [
+        "src/ui/widgets/week_web_prototype.py:62",
+        "src/ui/widgets/week_web_prototype.py:128"
+      ],
+      "reason": "入口旁路，建议迁移",
+      "responsibility_domain": "i18n/UI/app",
+      "removal_condition": "Use src.i18n facade; retain facade implementation imports"
+    },
+    {
+      "rule_id": "D-PRIVATE",
+      "caller_module": "scripts.ai_eval",
+      "target_module": "src.services.ai_loop_guards",
+      "symbols": [
+        "_claims_done"
+      ],
+      "dependency_context": "unclassified_lexical",
+      "fingerprint": "effe24943a2a833c0e463e5173574cce29a8e8f749e685a14070da7422a2a33b",
+      "max_occurrences": 1,
+      "evidence": [
+        "scripts/ai_eval.py:217"
+      ],
+      "reason": "评估脚本跨域导入私有符号",
+      "responsibility_domain": "AI evaluation",
+      "removal_condition": "Use an explicit evaluation API or assert through public results"
+    }
+  ]
+}
