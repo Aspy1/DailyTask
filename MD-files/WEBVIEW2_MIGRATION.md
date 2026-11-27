@@ -36,6 +36,8 @@ dotnet build scripts/webview2_probe/WebView2Probe.csproj -c Release --nologo
 
 ## 3. 进入应用前的接口与回退
 
+2026-11-24 已单独验证控制器和整页预热。控制器预热的点击代理中位为 120.2 ms，额外私有提交量中位为 70.2 MiB。若继续试点，先验控制器预热，提前点击时选用原生周视图。 [试验记录](../dev-logs/2026-11-24-WebView2预热试验.md)
+
 - **页面来源**。使用固定本地来源与打包资源，将生产 UI、样式和合成基准夹具分离。主机校验来源、消息格式和字段大小。外部导航交给系统浏览器，限制弹窗、下载和权限请求。 [加载本地内容](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/working-with-local-content) · [WebView2 安全实践](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/security)
 - **只读契约**。第一批消息包括页面就绪与渲染回执。宿主提供当前周的完整快照，按 `request_id` 和学期、周次版本丢弃旧响应。课程名称、地点和备注使用文本节点。周切换由宿主提供数据，随后在已加载页面内更新并单独测量该路径。
 - **启用方式**。先默认使用 Qt，实验开关按需创建单个 WebView2。Runtime 缺失、导航失败、响应超时或渲染进程失败时恢复 Qt 当前周。关闭视图只回收本应用创建的宿主与环境，避免影响共用浏览器进程。

@@ -22,7 +22,9 @@ exclude = [".venv", "build", "dist", "data"]
 # 只选对本项目有意义的族，避免噪声规则淹没真实问题。
 select = ["E4", "E7", "E9", "F", "I", "UP", "B", "BLE", "SIM", "RUF", "S", "T20",
           # 返回类型注解（存量已补齐；参数注解 ANN001 暂不强制，见 CODE_STANDARDS Q-A6）
-          "ANN201", "ANN202", "ANN204", "ANN002", "ANN003"]
+          "ANN201", "ANN202", "ANN204", "ANN002", "ANN003",
+          # C-07: keep rules enabled; confirmed legacy candidates are listed per file below.
+          "PLR0912", "PLR0913", "PLR0915"]
 ignore = [
   "E501",                         # 行长由 formatter 决定
   "RUF001", "RUF002", "RUF003",   # 中文全角标点属正常书写，非"歧义字符"
@@ -31,6 +33,9 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# 存量：一次性历史改写脚本，语句数 52（PLR0915 启用前就存在）
+"scripts/rewrite_history.py" = ["PLR0915"]
+
 # scripts/* 的 print 是 CLI 输出契约（被 run_in_process 捕获），不算调试残留
 "scripts/*" = ["T20"]
 
@@ -40,8 +45,71 @@ ignore = [
 # ⚠ 这一条是**故意**的：该文件是"模拟一次完整用户流程"的脚本化测试，
 # 它的**输出就是产物**（跑一次打印摘要，供人工核对 / 引用进 dev-log），
 # 断言已经覆盖同样的结论。其余测试仍禁止 print（T20）。
-"tests/test_task_attachments_simulation.py" = ["T20"]
+"tests/test_task_attachments_simulation.py" = ["T20", "PLR0915"]
+# C-07: the existing full lifecycle test has 58 AST statements; keep its ordered scenario intact.
 
 # ⚠ UI 层**不再整目录豁免** BLE001（2026-10-17 审查：范围过大 —— 那会把业务代码里的
 # 盲捕获一起放过）。Qt 事件边界（槽函数 / 刷新包装）确实必须吞异常，改为**逐处**
 # `# noqa: BLE001` + 理由；新增的盲捕获会被 ruff 拦下。
+
+# C-07 legacy exceptions, checked against HEAD 593131b and the current source.
+# Counts are offline AST evidence, not a Ruff run; host Ruff/CI verification is still required.
+# Only exact files and observed rules are exempted. New gate modules remain fully checked.
+# App.__init__: 54 statements bind startup dependencies and preserve their order.
+"src/app.py" = ["PLR0915"]
+# create_semester: 6 explicit semester metadata fields preserve the existing model API.
+"src/models/semester_registry.py" = ["PLR0913"]
+# add_mistake/add_mock: 6 fields each preserve the existing study record APIs.
+"src/models/study.py" = ["PLR0913"]
+# AuditLog.verify: 6 audit evidence fields preserve the existing event contract.
+"src/services/ai_audit.py" = ["PLR0913"]
+# Approval/execution helpers carry 6-10 existing request, audit, and undo arguments.
+"src/services/ai_guard.py" = ["PLR0913"]
+# Ledger.record: 6 goal/evidence fields preserve the existing ledger contract.
+"src/services/ai_ledger.py" = ["PLR0913"]
+# AIWorker injection and status helpers have 6-11 existing context arguments.
+"src/services/ai_service.py" = ["PLR0913"]
+# emit_keys: 6 transaction/expiry/ownership fields preserve the ledger API.
+"src/services/hermes_ledger.py" = ["PLR0913"]
+# today_hints: 8 inputs allow callers to pass caches and avoid UI-thread disk reads.
+"src/services/hints.py" = ["PLR0913"]
+# create_panel: 6 factory/injected dependencies preserve the existing plugin API.
+"src/services/plugin_manager.py" = ["PLR0913"]
+# _notify: 7 delivery and bookkeeping inputs preserve the existing reminder contract.
+"src/services/reminder_service.py" = ["PLR0913"]
+# AIPanel.__init__: 61 existing statements construct and wire the chat controls.
+"src/ui/components/ai_panel.py" = ["PLR0915"]
+# build_add_row: 6 existing widget/model/callback inputs preserve the UI factory API.
+"src/ui/panels/expense_inputs.py" = ["PLR0913"]
+# ExpensePanel.__init__: 67 existing statements construct and wire the expense controls.
+"src/ui/panels/expense_panel.py" = ["PLR0915"]
+# HabitDialog.__init__: 84 existing statements construct the schedule and attachment form.
+"src/ui/panels/habit_dialogs.py" = ["PLR0915"]
+# _build_tag_style: 7 existing rendering inputs preserve the helper API.
+"src/ui/panels/habit_panel.py" = ["PLR0913"]
+# render_instance_card: 6 existing record/style/callback inputs preserve the card factory API.
+"src/ui/panels/inventory_cards.py" = ["PLR0913"]
+# InventoryPanel.__init__: 68 existing statements construct and wire the inventory controls.
+"src/ui/panels/inventory_panel.py" = ["PLR0915"]
+# Email/weather/balance builders: 54/59/54 existing statements construct the settings cards.
+"src/ui/panels/settings_panel.py" = ["PLR0915"]
+# add_action: 6 existing action properties preserve the shared menu factory API.
+"src/ui/widgets/menu.py" = ["PLR0913"]
+# ScheduleView.__init__: 68 statements; _create_slot_card: 6 existing rendering inputs.
+"src/ui/widgets/schedule_view.py" = ["PLR0913", "PLR0915"]
+# main: 25 branch candidates and 307 statements form the existing ordered acceptance checklist.
+"scripts/acceptance_check.py" = ["PLR0912", "PLR0915"]
+# _record_receipt: 7 existing receipt evidence fields preserve the command helper contract.
+"scripts/actions_core.py" = ["PLR0913"]
+# record: 8 existing receipt fields preserve the receipt writer API.
+"scripts/actions_receipt.py" = ["PLR0913"]
+# _markdown/_run_case: 9/7 existing experiment inputs preserve the probe/report format.
+"scripts/ai_alpha_probe.py" = ["PLR0913"]
+# _run_turn: 6 existing evaluation inputs preserve the turn runner contract.
+"scripts/ai_eval.py" = ["PLR0913"]
+# _run_one: 8 existing experiment inputs preserve the item probe contract.
+"scripts/ai_items_probe.py" = ["PLR0913"]
+# _course: 7 existing fixture fields keep conflict scenarios explicit.
+"tests/test_course_conflicts.py" = ["PLR0913"]
+# test_unrelated_receipts_are_rejected: 6 existing isolation fixtures are required by the scenario.
+"tests/test_hermes_plugin.py" = ["PLR0913"]

@@ -139,7 +139,6 @@ python -m venv .venv
 │   ├── archive/                    #   归档区（含第三方 skill 存档，见其 README）
 │   └── （UI 规范与原型见 design/INDEX.md）
 │   ├── PLUGINS.md                  #   插件开发约定
-│   ├── AllTheFiles.md              #   索引 · 术语映射 · 决策记录
 │   ├── 规划书.md · 接口文档.md · 修改说明.md
 ├── design/                         # UI 规范与原型（**入口 design/INDEX.md**）
 │   ├── INDEX.md                    #   规范总入口：令牌/样式工厂/模板/弹窗/原型

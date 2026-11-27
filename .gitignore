@@ -25,6 +25,7 @@ build/
 .venv/
 .pytest_cache/
 .coverage
+coverage.json
 htmlcov/
 .mypy_cache/
 .ruff_cache/

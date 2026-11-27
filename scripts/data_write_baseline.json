@@ -1,0 +1,7 @@
+{
+  "_note": "w51 新检查的独立存量基线；按调用指纹和出现次数，只许缩小。扫描错误不入基线。",
+  "violations": {
+    "scripts/build_index.py::build_index::18cadc196c9a7de6": 1,
+    "scripts/build_index.py::build_index::b547b485508c654d": 1
+  }
+}

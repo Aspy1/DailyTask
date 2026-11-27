@@ -44,6 +44,15 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+if __package__:
+    from .check_architecture import check_redlines, magic_report
+    from .check_data_writes import violations as data_write_violations
+    from .quality_ast import id_generation_lines
+else:  # pragma: no cover - 仅脚本直跑时走这条分支
+    from check_architecture import check_redlines, magic_report
+    from check_data_writes import violations as data_write_violations
+    from quality_ast import id_generation_lines
+
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_FILE = Path(__file__).resolve().parent / "quality_baseline.json"
 SECRETS_BASELINE = ROOT / ".secrets.baseline"
@@ -96,7 +105,6 @@ LOG_OWNERS = {"logger", "logging", "log"}
 _SUBPROC_ENV = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
 CN_RE = re.compile(r"[\u4e00-\u9fff]")
-ID_LEN1_RE = re.compile(r"""f["'][^"']*\{len\([^)]*\)\s*\+\s*1""")
 BAD_TOKEN_RE = re.compile(r"^(red|green|yellow|orange|blue|purple)$")
 
 # Q-P1 顶层目录白名单（含 2026-10-16 新增的 design/、2026-11-02 新增的 docs/、
@@ -227,9 +235,12 @@ def check_silent_swallow() -> list[str]:
 def check_id_generation() -> list[str]:
     hits = []
     for f in iter_py():
-        for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-            if ID_LEN1_RE.search(line):
-                hits.append(f"{rel(f)}:{i}")
+        try:
+            lines = id_generation_lines(f.read_text(encoding="utf-8"))
+        except SyntaxError as exc:
+            hits.append(f"{rel(f)}:{exc.lineno} 无法解析 AST")
+            continue
+        hits.extend(f"{rel(f)}:{line}" for line in lines)
     return hits
 
 
@@ -451,8 +462,10 @@ def run_tool(args: list[str]) -> tuple[str, str]:
     except OSError:
         return "skip", "无法启动"
     err = (proc.stdout + proc.stderr).strip()
-    if "No module named" in err:
+    if proc.returncode and re.search(r"No module named ['\"]?" + re.escape(args[0]) + r"(?:['\"]|\s|$)", err):
         return "skip", "未安装"
+    if proc.returncode != 0:
+        return "bad", err or f"退出码 {proc.returncode}，且没有输出"
     return ("ok", "") if not err else ("bad", err)
 
 
@@ -496,6 +509,18 @@ def probe_console_tool(rep: Report, tag: str, exe: str, args: list[str]) -> None
     _report_tool_result(rep, tag, *run_console_tool(exe, args))
 
 
+def secret_results(scan: object) -> dict:
+    """合法 JSON 不等于合法扫描：结果结构不完整时必须失败。"""
+    if not isinstance(scan, dict) or not isinstance(scan.get("results"), dict):
+        raise ToolUnavailable("缺少有效 results 对象")
+    for filename, hits in scan["results"].items():
+        if not isinstance(filename, str) or not isinstance(hits, list):
+            raise ToolUnavailable("results 文件记录格式错误")
+        if any(not isinstance(hit, dict) or not isinstance(hit.get("hashed_secret"), str) for hit in hits):
+            raise ToolUnavailable("results 密钥记录格式错误")
+    return scan["results"]
+
+
 def run_secrets_scan() -> dict:
     """跑 detect-secrets 扫描（**只读**：输出到 stdout，不碰基线文件）。
 
@@ -519,21 +544,23 @@ def run_secrets_scan() -> dict:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ToolUnavailable(f"退出码 {proc.returncode}：{detail or '没有输出'}")
     try:
-        return json.loads(proc.stdout.decode("utf-8", errors="replace"))
+        scan = json.loads(proc.stdout.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         logger.debug("detect-secrets 输出无法解析", exc_info=True)
         raise ToolUnavailable("输出无法解析") from exc
+    secret_results(scan)
+    return scan
 
 
 def check_new_secrets() -> list[str]:
     """基线之外的新发现；**工具跑不了就抛 `ToolUnavailable`**（不许退成"没有发现"）。"""
-    found = run_secrets_scan()
+    found = secret_results(run_secrets_scan())
     known: set[tuple[str, str]] = set()
     if SECRETS_BASELINE.exists():
-        base = json.loads(SECRETS_BASELINE.read_text(encoding="utf-8")).get("results", {})
+        base = secret_results(json.loads(SECRETS_BASELINE.read_text(encoding="utf-8")))
         known = {(f, h.get("hashed_secret", "")) for f, hits in base.items() for h in hits}
     return [f"{f}:{h.get('line_number')} ({h.get('type')})"
-            for f, hits in found.get("results", {}).items()
+            for f, hits in found.items()
             for h in hits if (f, h.get("hashed_secret", "")) not in known]
 
 
@@ -697,6 +724,10 @@ def evaluate(with_tools: bool = True) -> Report:
     report_baseline_sizes(rep, check_sizes(), baseline.get("sizes", {}))
     rep.must_zero("SILENT", "`except: pass`", check_silent_swallow())
     rep.must_zero("ID-GEN", "`len()+1` 生成 ID", check_id_generation())
+    rep.must_zero("DATA-WRITE", "白名单外直接写 data JSON（棘轮）", data_write_violations(ROOT))
+    rep.must_zero("REDLINE", "单实例 key 与托盘闪烁 AST", check_redlines(ROOT))
+    for finding in magic_report(ROOT):
+        rep.add(f"MAGIC      仅报告：{finding}")
     rep.must_zero("LOG-STRIP", "日志嵌在表达式里", check_log_embedded())
     report_baseline_count(rep, "LOG-ONLY", "日志是块内唯一语句",
                           len(check_log_sole_statement()), baseline.get("log_sole_statement"))

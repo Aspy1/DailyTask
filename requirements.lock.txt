@@ -20,7 +20,9 @@ mando==0.7.1
 markdown-it-py==4.2.0
 mdurl==0.1.2
 openai==3.31.0
-opentelemetry-api==1.45.1
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-semantic-conventions==0.66b2
 packaging==26.3
 pluggy==1.6.0
 pydantic==2.14.1

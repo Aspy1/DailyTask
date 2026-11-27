@@ -26,9 +26,11 @@ def test_silent_swallow_ignores_real_handler() -> None:
     assert cq._is_pass_only(handler.body) is False
 
 
-def test_id_regex_matches_len_plus_one() -> None:
-    assert cq.ID_LEN1_RE.search('    x = f"c_{len(courses) + 1:03d}"')
-    assert not cq.ID_LEN1_RE.search('    x = next_id("c", ids)')
+def test_id_ast_matches_len_plus_one_in_id_context() -> None:
+    assert cq.id_generation_lines('x = f"c_{len(courses) + 1:03d}"') == [1]
+    assert cq.id_generation_lines('item_id = len(items) + 1') == [1]
+    assert cq.id_generation_lines('x = next_id("c", ids)') == []
+    assert cq.id_generation_lines('count = len(items) + 1') == []
 
 
 def test_decl_violations_flags_oversized_class() -> None:

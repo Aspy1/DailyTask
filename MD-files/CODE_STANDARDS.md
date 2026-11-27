@@ -19,6 +19,24 @@
 > **Q-F4**：每条规则要么有可运行的检查（接进 CI），要么显式标注"人工 / 工具未装"。
 > 门禁实现在 `scripts/check_quality.py`，存量债见 `scripts/quality_baseline.json`。
 
+### w51 门禁登记约定（2026-11-26）
+
+- 规则真值统一到 `scripts/governance_rules.json`（49 条）；修改登记后运行
+  `.venv\Scripts\python.exe scripts/gen_rules_matrix.py`，禁止手改 `MD-files/RULES_MATRIX.md` 生成区。
+- `mode=auto` 必须有真实检查点；`路径::符号` 由 AST 校验。`mode=model` 必须有
+  `MD-files/MODEL_REVIEW_RULES.md` 同编号小节，且不能设 `level=block`；policy 不计自动覆盖。
+- 外部质量工具除输出外必须检查退出码；非零且不是目标工具未安装即失败。
+  detect-secrets 缺少 `results` 或结果形状异常必须失败；ID 的 `len(...)+1` 检查使用 AST 并限定 ID 语义。
+- 新增 DATA-WRITE（指定模块白名单及调用指纹/次数棘轮）、REDLINE（key/闪烁定义与调用存在性）、
+  MAGIC（UI 时长/尺寸候选，仅报告）、文档命令静态参数预检。边界见 `MD-files/GOVERNANCE.md`。
+- Ruff 已启用 PLR0912/PLR0913/PLR0915；按 HEAD 与工作区一致的 AST 存量证据，
+  已在 `pyproject.toml` 对 30 个精确文件添加对应规则豁免并逐一说明理由，禁止全局/整目录忽略。
+  静态计数不等于 Ruff 诊断；宿主须保存真实报告、删除多余豁免并处理遗漏。
+  循环依赖 independence 契约仍待宿主先取得现状报告，不能以工具未装宣称通过。
+- `ci_local.py` 默认审计锁文件；离线 `--no-audit` 不代表完整 CI 全绿。
+  提交消息校验器与 hook 模板已提供，默认 CI 仍为可选；安装说明见 GOVERNANCE §3.1。
+- 本轮纯逻辑验证不替代完整门禁，宿主验收条件登记在 `PLAN.md` 的 w51 节。
+
 ---
 
 ## A. 结构与分层

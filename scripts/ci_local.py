@@ -1,19 +1,18 @@
 """本地跑一遍 CI 的全部检查（替代 GitHub Actions，节省分钟额度）。
 
-**为什么要它**：仓库是**私有**的 → Actions 按分钟计费（Free 计划 2,000 分钟/月），
-而且 **Windows runner ×2**。原来的 `ci.yml` 每次 push 会跑 4 个 job
-（2 个 Windows 全量检查 + 1 个 Windows 锁文件复现 + 1 个 Ubuntu 审计）≈ **17 分钟/次** ✗。
-这些检查**全都能在本机跑**，所以默认只保留"每日日程摘要"那个定时任务 ✓。
+`.github/workflows/ci.yml` 在 Windows 3.12/3.14 调用同一入口；默认包含锁文件漏洞审计。
+离线可显式 --no-audit，跳过的结果不代表完整 CI 全绿。
 
 用法：
     .venv\\Scripts\\python.exe scripts/ci_local.py            # 全跑，遇错停
     .venv\\Scripts\\python.exe scripts/ci_local.py --keep-going  # 全跑，跑完再汇总
-    .venv\\Scripts\\python.exe scripts/ci_local.py --audit      # 额外做依赖漏洞审计
+    .venv\\Scripts\\python.exe scripts/ci_local.py --no-audit   # 离线显式跳过漏洞审计
 
 退出码：全绿 0；任何一项失败 1。
 """
 
 import argparse
+import contextlib
 import subprocess
 import sys
 import time
@@ -23,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
 
 
-def _steps(with_audit: bool) -> list[tuple[str, list[str]]]:
+def _steps(with_audit: bool = True, commit_msg_file: str | None = None) -> list[tuple[str, list[str]]]:
     """与 `.github/workflows/ci.yml` **同一组**命令、同样的参数（审计 2026-11-21 P1：
     两套入口参数不一致时，"本地全绿"证明不了 CI 全绿）。"""
     steps = [
@@ -31,11 +30,19 @@ def _steps(with_audit: bool) -> list[tuple[str, list[str]]]:
         ("ruff", [PY, "-m", "ruff", "check", "main.py", "src", "scripts", "plugins", "tests"]),
         ("UI 令牌门禁", [PY, "scripts/check_ui_tokens.py", "--strict", "--check-px"]),
         ("工程规范门禁", [PY, "scripts/check_quality.py", "--strict"]),
+        ("文档引用一致", [PY, "scripts/check_docs_refs.py", "--strict"]),
+        ("治理规则覆盖", [PY, "scripts/governance_report.py", "--strict"]),
+        ("测试卫生", [PY, "scripts/check_test_hygiene.py", "--strict"]),
+        ("碰了就修", [PY, "scripts/check_touch_it_fix.py", "--strict"]),
         ("合成数据验收", [PY, "scripts/acceptance_check.py"]),
         ("依赖一致性", [PY, "-m", "pip", "check"]),
         ("pytest", [PY, "-m", "pytest", "-q",
-                    "--cov=src", "--cov=scripts", "--cov-fail-under=50"]),
+                    "--cov=src", "--cov=scripts", "--cov-fail-under=50",
+                    "--cov-report=json:coverage.json"]),
+        ("变更行覆盖", [PY, "scripts/check_diff_coverage.py", "--strict"]),
     ]
+    if commit_msg_file is not None:
+        steps.append(("提交信息", [PY, "scripts/check_commit_msg.py", commit_msg_file]))
     if with_audit:
         steps.append(("依赖漏洞审计",
                       [PY, "-m", "pip_audit", "-r", "requirements.lock.txt"]))
@@ -43,13 +50,22 @@ def _steps(with_audit: bool) -> list[tuple[str, list[str]]]:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, OSError):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--keep-going", action="store_true", help="一个失败也继续跑后面的")
-    parser.add_argument("--audit", action="store_true", help="额外跑 pip-audit（对着锁文件）")
+    parser.add_argument("--commit-msg-file", help="额外校验 Git 提交信息文件")
+    audit = parser.add_mutually_exclusive_group()
+    audit.add_argument("--audit", dest="audit", action="store_true", default=True,
+                       help="运行 pip-audit（默认；保留旧参数兼容）")
+    audit.add_argument("--no-audit", dest="audit", action="store_false", help="离线显式跳过 pip-audit")
     args = parser.parse_args()
+    if not args.audit:
+        print("依赖漏洞审计已显式跳过（--no-audit）；本次不代表完整 CI 全绿", flush=True)
 
     failed: list[str] = []
-    for name, cmd in _steps(args.audit):
+    for name, cmd in _steps(args.audit, args.commit_msg_file):
         started = time.monotonic()
         print(f"\n── {name} ──", flush=True)
         code = subprocess.run(cmd, cwd=ROOT).returncode  # noqa: S603 —— 参数全是本文件写死的

@@ -15,3 +15,19 @@ layers =
     src.ui
     src.services
     src.models
+
+# S-03：只约束已核实彼此无直接/间接依赖的核心领域模型。
+# independence 同时禁止单向依赖，不能直接套到所有 src 模块。
+# 全 src 的两个存量环组按 scripts/import_cycles_baseline.json 棘轮登记；
+# 只读报告与完整证据见 复盘记录/xingchi-6.1sol/w53/循环依赖报告.md。
+[importlinter:contract:independent-core-models]
+name = S-03 核心领域模型相互独立
+type = independence
+modules =
+    src.models.billing
+    src.models.course
+    src.models.exam
+    src.models.inventory
+    src.models.routine
+    src.models.study
+    src.models.task

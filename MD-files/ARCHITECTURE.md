@@ -40,8 +40,6 @@ ui ──→ services ──→ models ──→ base(BaseJsonModel)
 
 ## 3. 启动顺序（实际，`src/app.py:App.__init__`）
 
-> ⚠ 旧的 `AllTheFiles.md` 记录的是另一套顺序，与当前代码不符；**以本节为准**。
-
 1. 单实例探测：`QLocalSocket.connectToServer` → 成功则 `is_secondary=True` 直接返回
    （key 默认 `StudentSchedulerSingleInstance`；测试可用 `LIFE_ASSISTANT_SINGLE_INSTANCE_KEY`
    换独立管道 —— 真实应用在跑时，同名管道的连接可能被它接走）
