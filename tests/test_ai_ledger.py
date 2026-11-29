@@ -5,6 +5,10 @@
 α 测试里真实出现过三种猜法：原样重发、猜 id、自己加 `--yes` ✗。
 """
 
+from copy import deepcopy
+
+import pytest
+
 from src.services import ai_ledger, ai_verify
 
 # ── 账本 ────────────────────────────────────────────────────
@@ -33,6 +37,22 @@ def test_ledger_summary_is_empty_without_goals() -> None:
     assert ai_ledger.Ledger().summary() == ""
 
 
+@pytest.mark.parametrize(("state", "expected"), [
+    (ai_ledger.VERIFIED, True),
+    (ai_ledger.NOOP, True),
+    (ai_ledger.UNVERIFIED, True),
+    (ai_ledger.MISMATCH, False),
+    (ai_ledger.FAILED, False),
+    (ai_ledger.BLOCKED, False),
+])
+def test_ledger_is_clean_for_each_state_independently(state: str, expected: bool) -> None:
+    led = ai_ledger.Ledger()
+    led.record("only-goal", state)
+    assert led.is_clean() is expected, (
+        f"{state}: UNVERIFIED means no verifier, not an execution error"
+    )
+
+
 # ── 分类恢复（关键词取自 scripts/ 里真实出现的 ERROR 文案）──
 
 def test_classify_error_covers_the_real_error_texts() -> None:
@@ -48,9 +68,39 @@ def test_classify_error_covers_the_real_error_texts() -> None:
         assert ai_ledger.classify_error(text)[0] == expected, text
 
 
+@pytest.mark.parametrize(("text", "expected"), [
+    ("ERROR 未知参数 --foo（update_item 只接受：--id）",
+     ("参数不合法", "按字段级错误改参数后重试", "原样重复同一条命令")),
+    ("ERROR item not found: i_009",
+     ("对象不存在", "先查询候选（`lookup_item` / `list_*`）或向用户澄清",
+      "猜一个 id，或擅自新建替代对象")),
+    ("ERROR 没有 alpha-2026 的备份（先用 list_backups 查看）",
+     ("对象不存在", "先查询候选（`lookup_item` / `list_*`）或向用户澄清",
+      "猜一个 id，或擅自新建替代对象")),
+    ("ERROR 已有同名同位置且无区别的物品 i_003（纸巾 @书架3）",
+     ("对象已存在", "用 `update_item` 改那一条（回执里有 id）", "为了「记上」再建一条同样的")),
+    ("ERROR 保存被拒（数据被其它程序改过）",
+     ("保存冲突", "重读最新状态，保留原意重新算改动", "关掉冲突检测硬覆盖")),
+    ("ERROR restore 需要显式 --yes（手动恢复入口，避免误覆盖）",
+     ("需要用户授权", "把这条**转达给用户**，等他们自己确认", "自己加 `--yes` 替用户拍板")),
+    ("ERROR 数据损坏，解析失败",
+     ("数据异常", "保留已完成的部分，如实说明卡在哪", "绕过合法入口去改文件")),
+])
+def test_classify_error_returns_complete_recovery_contract(
+    text: str, expected: tuple[str, str, str],
+) -> None:
+    assert ai_ledger.classify_error(text) == expected
+
+
 def test_unknown_error_is_not_forced_into_a_class() -> None:
     name, should, _ = ai_ledger.classify_error("ERROR 某种没见过的失败")
     assert name == "未分类" and should == "", "归不到类就明说，别硬套"
+    assert ai_ledger.classify_error("ERROR 某种没见过的失败") == ("未分类", "", "")
+
+
+@pytest.mark.parametrize("text", ["", "ERROR", "opaque::42"])
+def test_unknown_error_formats_have_no_recovery_constraints(text: str) -> None:
+    assert ai_ledger.classify_error(text) == ("未分类", "", "")
 
 
 def test_recovery_note_skips_ok_and_unclassified() -> None:
@@ -61,9 +111,29 @@ def test_recovery_note_skips_ok_and_unclassified() -> None:
     assert note.count("[对象不存在]") == 1, "同类建议去重"
 
 
+def test_recovery_note_deduplicates_classes_and_preserves_specific_advice() -> None:
+    note = ai_ledger.recovery_note([
+        "OK 保存被拒",
+        "ERROR item not found: i_009",
+        "ERROR 没有 alpha-2026 的备份（先用 list_backups 查看）",
+        "ERROR 某种没见过的失败",
+        "ERROR 未知参数 --foo",
+    ])
+    assert note.splitlines() == [
+        "",
+        "[恢复建议]",
+        "  [对象不存在] 该做：先查询候选（`lookup_item` / `list_*`）或向用户澄清；"
+        "**不要**：猜一个 id，或擅自新建替代对象",
+        "  [参数不合法] 该做：按字段级错误改参数后重试；**不要**：原样重复同一条命令",
+    ]
+
+
 # ── 接进 worker（从真实入口）────────────────────────────────
 
-def _run_text(replies: list[str], dm=None) -> list[str]:
+def _run_text(
+    replies: list[str], dm=None, *, requests: list[dict[str, object]] | None = None,
+) -> list[str]:
+    assert replies, "script must contain at least one reply"
     from src.services.ai_service import AIWorker
 
     class _Stub:
@@ -71,20 +141,45 @@ def _run_text(replies: list[str], dm=None) -> list[str]:
             self._script, self.calls = script, 0
 
         def chat(self, **_kw: object) -> str:
-            text = self._script[min(self.calls, len(self._script) - 1)]
+            if requests is not None:
+                requests.append(deepcopy(_kw))
+            assert self.calls < len(self._script), "unexpected provider call: script exhausted"
+            text = self._script[self.calls]
             self.calls += 1
             return text
 
-    worker = AIWorker(_Stub(replies), "stub", "s", [{"role": "user", "content": "x"}], dm, None)
+    provider = _Stub(replies)
+    worker = AIWorker(provider, "stub", "s", [{"role": "user", "content": "x"}], dm, None)
     out: list[str] = []
+    errors: list[str] = []
     worker.finished_with_instructions.connect(lambda t, _i: out.append(t))
     worker.finished.connect(out.append)
     worker.error.connect(out.append)
+    worker.error.connect(errors.append)
     worker.run()
+    assert not errors, errors
+    assert provider.calls == len(replies), "unused scripted replies"
     return out
 
 
 BAD = 'python scripts/actions.py add_item --name "纸巾" --quantity -1'
+
+
+def test_run_text_rejects_empty_script() -> None:
+    with pytest.raises(AssertionError, match="script must contain at least one reply"):
+        _run_text([])
+
+
+def test_run_text_rejects_exhausted_script(qapp, sandbox) -> None:
+    requests: list[dict[str, object]] = []
+    with pytest.raises(AssertionError, match="script exhausted"):
+        _run_text([f"```sh\n{BAD}\n```"], requests=requests)
+    assert len(requests) == 2, "the unexpected second provider request must be visible"
+
+
+def test_run_text_rejects_unused_replies(qapp, sandbox) -> None:
+    with pytest.raises(AssertionError, match="unused scripted replies"):
+        _run_text(["你好。", "这条不该被消费。"])
 
 
 def test_worker_feeds_recovery_advice_back_to_the_model(qapp, sandbox) -> None:
@@ -96,6 +191,33 @@ def test_worker_feeds_recovery_advice_back_to_the_model(qapp, sandbox) -> None:
     worker = AIWorker(None, "m", "", [], dm, None)
     text, *_ = worker._run_commands([BAD], {})
     assert "[恢复建议]" in text and "参数不合法" in text, text
+
+    requests: list[dict[str, object]] = []
+    command_reply = f"```sh\n{BAD}\n```"
+    out = _run_text([command_reply, "参数不合法，数量必须是非负数。"], dm, requests=requests)
+    assert len(out) == 1
+    assert len(requests) == 2
+    assert requests[0] == {
+        "system_prompt": "s",
+        "messages": [{"role": "user", "content": "x"}],
+        "model": "stub",
+        "max_tokens": 8192,
+        "temperature": 0.3,
+    }, "the first request must remain a snapshot after later messages are appended"
+    messages = requests[1]["messages"]
+    assert len(messages) == 3
+    assert messages[:2] == [
+        {"role": "user", "content": "x"},
+        {"role": "assistant", "content": command_reply},
+    ]
+    feedback = messages[2]
+    assert feedback["role"] == "user"
+    assert feedback["content"].startswith("[工具执行结果]\n")
+    assert "ERROR" in feedback["content"]
+    assert (
+        "\n[恢复建议]\n  [参数不合法] 该做：按字段级错误改参数后重试；"
+        "**不要**：原样重复同一条命令"
+    ) in feedback["content"]
 
 
 def test_worker_reports_the_ledger_when_something_failed(qapp, sandbox) -> None:

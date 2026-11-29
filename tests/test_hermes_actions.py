@@ -79,6 +79,26 @@ def test_add_course_uses_real_cli(sandbox) -> None:
     assert course["weeks"] == {"start": 2, "end": 14}
     assert course["week_parity"] == "even"
     assert course["time_slots"] == [{"start": 2, "end": 3, "location": "A201"}]
+    assert course["teacher"] == "王老师"
+    assert course["notes"] == ""
+    assert course["id"] == "c_001"
+    document = read_json(sandbox, "courses.json")
+    assert document["_version"] == 1
+    assert len(document["courses"]) == 1
+
+
+def test_add_course_preserves_defaults_for_omitted_fields(sandbox) -> None:
+    result = _dispatch(sandbox, "add_course", name="默认课程", day=4)
+
+    _assert_verified(result, "add_course")
+    document = read_json(sandbox, "courses.json")
+    assert document["_version"] == 1
+    assert document["courses"] == [{
+        "id": "c_001", "name": "默认课程", "teacher": "",
+        "day_of_week": 4, "weeks": {"start": 1, "end": 16},
+        "time_slots": [{"start": 3, "end": 4, "location": ""}],
+        "notes": "", "week_parity": "all",
+    }]
 
 
 def test_update_course_preserves_omitted_fields_and_creates_backup(sandbox) -> None:

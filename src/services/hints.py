@@ -17,6 +17,7 @@ from datetime import date, datetime
 from math import isfinite
 from pathlib import Path
 
+from src.models.course import schedule_date
 from src.services.weather_store import read_json_safe
 
 logger = logging.getLogger(__name__)
@@ -134,20 +135,22 @@ def load_weather(data_dir: Path) -> tuple[dict, list]:
 
 
 def budget_hints(data_dir: Path, items: list, records: list | None = None,
-                 budget: float | None = None) -> list[Hint]:
+                 budget: float | None = None, today: date | None = None) -> list[Hint]:
     """本月**预计超支** → 一条提示（C 类第 6 项，用例 16）。
 
     算不出来的东西（分期金额 / 续费金额 / 补货价格）**不硬编** —— 见 `services/budget.py`。
-    `records` / `budget` 可由调用方从内存模型直接传入（省掉一次读盘）。
+    `records` / `budget` 可分别从内存传入，缺项才读盘补齐；`today` 可固定预测日期。
+    `items` 保留调用兼容；此提示不消费续费结果，不向预测传入库存。
     """
     from src.services.budget import forecast
 
-    if records is None:
+    if records is None or budget is None:
         data = read_json_safe(Path(data_dir) / "expenses.json")
-        records = data.get("records") or []
+        records = (data.get("records") or []) if records is None else records
         if budget is None:
             budget = (data.get("budget") or {}).get("monthly") or 0
-    result = forecast(records, budget or 0, items)
+    clock_args = {"today": today} if today is not None else {}
+    result = forecast(records, budget, None, **clock_args)
     if not result["over"]:
         return []
     return [Hint("budget.over",
@@ -168,21 +171,22 @@ def today_hints(data_dir: Path, now: datetime | None = None, *,
     ⚠ 参数 `items` / `plans` / `courses` / `records` / `budget` 允许调用方**直接传内存模型**
     （`HintBar` 已经从 `DataManager` 拿到了），避免每次刷新都重读 5 个 JSON、还构造一遍
     `CourseModel`（那会在 UI 刷新路径上做文件 IO，Q-C2）。不传时退回读盘（测试/独立脚本）。
+    计划、课程、预算和出门使用同一逻辑日；吃饭提醒保留传入的墙上时钟。
     """
     now = now or datetime.now()
+    today = schedule_date(now)
     now_weather, forecast_data = weather if weather is not None else load_weather(data_dir)
     if items is None:
         inventory = read_json_safe(Path(data_dir) / "inventory.json")
         items = inventory.get("items") or []
     if plans is None:
         logs = read_json_safe(Path(data_dir) / "daily_logs.json")
-        today = date.today().isoformat()
-        plans = (logs.get("plans") or {}).get(today) or []
+        plans = (logs.get("plans") or {}).get(today.isoformat()) or []
     if courses is None:
-        courses = _courses_today(data_dir, date.today())
+        courses = _courses_today(data_dir, today)
     return (weather_hints(now_weather, forecast_data) + wash_hints(items)
-            + budget_hints(data_dir, items, records=records, budget=budget)
-            + outing_hints(plans, courses)
+            + budget_hints(data_dir, items, records=records, budget=budget, today=today)
+            + outing_hints(plans, courses, today=today)
             + meal_hints(now))
 
 

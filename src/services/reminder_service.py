@@ -248,7 +248,6 @@ class ReminderService(QObject):
         self._ddl_mailed: set[str] = set()                  # 3 天提醒的**邮件**去重（task@due@今天）
         self._attendance_sent: set[str] = set()   # 点名提醒已发：course@date@start
         self._exam_emailed: dict[str, set[int]] = {}  # exam_id -> {days thresholds already sent}
-        self._balance_notified_today = False
         self._custom_reminded: set[str] = set()   # custom reminder IDs already sent
         self._water_last: datetime | None = None  # 上次喝水/起身提醒（C 类第 8 项）
         self._meal_sent: set[str] = set()         # 吃饭提醒已发：slot@日期（用户 2026-10-30）
@@ -347,10 +346,7 @@ class ReminderService(QObject):
         self._check_custom_reminders(now)
 
         # ── Balance (daily) ───────────────────────────────
-        today_str = now.strftime("%Y-%m-%d")
-        if not self._balance_notified_today or \
-           self._settings.get("Balance", "last_balance_notify_date", fallback="") != today_str:
-            self._check_balances()
+        self._check_balances(now)
 
         self._check_restock()          # 补货（每天最多一次，函数自身幂等）
 
@@ -480,19 +476,21 @@ class ReminderService(QObject):
 
     # ── Balance ───────────────────────────────────────────
 
-    def _check_balances(self) -> None:
+    def _check_balances(self, now: datetime | None = None) -> None:
         """余额低于阈值 → 邮件 + 托盘（每天一次）。规则见 `reminder_rules`。
 
         ⚠ 没告警时**不写设置**：旧实现无条件写日期并 `save()`，等于每分钟重写一次
         settings.ini（既费 IO，又放大了 ERRORS #044 的整份回滚问题）。
         """
+        today_str = (now or datetime.now()).strftime("%Y-%m-%d")
+        if self._settings.get("Balance", "last_balance_notify_date", fallback="") == today_str:
+            return
         alerts = balance_alerts(self._settings)
         if not alerts:
             return
-        self._notify("余额不足", "\n".join(alerts), email=True, subject="余额不足提醒")
-        self._balance_notified_today = True
-        self._settings.set("Balance", "last_balance_notify_date",
-                           datetime.now().strftime("%Y-%m-%d"))
+        if not self._notify("余额不足", "\n".join(alerts), email=True, subject="余额不足提醒"):
+            return
+        self._settings.set("Balance", "last_balance_notify_date", today_str)
         self._settings.save()
 
     def _check_restock(self) -> None:
@@ -549,7 +547,7 @@ class ReminderService(QObject):
 
     def _notify(self, title: str, body: str, *, email: bool = False,
                 subject: str | None = None, email_body: str | None = None,
-                tray: bool = True, mandatory: bool = False) -> None:
+                tray: bool = True, mandatory: bool = False) -> bool:
         """发一条提醒。
 
         - `mandatory=True`（**考试 14/7/3 天、DDL 6 小时**这两类紧急邮件）：
@@ -560,11 +558,12 @@ class ReminderService(QObject):
         enabled = self._settings.get_bool("General", "reminder_enabled", True)
         if not enabled and not mandatory:
             logger.debug("提醒总开关关闭，跳过: %s", title)
-            return
+            return False
         if tray and enabled:
             self.reminder_notify.emit(title, body)
         if email:
             self._send_email(subject or title, email_body or body)
+        return (tray and enabled) or email
 
     def _send_email(self, subject: str, body: str) -> None:
         """把邮件**入队**，不在主线程发 SMTP（Q-C2 / R-004）。

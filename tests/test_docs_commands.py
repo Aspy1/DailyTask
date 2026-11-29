@@ -126,15 +126,38 @@ class DocumentCommandTests(IsolatedFilesTestCase):
                         self.assertEqual(docs.main(["--strict"]), 1)
                     self.assertIn("MD-files/GOVERNANCE.md", output.getvalue())
 
+            agents.write_text("`python scripts/gate.py --agents-only`", encoding="utf-8")
+            governance.write_text("`python scripts/gate.py --governance-only`", encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(docs.main(["--strict"]), 1)
+            self.assertIn("AGENTS.md：scripts/gate.py：未声明帮助参数 --agents-only",
+                          output.getvalue())
+            self.assertIn("MD-files/GOVERNANCE.md：scripts/gate.py：未声明帮助参数 --governance-only",
+                          output.getvalue())
+
     def test_main_valid_documents_and_missing_governance_modes(self) -> None:
         agents = self.write("AGENTS.md", "`python scripts/gate.py --strict`\n")
         governance = self.write("MD-files/GOVERNANCE.md", "`gate.py --strict`\n")
         with (patch.object(docs, "AGENTS", agents), patch.object(docs, "GOVERNANCE", governance),
-              redirect_stdout(io.StringIO())):
+              redirect_stdout(io.StringIO()) as output):
             self.assertEqual(docs.main(["--strict"]), 0)
+            self.assertIn("结果：通过", output.getvalue())
+            output.seek(0)
+            output.truncate(0)
             governance.unlink()
             self.assertEqual(docs.main([]), 0)
+            normal_output = output.getvalue()
+            output.seek(0)
+            output.truncate(0)
             self.assertEqual(docs.main(["--strict"]), 1)
+            for report in (normal_output, output.getvalue()):
+                with self.subTest(report=report):
+                    self.assertIn("MD-files/GOVERNANCE.md：文档不存在", report)
+                    self.assertIn("PATH  缺失 0 处", report)
+                    self.assertIn("RULE  未定义引用 0 处", report)
+                    self.assertIn("COMMAND 静态路径/帮助参数错误 1 处", report)
+                    self.assertIn("结果：1 处不一致", report)
 
 
 class ImportCycleTests(IsolatedFilesTestCase):
@@ -152,6 +175,18 @@ class ImportCycleTests(IsolatedFilesTestCase):
         self.assertEqual(graph["pkg.leaf"], set())
         self.assertEqual(locations[("pkg.b", "pkg.a")], ["pkg/b.py:2"])
 
+        self.assertEqual(graph, {
+            "pkg": set(),
+            "pkg.a": {"pkg", "pkg.b"},
+            "pkg.b": {"pkg.a"},
+            "pkg.leaf": set(),
+        })
+        self.assertEqual(locations, {
+            ("pkg.a", "pkg"): ["pkg/a.py:1"],
+            ("pkg.a", "pkg.b"): ["pkg/a.py:1"],
+            ("pkg.b", "pkg.a"): ["pkg/b.py:2"],
+        })
+
     def test_import_extraction_handles_multiline_inline_and_type_checking(self) -> None:
         text = '"""import pkg.fake"""\nfrom . import (\n a, b as alias,\n)\n'
         text += "if TYPE_CHECKING:\n    import pkg.c as c\nif True: import pkg.d; from .e import Item\n"
@@ -159,6 +194,18 @@ class ImportCycleTests(IsolatedFilesTestCase):
         self.assertEqual([node.lineno for node in nodes], [2, 6, 7, 7])
         self.assertEqual([alias.name for alias in nodes[0].names], ["a", "b"])
         self.assertEqual(nodes[-1].module, "e")
+        self.assertEqual([type(node) for node in nodes],
+                         [ast.ImportFrom, ast.Import, ast.Import, ast.ImportFrom])
+        self.assertEqual([
+            (getattr(node, "module", None), getattr(node, "level", None),
+             [(alias.name, alias.asname) for alias in node.names])
+            for node in nodes
+        ], [
+            (None, 1, [("a", None), ("b", "alias")]),
+            (None, None, [("pkg.c", "c")]),
+            (None, None, [("pkg.d", None)]),
+            ("e", 1, [("Item", None)]),
+        ])
 
     def test_newer_fstring_syntax_does_not_hide_imports_on_python311(self) -> None:
         nodes = cycles.import_statements('label = f"{payload["key"]}"\nfrom .b import Item\n')
@@ -174,11 +221,24 @@ class ImportCycleTests(IsolatedFilesTestCase):
         self.assertEqual(graph["pkg"], {"pkg.a"})
         self.assertEqual(graph["pkg.sub.b"], {"pkg.a"})
         self.assertEqual(cycles.cycle_components(graph), [("pkg.a", "pkg.sub.b")])
+        self.assertEqual(graph, {
+            "pkg": {"pkg.a"},
+            "pkg.a": {"pkg.sub.b"},
+            "pkg.sub": set(),
+            "pkg.sub.b": {"pkg.a"},
+        })
 
     def test_relative_import_cannot_escape_package(self) -> None:
         node = ast.parse("from ... import outside").body[0]
         with self.assertRaises(ValueError):
             cycles.import_targets(node, "pkg.a", False, {"pkg", "pkg.a"})
+
+        modules = {"pkg", "pkg.sub", "pkg.sub.a", "pkg.outside"}
+        legal = ast.parse("from .. import outside").body[0]
+        self.assertEqual(cycles.import_targets(legal, "pkg.sub.a", False, modules),
+                         {"pkg", "pkg.outside"})
+        with self.assertRaises(ValueError):
+            cycles.import_targets(node, "pkg.sub.a", False, modules)
 
     def test_components_include_self_loops_and_exclude_one_way_edges(self) -> None:
         graph = {"a": {"b"}, "b": {"a", "c"}, "c": set(), "d": {"d"}}

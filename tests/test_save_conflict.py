@@ -13,6 +13,7 @@
 
 import json
 import threading
+from copy import deepcopy
 from datetime import date
 from pathlib import Path
 
@@ -20,6 +21,8 @@ import pytest
 
 from src.models.inventory import InventoryModel
 from src.services.data_manager import DataManager
+
+_SAVE_TIMEOUT = 10
 
 
 def _names(path: Path) -> list[str]:
@@ -33,7 +36,65 @@ def _external_append(path: Path, name: str) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def test_second_writer_is_rejected(qapp, tmp_path) -> None:
+def _observe_write_lock(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Event, list[bool], threading.local]:
+    """代理真实写锁，报告第二线程是否确实遇到已占用的锁。"""
+    import src.models.base as base_module
+
+    real_lock = base_module.WRITE_LOCK
+    attempted = threading.Event()
+    blocked: list[bool] = []
+    owned = threading.local()
+
+    class _ObservedLock:
+        def __enter__(self) -> None:
+            if threading.current_thread().name == "save-b":
+                acquired = real_lock.acquire(blocking=False)
+                blocked.append(not acquired)
+                attempted.set()
+                if not acquired:
+                    real_lock.acquire()
+            else:
+                real_lock.acquire()
+            owned.active = True
+
+        def __exit__(self, *exc: object) -> None:
+            owned.active = False
+            real_lock.release()
+
+    monkeypatch.setattr(base_module, "WRITE_LOCK", _ObservedLock())
+    return attempted, blocked, owned
+
+
+def _observe_save_io(
+    monkeypatch: pytest.MonkeyPatch, first: InventoryModel, owned: threading.local,
+) -> tuple[threading.Event, threading.Event, list[InventoryModel], list[InventoryModel]]:
+    """暂停第一个真实读盘，并在读盘和原子写入入口核对锁归属。"""
+    reached, release = threading.Event(), threading.Event()
+    reads: list[InventoryModel] = []
+    writes: list[InventoryModel] = []
+    real_read = InventoryModel._read_disk_state
+    real_write = InventoryModel.atomic_write
+
+    def _read(model: InventoryModel) -> tuple[str, str | None]:
+        assert getattr(owned, "active", False), "读取并比较指纹必须持有写锁"
+        state = real_read(model)
+        reads.append(model)
+        if model is first:
+            reached.set()
+            assert release.wait(timeout=_SAVE_TIMEOUT), "未释放受控读盘窗口"
+        return state
+
+    def _write(model: InventoryModel) -> None:
+        assert getattr(owned, "active", False), "原子写入结束前不能释放写锁"
+        writes.append(model)
+        real_write(model)
+
+    monkeypatch.setattr(InventoryModel, "_read_disk_state", _read)
+    monkeypatch.setattr(InventoryModel, "atomic_write", _write)
+    return reached, release, reads, writes
+
+
+def test_second_writer_is_rejected(qapp, tmp_path, sandbox) -> None:
     """A、B 各自持有内存副本，A 先存，B 再存必须被拒。"""
     path = tmp_path / "inventory.json"
     a = InventoryModel(path)
@@ -43,15 +104,18 @@ def test_second_writer_is_rejected(qapp, tmp_path) -> None:
     assert a.save() is True
 
     b.add_item({"name": "B 加的"})
+    pending_items = deepcopy(b.items)
+    assert [item["name"] for item in pending_items] == ["B 加的"]
     conflicts: list = []
     b.on_conflict = conflicts.append
 
     assert b.save() is False, "B 的保存必须被拒绝（磁盘已被 A 改过）"
     assert _names(path) == ["A 加的"], "A 的数据不能被 B 覆盖"
     assert conflicts == [b]
+    assert b.items == pending_items, "拒写后必须保留 B 的完整未保存修改"
 
 
-def test_concurrent_saves_only_one_wins(qapp, tmp_path) -> None:
+def test_concurrent_saves_only_one_wins(qapp, tmp_path, sandbox) -> None:
     """审查 #1 的**并发**复现：两个写入者同时保存 → 恰好一个成功、另一个被拒。
 
     "读指纹 → 比较 → 写"若不互斥，两边都会通过检查、后写者静默覆盖（双方都报成功）。
@@ -64,10 +128,14 @@ def test_concurrent_saves_only_one_wins(qapp, tmp_path) -> None:
 
     barrier = threading.Barrier(2)
     results: list[bool] = []
+    outcomes: dict[InventoryModel, bool] = {}
+    snapshots = {model: deepcopy(model.data) for model in (a, b)}
 
     def _save(model: InventoryModel) -> None:
         barrier.wait()                 # 尽量让两次保存同时发生
-        results.append(model.save())
+        result = model.save()
+        results.append(result)
+        outcomes[model] = result
 
     threads = [threading.Thread(target=_save, args=(m,)) for m in (a, b)]
     for t in threads:
@@ -77,31 +145,92 @@ def test_concurrent_saves_only_one_wins(qapp, tmp_path) -> None:
 
     assert sorted(results) == [False, True], f"必须恰好一个成功，实际 {results}"
     assert _names(path) in (["A 加的"], ["B 加的"]), "磁盘上应是某个写入者的版本"
+    assert len(outcomes) == 2
+    winner = next(model for model, saved in outcomes.items() if saved)
+    assert json.loads(path.read_text(encoding="utf-8")) == snapshots[winner]
 
 
-def test_same_instance_can_save_repeatedly(qapp, tmp_path) -> None:
+def test_save_lock_covers_read_compare_and_write(qapp, sandbox, monkeypatch) -> None:
+    """即使调度恰好串行，也必须观察到真实锁竞争及完整临界区。"""
+    path = sandbox / "inventory.json"
+    a, b = InventoryModel(path), InventoryModel(path)
+    a.add_item({"name": "A 加的"})
+    b.add_item({"name": "B 加的"})
+    expected = deepcopy(a.data)
+    attempted, blocked, owned = _observe_write_lock(monkeypatch)
+    reached, release, reads, writes = _observe_save_io(monkeypatch, a, owned)
+    results: dict[InventoryModel, bool] = {}
+    errors: list[Exception] = []
+
+    def _save(model: InventoryModel) -> None:
+        try:
+            results[model] = model.save()
+        except Exception as exc:  # noqa: BLE001 - 主线程显式断言所有工作线程异常。
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_save, args=(model,), name=name, daemon=True)
+        for model, name in ((a, "save-a"), (b, "save-b"))
+    ]
+    threads[0].start()
+    try:
+        assert reached.wait(timeout=_SAVE_TIMEOUT), "第一个写入者未进入读盘窗口"
+        threads[1].start()
+        assert attempted.wait(timeout=_SAVE_TIMEOUT), "第二个写入者没有经过写锁"
+        assert blocked == [True], "第二线程必须在第一线程完成写入前被锁挡住"
+        assert reads == [a]
+        assert writes == []
+    finally:
+        release.set()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=_SAVE_TIMEOUT)
+
+    assert all(not thread.is_alive() for thread in threads), "保存线程必须全部结束"
+    assert errors == [], f"保存线程异常：{errors}"
+    assert results == {a: True, b: False}
+    assert reads == [a, b]
+    assert writes == [a]
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+def test_same_instance_can_save_repeatedly(qapp, tmp_path, sandbox) -> None:
     """不能误报：同一个实例"改一次存一次"必须都成功。"""
     model = InventoryModel(tmp_path / "inventory.json")
     for name in ("一", "二", "三"):
         model.add_item({"name": name})
+        expected = deepcopy(model.data)
         assert model.save() is True
+        assert json.loads(model.file_path.read_text(encoding="utf-8")) == expected
+    assert _names(model.file_path) == ["一", "二", "三"]
+    assert json.loads(model.file_path.read_text(encoding="utf-8"))["items"] == model.items
 
 
-def test_reformatted_file_is_not_a_conflict(qapp, tmp_path) -> None:
+def test_reformatted_file_is_not_a_conflict(qapp, tmp_path, sandbox) -> None:
     """指纹与键序无关：只是被重新格式化（缩进/键序变了）不算改动。"""
     path = tmp_path / "inventory.json"
     model = InventoryModel(path)
     model.add_item({"name": "纸巾"})
     assert model.save() is True
 
+    original_bytes = path.read_bytes()
     data = json.loads(path.read_text(encoding="utf-8"))
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
+    reordered = dict(reversed(list(data.items())))
+    reordered["items"] = [dict(reversed(list(item.items()))) for item in data["items"]]
+    assert list(reordered) == list(reversed(data))
+    assert list(reordered["items"][0]) == list(reversed(data["items"][0]))
+    path.write_text(json.dumps(reordered, ensure_ascii=False, indent=4), encoding="utf-8")
+    assert path.read_bytes() != original_bytes, "前提：格式及键序确实改变了文件字节"
+    assert json.loads(path.read_text(encoding="utf-8")) == data, "前提：结构和数据未改变"
 
     model.add_item({"name": "抽纸"})
+    expected = deepcopy(model.data)
     assert model.save() is True, "仅格式变化不该判成冲突"
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
+    assert _names(path) == ["纸巾", "抽纸"]
 
 
-def test_save_refuses_when_disk_became_corrupt(qapp, tmp_path) -> None:
+def test_save_refuses_when_disk_became_corrupt(qapp, tmp_path, monkeypatch, sandbox) -> None:
     """载入时好好的、之后文件损坏 → save() **拒绝**，不能把现场覆盖掉（审查 #3）。"""
     path = tmp_path / "inventory.json"
     model = InventoryModel(path)
@@ -111,32 +240,66 @@ def test_save_refuses_when_disk_became_corrupt(qapp, tmp_path) -> None:
     path.write_text("{ 这不是 JSON", encoding="utf-8")      # 外部把文件写坏
     model.add_item({"name": "抽纸"})
 
+    import src.models.base as base_module
+
+    real_load = json.load
+    decode_errors: list[json.JSONDecodeError] = []
+    conflicts: list[InventoryModel] = []
+    model.on_conflict = conflicts.append
+
+    def _load(stream, *args: object, **kwargs: object) -> object:
+        try:
+            return real_load(stream, *args, **kwargs)
+        except json.JSONDecodeError as exc:
+            decode_errors.append(exc)
+            raise
+
+    monkeypatch.setattr(base_module.json, "load", _load)
     assert model.save() is False, "读不出来的文件不许覆盖"
     assert path.read_text(encoding="utf-8") == "{ 这不是 JSON", "现场必须原样保留"
+    assert len(decode_errors) == 1, "必须真实经历 JSON 损坏解析路径"
+    assert type(decode_errors[0]) is json.JSONDecodeError
+    assert decode_errors[0].doc == "{ 这不是 JSON"
+    assert conflicts == [model]
 
 
-def test_quarantine_failure_blocks_writes(qapp, tmp_path, monkeypatch) -> None:
+def test_quarantine_failure_blocks_writes(qapp, tmp_path, monkeypatch, sandbox) -> None:
     """留档失败 → **禁止写入**（现场还在原地，写替代文件等于毁掉它，审查 #3）。"""
     path = tmp_path / "inventory.json"
     path.write_text("{ 坏的", encoding="utf-8")
 
     import src.models.base as base_module
 
+    real_os = base_module.os
+    replacements: list[tuple[Path, Path]] = []
+
     class _BoomOs:
-        """只替掉 **base 模块里**的 `os`（不动全局 os，否则会踩到 pytest 自己）。"""
+        """仅拦截 base 模块的 replace，其余 os 接口委托给真实模块。"""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(real_os, name)
 
         @staticmethod
-        def replace(*args: object, **kwargs: object) -> None:
+        def replace(source: Path, destination: Path) -> None:
+            replacements.append((source, destination))
             raise OSError("模拟：改名失败（文件被占用）")
 
-    monkeypatch.setattr(base_module, "os", _BoomOs)
+    monkeypatch.setattr(base_module, "os", _BoomOs())
 
     model = InventoryModel(path)       # 构造时就会去读坏文件
 
+    assert len(replacements) == 1, "必须确实尝试一次留档，不能由无关异常代替"
+    source, destination = replacements[0]
+    assert source == path
+    assert destination.parent == path.parent
+    assert destination.name.startswith("inventory.corrupt-")
+    assert destination.suffix == path.suffix
+    assert not destination.exists()
     assert model.recovered_from is None, "留档失败 → 没有留档路径"
     assert model._write_blocked is True, "必须禁止写入"
     assert model.save() is False
     assert path.read_text(encoding="utf-8") == "{ 坏的", "现场必须原样保留"
+    assert replacements == [(source, destination)], "写入封锁后不得再次尝试替换文件"
 
 
 def test_actions_core_refuses_stale_write(sandbox) -> None:
@@ -223,7 +386,6 @@ def test_file_lock_blocks_another_process(sandbox) -> None:
     """
     import subprocess
     import sys
-    import time
 
     from scripts import actions_core
     from src.models.base import file_lock
@@ -246,8 +408,9 @@ def test_file_lock_blocks_another_process(sandbox) -> None:
         child = subprocess.Popen([sys.executable, "-c", code],
                                  stdout=subprocess.PIPE, text=True,
                                  encoding="utf-8", errors="replace")
-        time.sleep(0.6)
-        assert child.poll() is None, "子进程没被挡住 —— 锁没跨进程生效"
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.wait(timeout=0.6)       # 锁没跨进程生效时子进程会立刻结束
+        assert child.poll() is None
 
     out, _err = child.communicate(timeout=20)
     assert "CHILD-DONE" in out, f"子进程没跑完：{out!r}"

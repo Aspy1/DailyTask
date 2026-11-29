@@ -3,6 +3,7 @@
 from datetime import datetime
 from math import isfinite, nan
 
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QDialog,
     QGroupBox,
@@ -20,6 +21,19 @@ from src.ui.widgets.rounded_input import RoundedLineEdit
 
 _LATITUDE_MAX = 90
 _LONGITUDE_MAX = 180
+
+
+class _PlainTextLog(QTextEdit):
+    """Keep external API output literal while preserving append callers."""
+
+    def append(self, text: str) -> None:
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not self.document().isEmpty():
+            cursor.insertBlock()
+        cursor.insertText(text)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
 
 
 class ApiTestDialog(QDialog):
@@ -110,7 +124,7 @@ class ApiTestDialog(QDialog):
         balance_layout = QVBoxLayout()
         balance_group.setLayout(balance_layout)
 
-        self._api_key_input = RoundedLineEdit()
+        self._api_key_input = self._create_api_key_input()
         self._api_key_input.setPlaceholderText("sk-...")
         balance_layout.addWidget(form_row(tr("dialog.api_test.label_api_key"), self._api_key_input))
 
@@ -125,7 +139,7 @@ class ApiTestDialog(QDialog):
         result_label.setFont(font(SIZE_BODY, 600))
         layout.addWidget(result_label)
 
-        self._result_text = QTextEdit()
+        self._result_text = _PlainTextLog()
         self._result_text.setReadOnly(True)
         self._result_text.setMaximumHeight(LAYOUT["api_test_output_max_height"])
         layout.addWidget(self._result_text)
@@ -137,6 +151,12 @@ class ApiTestDialog(QDialog):
         self._api.weather_ready.connect(self._on_weather_result)
         self._api.balance_ready.connect(self._on_balance_result)
         self._api.error_occurred.connect(self._on_error)
+
+    @staticmethod
+    def _create_api_key_input() -> RoundedLineEdit:
+        api_key_input = RoundedLineEdit()
+        api_key_input.setEchoMode(RoundedLineEdit.EchoMode.Password)
+        return api_key_input
 
     def _test_weather(self) -> None:
         try:

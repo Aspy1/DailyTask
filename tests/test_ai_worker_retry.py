@@ -296,40 +296,67 @@ def test_finish_warns_when_claiming_without_data_change(qapp) -> None:
     seen: list[str] = []
     worker.finished_with_instructions.connect(lambda t, _i: seen.append(t))
     worker.finished.connect(seen.append)      # 无命令时走这条
+    events: list = []
+    worker.finished_with_instructions.connect(lambda t, i: events.append(("instr", i, t)))
+    worker.finished.connect(lambda t: events.append(("text", t)))
+    worker.error.connect(lambda e: events.append(("error", e)))
 
     worker._finish(["python x"], wrote_data=False, display="已记录：牙膏 1 瓶",
                    write_failures=["python scripts/actions.py add_item --name x"])
     assert seen and "没有生效" in seen[-1], "命令失败要如实告知"
+    assert events == [("instr", ["python x"], seen[0])]
 
     seen.clear()
+    events.clear()
     worker._finish(["python x"], wrote_data=False, display="已记录：牙膏 1 瓶")
     assert seen and "没有任何改动" in seen[-1], "写了命令却没变也要警告"
+    assert events == [("instr", ["python x"], seen[0])]
 
     seen.clear()
+    events.clear()
     worker._finish([], wrote_data=False, display="已完成：扑克牌已收拾好")
     assert seen and "没有任何改动" in seen[-1], "一条命令都没发却说做了，也要警告"
+    assert events == [("text", seen[0])]
 
     seen.clear()
+    events.clear()
     worker._finish(["python scripts/actions.py lookup_item --name x"], wrote_data=False,
                    display="柜子2 里有：绿色洗面奶")
     assert seen and "没有任何改动" not in seen[-1], "纯查询不该报警告"
+    assert seen == ["柜子2 里有：绿色洗面奶"]
+    assert events == [("instr", ["python scripts/actions.py lookup_item --name x"], seen[0])]
 
 
-def _run_final_text(replies: list[str]) -> list[str]:
-    """从 **`AIWorker.run()`** 出发跑一轮，收集**发给用户的最终文本**（R1/A1 的测试口径）。
-
-    与 `_run()` 的区别：这里只返回显示正文，不返回信号标签或指令列表，
-    供 R1 的最终用户文案断言使用。
-    """
+def _run_final_text(replies: list[str]) -> tuple[_StubProvider, list]:
+    """同步跑真实循环，返回提供方及保留通道、指令和最终正文的事件。"""
     provider = _StubProvider(replies)
     worker = AIWorker(provider=provider, model="stub", system_prompt="s",
                       messages=[{"role": "user", "content": "记一下"}], settings=None)
-    out: list[str] = []
-    worker.finished_with_instructions.connect(lambda t, _i: out.append(t))
-    worker.finished.connect(out.append)
-    worker.error.connect(out.append)
+    events: list = []
+    worker.finished_with_instructions.connect(lambda t, i: events.append(("instr", i, t)))
+    worker.finished.connect(lambda t: events.append(("text", t)))
+    worker.error.connect(lambda e: events.append(("error", e)))
     worker.run()
-    return out
+    return provider, events
+
+
+def test_final_text_recorder_preserves_channels_and_payloads(qapp, monkeypatch) -> None:
+    """记录器本身不得把错误、纯文本和带指令完成事件混为一谈。"""
+    def emit_results(worker) -> None:
+        worker.finished_with_instructions.emit("instruction body", [TASK_CMD])
+        worker.finished.emit("plain body")
+        worker.error.emit("error body")
+
+    monkeypatch.setattr(AIWorker, "run", emit_results)
+    provider, events = _run_final_text(["unused"])
+
+    assert isinstance(provider, _StubProvider)
+    assert provider.calls == []
+    assert events == [
+        ("instr", [TASK_CMD], "instruction body"),
+        ("text", "plain body"),
+        ("error", "error body"),
+    ]
 
 
 # 一定失败的命令：数量为负 → `actions.py` 校验层直接拒（不写任何文件）
@@ -343,9 +370,19 @@ def test_run_reports_failed_writes_when_model_stops_on_its_own(qapp, sandbox) ->
     于是"命令报错"这件事在"模型自己说完了"这条路上**完全报不出来** ✗
     （用户看到的就是模型那句"已记录" ✓）。
     """
-    out = _run_final_text([f"```sh\n{BAD_CMD}\n```", "已记录"])
+    assert run("add_item --name existing --quantity 2").startswith("OK")
+    before = {name: read_json(sandbox, name) for name in ("inventory.json", "tasks.json")}
+    provider, events = _run_final_text([f"```sh\n{BAD_CMD}\n```", "已记录"])
+    out = [event[-1] for event in events]
     assert out, "至少要有一个信号"
     assert any("没有生效" in t for t in out), f"写失败没被汇报：{out}"
+    assert len(provider.calls) == 4, "一次失败命令后只允许两次纠正，再正常收尾"
+    assert events == [("instr", [BAD_CMD], out[0])], "失败也只能走一次带指令完成通道"
+    assert "1/1 条写命令没有生效或没达到预期" in out[0]
+    assert out[0].count("1/1 条写命令") == 1
+    assert BAD_CMD in out[0]
+    assert "可能没记全" not in out[0], "模型自己结束不能误报轮次耗尽"
+    assert {name: read_json(sandbox, name) for name in before} == before
 
 
 def test_run_warns_when_model_never_ran_any_command(qapp, sandbox) -> None:
@@ -353,8 +390,27 @@ def test_run_warns_when_model_never_ran_any_command(qapp, sandbox) -> None:
 
     这条以前只在 `_finish()` 里成立 ✓，而"追问耗尽"走的是另一条出口 ✗。
     """
-    out = _run_final_text(["已记录：牙膏 1 瓶"] * 4)
+    assert run("add_item --name existing --quantity 2").startswith("OK")
+    before = {name: read_json(sandbox, name) for name in ("inventory.json", "tasks.json")}
+    provider, events = _run_final_text(["已记录：牙膏 1 瓶"] * 4)
+    out = [event[-1] for event in events]
     assert any("没有任何改动" in t for t in out), f"没警告：{out}"
+    assert len(provider.calls) == 3, "首次请求后必须纠正两次，不能提前退出或继续空转"
+    assert events == [("text", out[0])], "零命令只能产生一次纯文本完成事件"
+    assert out[0].startswith("已记录：牙膏 1 瓶")
+    assert out[0].count("数据没有任何改动") == 1
+    previous = [{"role": "user", "content": "记一下"}]
+    assert json.loads(provider.calls[0]["messages_snapshot"]) == previous
+    for call in provider.calls[1:]:
+        messages = json.loads(call["messages_snapshot"])
+        assert messages[:-2] == previous, "每次纠正必须保留此前的完整对话"
+        assert messages[-2] == {"role": "assistant", "content": "已记录：牙膏 1 瓶"}
+        assert messages[-1]["role"] == "user"
+        assert "[系统]" in messages[-1]["content"]
+        assert "这一轮**没有任何命令**" in messages[-1]["content"]
+        assert "```sh 命令块" in messages[-1]["content"]
+        previous = messages
+    assert {name: read_json(sandbox, name) for name in before} == before
 
 
 def test_nudge_when_model_claims_it_wrote_but_sent_no_command() -> None:
@@ -374,10 +430,72 @@ def test_nudge_when_model_claims_it_wrote_but_sent_no_command() -> None:
     assert _claims_done("衣柜左2 里是秋衣秋裤。") is False
 
 
+@pytest.mark.parametrize(("text", "empty_retries", "wrote_data", "expected"), [
+    ("已记录：毛巾 2 条。", 0, False, True),
+    ("已记录：毛巾 2 条。", 1, False, True),
+    ("已记录：毛巾 2 条。", 2, False, False),
+    ("已记录：毛巾 2 条。", 0, True, False),
+    ("已记录：毛巾 2 条。", 1, True, False),
+    ("无需写入。", 0, False, True),
+    ("无需写入。", 1, False, True),
+    ("无需写入。", 2, False, False),
+    ("无需写入。", 0, True, False),
+    ("无需写入。", 1, True, False),
+    ("尚未记录，请提供名称。", 0, False, False),
+    ("是否需要记录？", 1, False, False),
+])
+def test_claim_nudge_retry_and_data_boundaries(text: str, empty_retries: int,
+                                              wrote_data: bool, expected: bool) -> None:
+    nudge = _continuation_nudge(text=text, truncated=False,
+                                empty_retries=empty_retries, wrote_data=wrote_data)
+    if expected:
+        assert nudge is not None and "命令" in nudge
+    else:
+        assert nudge is None
+
+
+def test_worker_executes_command_after_claim_correction(qapp, sandbox) -> None:
+    """声称完成的下一轮必须实际执行写命令，不能只检查提示文案。"""
+    provider, events = _run_final_text([
+        "已记录：背包问题。", f"```sh\n{TASK_CMD}\n```", "好的，已经记上了",
+    ])
+
+    assert len(provider.calls) == 3
+    correction = json.loads(provider.calls[1]["messages_snapshot"])[-1]
+    assert correction["role"] == "user"
+    assert "这一轮**没有任何命令**" in correction["content"]
+    assert len(events) == 1
+    assert events[0][:2] == ("instr", [TASK_CMD])
+    assert "好的，已经记上了" in events[0][2]
+    assert "没有任何改动" not in events[0][2]
+    tasks = read_json(sandbox, "tasks.json")["tasks"]
+    assert len(tasks) == 1
+    assert tasks[0]["title"] == "背包问题"
+
+
 def test_looks_truncated_only_counts_fences() -> None:
     assert _looks_truncated("```sh\ncmd") is True
     assert _looks_truncated("```sh\ncmd\n```") is False
     assert _looks_truncated("") is False          # 空回复不算"截断"
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("```bash\ncmd", True),
+    ("```bash\ncmd\n```", False),
+    ("```\ntext", True),
+    ("```\ntext\n```", False),
+    ("```json\n{}\n```\n```sh\ncmd\n```", False),
+    ("```sh\none\n```\n```bash\ntwo", True),
+    ("```sh\none\n```\n```bash\ntwo\n```\n```json\n{}", True),
+    ("```sh\none\n```\n```bash\ntwo\n```\n```json\n{}\n```", False),
+    ("正文含 `cmd` 和 ``code``。", False),
+    ("行内示例 ```sh cmd``` 只是正文。", False),
+    ("```shell\r\ncmd\r\n```", False),
+    ("```python\nprint('`single` and ``double``')\n```", False),
+])
+def test_looks_truncated_multiple_blocks_and_body_backticks(text: str, expected: bool) -> None:
+    """仅约束三反引号计数启发式，不声称支持完整 Markdown 语法解析。"""
+    assert _looks_truncated(text) is expected
 
 
 # ── 空回复 → 重试 → 执行 ────────────────────────────────────

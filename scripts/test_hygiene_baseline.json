@@ -6,9 +6,7 @@
     "tests/test_openmeteo.py::test_fetch_text_for_ai_never_raises_on_http_error"
   ],
   "no_assert": [
-    "tests/test_ai_verify.py::test_all_write_commands_verify_against_real_data",
-    "tests/test_review_fixes_batch3.py::test_rounded_button_paints_without_normal_color",
-    "tests/test_review_fixes_batch3.py::test_habit_refresh_theme_does_not_rebuild"
+    "tests/test_ai_verify.py::test_all_write_commands_verify_against_real_data"
   ],
   "sleep": [
     "tests/test_actions_thread_safety.py::test_emit_capture_is_thread_local",
@@ -17,7 +15,6 @@
     "tests/test_delegation.py::test_delegate_end_to_end_assembles_fragmented_reply",
     "tests/test_hermes_edges.py::test_bridge_delegates_to_running_application_receiver",
     "tests/test_reminder_thread_safety.py::test_email_sender_worker_sends_and_survives_errors",
-    "tests/test_save_conflict.py::test_file_lock_blocks_another_process",
     "tests/test_settings_manager.py::test_no_dirty_keys_means_no_write"
   ]
 }

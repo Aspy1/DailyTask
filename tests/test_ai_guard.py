@@ -1,3 +1,4 @@
+# ruff: noqa: BLE001
 """**执行门**的端到端回归（H1–H5）：策略 → 审批 → 快照 → 执行 → 审计 → 验收。
 
 对应 issue 的四个沙箱探针：
@@ -10,6 +11,9 @@
 import hashlib
 import json
 from collections.abc import Callable
+from concurrent.futures import Future
+from threading import Thread
+from time import monotonic
 from unittest.mock import Mock
 
 from src.services import ai_approval, ai_audit, ai_guard, ai_undo, ai_verify
@@ -41,6 +45,8 @@ def _spy(executed: list[str], result: str = "OK stub") -> Callable[[str], str]:
 
 DEFINITE_NO_WRITE = 'python scripts/actions.py delete_item --id i_001'
 RESTORE = 'python scripts/actions.py restore --name "inventory.json" --yes'
+APPROVAL_TIMEOUT_S = 0.05
+APPROVAL_CHAIN_TIMEOUT_S = 3.0
 
 
 # ── P-A / P-B：没有批准就不能写 ─────────────────────────────
@@ -116,6 +122,38 @@ def test_denied_approval_blocks_execution_and_is_audited(sandbox) -> None:
     assert _sha(target) == before
     approval = next(r for r in log.read() if r["kind"] == "approval")
     assert approval["granted"] is False and approval["reason"] == ai_approval.DENIED
+    approvals = [r for r in log.read()
+                 if r["kind"] == "approval" and r["request_id"] == "deny"]
+    assert approvals == [approval]
+    assert [r for r in log.read() if r["kind"] == "approval"] == approvals
+    assert approval["command"] == DEFINITE_NO_WRITE
+
+
+def test_denied_approvals_stay_with_their_requests(sandbox) -> None:
+    _seed_inventory(sandbox)
+    target = sandbox / "inventory.json"
+    before = _sha(target)
+    executed: list[str] = []
+    log = _audit(sandbox)
+    broker = ai_approval.ApprovalBroker(timeout_s=5)
+    broker.attach()
+    broker.approval_requested.connect(
+        lambda request: broker.resolve(request.request_id, False))
+    cases = [("deny-other", 'python scripts/actions.py delete_item --id i_002'),
+             ("deny", DEFINITE_NO_WRITE)]
+
+    for request_id, command in cases:
+        batch = ai_guard.run_batch([command], data_dir=sandbox, broker=broker,
+                                   audit=log, request_id=request_id, executor=_spy(executed))
+        assert len(batch.runs) == 1
+        assert batch.runs[0].executed is False
+
+    assert executed == []
+    assert _sha(target) == before
+    assert [(r["request_id"], r["command"], r["granted"], r["reason"])
+            for r in log.read() if r["kind"] == "approval"] == [
+                (request_id, command, False, ai_approval.DENIED)
+                for request_id, command in cases]
 
 
 def test_approval_timeout_blocks_execution(sandbox) -> None:
@@ -128,17 +166,69 @@ def test_approval_timeout_blocks_execution(sandbox) -> None:
     broker.attach()
     log = _audit(sandbox)
 
+    started = monotonic()
     batch = ai_guard.run_batch([DEFINITE_NO_WRITE], data_dir=sandbox, broker=broker,
                                audit=log, request_id="timeout", executor=_spy(executed))
+    elapsed = monotonic() - started
 
     assert executed == [] and batch.runs[0].executed is False
     assert "审批超时" in batch.runs[0].blocked_reason
     assert _sha(target) == before
     approval = next(r for r in log.read() if r["kind"] == "approval")
     assert approval["reason"] == ai_approval.TIMEOUT
+    assert APPROVAL_TIMEOUT_S <= elapsed < APPROVAL_CHAIN_TIMEOUT_S
+    assert broker.pending == 0
+
+
+def test_timeout_wait_uses_deadline_and_cleans_pending(sandbox, monkeypatch) -> None:
+    _seed_inventory(sandbox)
+    target = sandbox / "inventory.json"
+    before = _sha(target)
+    executed: list[str] = []
+    broker = ai_approval.ApprovalBroker(timeout_s=APPROVAL_TIMEOUT_S)
+    broker.attach()
+    log = _audit(sandbox)
+    pending = ai_approval._Pending()
+    observed_waits: list[tuple[float, int]] = []
+
+    def expire(*, timeout: float) -> bool:
+        observed_waits.append((timeout, broker.pending))
+        return False
+
+    wait = Mock(side_effect=expire)
+    monkeypatch.setattr(pending.event, "wait", wait)
+    monkeypatch.setattr(ai_approval, "_Pending", lambda: pending)
+    completed = Future()
+
+    def run() -> None:
+        try:
+            completed.set_result(ai_guard.run_batch(
+                [DEFINITE_NO_WRITE], data_dir=sandbox, broker=broker,
+                audit=log, request_id="controlled-timeout", executor=_spy(executed)))
+        except Exception as error:
+            completed.set_exception(error)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    batch = completed.result(timeout=APPROVAL_CHAIN_TIMEOUT_S)
+    worker.join(timeout=APPROVAL_CHAIN_TIMEOUT_S)
+
+    assert not worker.is_alive()
+    wait.assert_called_once_with(timeout=APPROVAL_TIMEOUT_S)
+    assert observed_waits == [(APPROVAL_TIMEOUT_S, 1)]
+    assert broker.pending == 0
+    assert executed == []
+    assert len(batch.runs) == 1
+    assert batch.runs[0].executed is False
+    assert "审批超时" in batch.runs[0].blocked_reason
+    assert _sha(target) == before
+    assert [(r["request_id"], r["command"], r["granted"], r["reason"])
+            for r in log.read() if r["kind"] == "approval"] == [
+                ("controlled-timeout", DEFINITE_NO_WRITE, False, ai_approval.TIMEOUT)]
 
 
 def test_forged_gesture_cannot_approve(sandbox) -> None:
+    """仅验证伪造凭证无法放行；不证明签发 API 只允许 UI 调用。"""
     _seed_inventory(sandbox)
     target = sandbox / "inventory.json"
     before = _sha(target)
@@ -158,22 +248,60 @@ def test_forged_gesture_cannot_approve(sandbox) -> None:
     assert _sha(target) == before
 
 
+def test_gesture_from_other_broker_cannot_approve(sandbox) -> None:
+    """验证 broker 间的凭证隔离；UI 独占签发仍需独立验证。"""
+    _seed_inventory(sandbox)
+    target = sandbox / "inventory.json"
+    before = _sha(target)
+    executed: list[str] = []
+    other = ai_approval.ApprovalBroker(timeout_s=0)
+    foreign_gesture = other.issue_gesture()
+    broker = ai_approval.ApprovalBroker(timeout_s=5)
+    broker.attach()
+    broker.approval_requested.connect(
+        lambda request: broker.resolve(request.request_id, True, foreign_gesture))
+    log = _audit(sandbox)
+
+    batch = ai_guard.run_batch([DEFINITE_NO_WRITE], data_dir=sandbox, broker=broker,
+                               audit=log, request_id="foreign-gesture", executor=_spy(executed))
+
+    assert executed == []
+    assert len(batch.runs) == 1
+    assert batch.runs[0].executed is False
+    assert "审批信号无效" in batch.runs[0].blocked_reason
+    assert _sha(target) == before
+    assert broker.pending == 0
+    assert [(r["request_id"], r["granted"], r["reason"], r["gesture_id"])
+            for r in log.read() if r["kind"] == "approval"] == [
+                ("foreign-gesture", False, ai_approval.INVALID_GESTURE, "")]
+
+
 # ── 允许路径：审批通过才真的写 ─────────────────────────────
 
 def test_approved_high_write_executes_and_is_audited(sandbox) -> None:
     _seed_inventory(sandbox)
     target = sandbox / "inventory.json"
+    inventory_before = json.loads(target.read_text(encoding="utf-8"))
+    untouched_item = {"id": "i_002", "name": "牙膏", "quantity": 2}
+    inventory_before["items"].append(untouched_item)
+    target.write_text(json.dumps(inventory_before, ensure_ascii=False), encoding="utf-8")
     before = _sha(target)
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     broker.attach()
+    issued_gestures: list[str] = []
+    approved_requests: list[ai_approval.ApprovalRequest] = []
+    executed: list[str] = []
 
     def approve(request: ai_approval.ApprovalRequest) -> None:
-        broker.resolve(request.request_id, True, broker.issue_gesture())
+        approved_requests.append(request)
+        issued_gestures.append(broker.issue_gesture())
+        broker.resolve(request.request_id, True, issued_gestures[-1])
 
     broker.approval_requested.connect(approve)
     log = _audit(sandbox)
 
     def executor(command: str) -> str:
+        executed.append(command)
         payload = json.loads(target.read_text(encoding="utf-8"))
         payload["items"] = [it for it in payload["items"] if it.get("id") != "i_001"]
         target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -188,6 +316,16 @@ def test_approved_high_write_executes_and_is_audited(sandbox) -> None:
     approval = next(r for r in log.read() if r["kind"] == "approval")
     assert approval["granted"] is True and len(approval["gesture_id"]) == 16
     assert batch.runs[0].verdict.state == ai_verify.VERIFIED
+    assert len(batch.runs) == 1
+    assert executed == [DEFINITE_NO_WRITE]
+    assert len(approved_requests) == len(issued_gestures) == 1
+    assert approved_requests[0].command == DEFINITE_NO_WRITE
+    assert [(r["request_id"], r["command"], r["gesture_id"], r["granted"], r["reason"])
+            for r in log.read() if r["kind"] == "approval"] == [
+                ("allow", DEFINITE_NO_WRITE, issued_gestures[0], True, ai_approval.APPROVED)]
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        **inventory_before, "items": [untouched_item]}
+    assert broker.pending == 0
 
 
 # ── P-C：命令上限 ────────────────────────────────────────────

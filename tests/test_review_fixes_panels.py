@@ -251,51 +251,100 @@ def test_delete_exam_rolls_back_on_save_failure(qapp, monkeypatch, request) -> N
 
 
 def test_toggle_habit_rolls_back_on_save_failure(qapp, monkeypatch) -> None:
+    from datetime import date
+
+    from src.models.habit import HabitModel
     from src.ui.panels import habit_panel
 
     logged: list[bool] = []
+    log_calls: list[tuple[str, bool]] = []
+    saved: list[dict] = []
+    generated: list[dict] = []
     emitted: list[str] = []
+    model = HabitModel.__new__(HabitModel)
+    model.data = {"habits": [], "logs": {}}
+    model._rebuild_index()
+    model.add_habit({"id": "h1", "name": "walk", "streak": 2, "longest_streak": 2,
+                     "attached_tasks": [{"name": "stretch", "delay_hours": 1}]})
+    model.add_habit({"id": "h2", "name": "read", "streak": 7})
+    model.log("h1", False)
+    model.log("h2", False, note="untouched")
+    snapshot = deepcopy(model.data)
 
     class FakeHabits:
-        def is_done_today(self, _hid):
-            return False
+        def is_done_today(self, hid):
+            return model.is_done_today(hid)
 
-        def log(self, _hid, done):
+        def log(self, hid, done):
             logged.append(done)
-            return []
+            log_calls.append((hid, done))
+            attached = model.log(hid, done)
+            generated.extend(attached)
+            return attached
 
         def save(self):
+            saved.append(deepcopy(model.data))
             return False
 
     class FakeDM:
         habits = FakeHabits()
-        tasks = type("T", (), {"add": staticmethod(lambda x: None), "save": lambda: True})()
+        tasks = SimpleNamespace(add=Mock(), save=Mock(return_value=True))
         data_changed = type("S", (), {"emit": staticmethod(emitted.append)})()
 
     panel = habit_panel.HabitPanel.__new__(habit_panel.HabitPanel)
     panel._dm = FakeDM()
-    panel._refresh = lambda: None
+    panel._dm.habits.save = Mock(wraps=panel._dm.habits.save)
+    panel._refresh = Mock()
     warned: list[tuple] = []
     monkeypatch.setattr(habit_panel.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a)))
     panel._toggle_habit("h1")
     assert logged == [True, False], "失败后用相反状态回滚"
     assert warned and emitted == []
+    assert log_calls == [("h1", True), ("h1", False)]
+    assert model.logs == snapshot["logs"]
+    assert model.habits[1] == snapshot["habits"][1]
+    panel._dm.habits.save.assert_called_once_with()
+    assert saved[0]["logs"][date.today().isoformat()]["h1"]["completed"] is True
+    assert saved[0]["habits"][0]["streak"] == snapshot["habits"][0]["streak"] + 1
+    assert [task["title"] for task in generated] == ["stretch"]
+    panel._dm.tasks.add.assert_not_called()
+    panel._dm.tasks.save.assert_not_called()
+    panel._refresh.assert_not_called()
 
 
 # ── 288: 记账保存失败却清空输入框并 emit ──────────────────────────────────
 
 
-def test_add_expense_save_failure_keeps_inputs(qapp, monkeypatch) -> None:
+@pytest.mark.parametrize(("amount_text", "note_text"), [
+    ("12.5", "午饭"),
+    (" 12.5 ", " 午饭 "),
+])
+def test_add_expense_save_failure_keeps_inputs(
+    qapp, monkeypatch, amount_text: str, note_text: str,
+) -> None:
+    from src.models.expense import ExpenseModel
     from src.ui.panels import expense_panel
 
     emitted: list[str] = []
+    added: list[dict] = []
+    saved: list[list[dict]] = []
+    model = ExpenseModel.__new__(ExpenseModel)
+    model.data = {"records": [{"id": "e_007", "date": "2026-11-01", "amount": 3.0,
+                               "category": "transport", "note": "keep", "tags": ["old"]}]}
+    snapshot = deepcopy(model.data)
 
     class FakeExpenses:
-        def add(self, _data):
-            pass
+        @property
+        def records(self):
+            return model.records
+
+        def add(self, data):
+            added.append(deepcopy(data))
+            return model.add(data)
 
         def save(self):
+            saved.append(deepcopy(self.records))
             return False
 
     class FakeInput:
@@ -308,6 +357,7 @@ def test_add_expense_save_failure_keeps_inputs(qapp, monkeypatch) -> None:
 
         def clear(self):
             self.cleared += 1
+            self._text = ""
 
     class FakeCombo:
         def currentData(self):
@@ -316,10 +366,11 @@ def test_add_expense_save_failure_keeps_inputs(qapp, monkeypatch) -> None:
     panel = expense_panel.ExpensePanel.__new__(expense_panel.ExpensePanel)
     panel._dm = type("DM", (), {"expenses": FakeExpenses(),
                                 "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
-    panel._amount_input = FakeInput("12.5")
-    panel._note_input = FakeInput("午饭")
+    panel._dm.expenses.save = Mock(wraps=panel._dm.expenses.save)
+    panel._amount_input = FakeInput(amount_text)
+    panel._note_input = FakeInput(note_text)
     panel._cat_combo = FakeCombo()
-    panel._refresh = lambda: None
+    panel._refresh = Mock()
     warned: list[tuple] = []
     monkeypatch.setattr(expense_panel.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a)))
@@ -328,6 +379,14 @@ def test_add_expense_save_failure_keeps_inputs(qapp, monkeypatch) -> None:
     assert warned, "保存失败要提示"
     assert panel._amount_input.cleared == 0 and panel._note_input.cleared == 0
     assert emitted == []
+    assert panel._amount_input.text() == amount_text
+    assert panel._note_input.text() == note_text
+    assert added == [{"amount": 12.5, "category": "food", "note": "午饭"}]
+    panel._dm.expenses.save.assert_called_once_with()
+    assert saved[0][:-1] == snapshot["records"]
+    assert {key: saved[0][-1][key] for key in added[0]} == added[0]
+    assert saved[0][-1]["id"] == "e_008"
+    panel._refresh.assert_not_called()
 
 
 def test_describe_schedule_reuses_weekly_text(qapp) -> None:

@@ -10,10 +10,12 @@
 """
 
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from helpers import run
+import pytest
+from helpers import read_json, run
 
 from src.models import semester_paths
 from src.services import ai_verify
@@ -30,7 +32,42 @@ def _seed_registry(sandbox) -> None:
 def _run(command: str) -> str:
     out = run(command)
     assert out.startswith("OK"), out
+    header, separator, _ = out.partition(" | ")
+    tokens = header.split()
+    operation, _ = ai_verify.parse_command(command)
+    assert separator and tokens[:2] == ["OK", operation], out
+    prefixes = {"add_task": "t", "add_course": "c", "add_habit": "h", "add_expense": "e"}
+    if operation == "add_plan":
+        assert tokens == ["OK", operation], out
+    else:
+        assert len(tokens) == 3, out
+        assert re.fullmatch(rf"{prefixes[operation]}_[0-9]+", tokens[2]), out
     return out
+
+
+@pytest.mark.parametrize("output", [
+    "OKAY add_task t_001 | task", "OK_ERROR add_task t_001 | task",
+    "OK add_course c_001 | task", "OK add_task | task",
+    "OK add_task c_001 | task", "OK add_task task | task",
+    "OK add_task t_bad | task", "OK add_task t_001 extra | task",
+    "OK add_task t_001", "OK add_task t_001x | task", "",
+])
+def test_run_rejects_malformed_receipts(monkeypatch, output) -> None:
+    monkeypatch.setitem(globals(), "run", lambda _command: output)
+    with pytest.raises(AssertionError):
+        _run("python scripts/actions.py add_task --title task --due 2026-12-02T09:05")
+
+
+@pytest.mark.parametrize(("operation", "output"), [
+    ("add_task", "OK add_task t_001 | task"),
+    ("add_course", "OK add_course c_001 | course"),
+    ("add_habit", "OK add_habit h_001 | habit"),
+    ("add_expense", "OK add_expense e_001 | expense"),
+    ("add_plan", "OK add_plan | 2026-12-02 | slot=2 | plan"),
+])
+def test_run_preserves_valid_receipts(monkeypatch, operation, output) -> None:
+    monkeypatch.setitem(globals(), "run", lambda _command: output)
+    assert _run(f"python scripts/actions.py {operation}") == output
 
 
 def _check(sandbox, command: str) -> tuple[str, str]:
@@ -42,13 +79,27 @@ def _check(sandbox, command: str) -> tuple[str, str]:
 # ── 作业：截止时间 / 课程 / 优先级 ──────────────────────────
 
 
-def test_add_task_verifies_due_date(sandbox) -> None:
+def test_add_task_verifies_due_date(sandbox, monkeypatch) -> None:
     """`--due` 写错了不能报"验收通过"。"""
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls) -> datetime:
+            return cls(2026, 11, 29, 9, 5)
+
+    monkeypatch.setitem(globals(), "datetime", FixedDateTime)
     due = (datetime.now() + timedelta(days=3)).isoformat(timespec="minutes")
     command = f'python scripts/actions.py add_task --title 算法实验 --due {due} --course 算法'
-    state, detail = _check(sandbox, command)
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    state, detail = ai_verify.check(command, before, out, sandbox)
     assert state == ai_verify.VERIFIED, detail
     assert due[:10] in detail, detail
+    task_id = out.partition(" | ")[0].split()[2]
+    tasks = [task for task in read_json(sandbox, "tasks.json")["tasks"] if task["id"] == task_id]
+    assert len(tasks) == 1
+    assert tasks[0]["due_date"] == "2026-12-02T09:05:00"
+    assert tasks[0]["course_name"] == "算法"
+    assert due in detail, detail
 
 
 def test_add_task_reports_mismatch_when_due_is_wrong(sandbox) -> None:
@@ -56,34 +107,80 @@ def test_add_task_reports_mismatch_when_due_is_wrong(sandbox) -> None:
     due = (datetime.now() + timedelta(days=3)).isoformat(timespec="minutes")
     command = f'python scripts/actions.py add_task --title 算法实验 --due {due}'
     before = ai_verify.observe(command, sandbox)
-    _run(command)
-    _rewrite(sandbox, "tasks.json", {"due_date": "2001-01-01T00:00:00"})
+    out = _run(command)
+    task_id = out.partition(" | ")[0].split()[2]
+    _rewrite(sandbox, task_id, {"due_date": "2001-01-01T00:00:00"})
 
-    state, detail = ai_verify.check(command, before, "OK add_task 算法实验", sandbox)
+    state, detail = ai_verify.check(command, before, out, sandbox)
 
     assert state == ai_verify.MISMATCH, detail
     assert "截止" in detail
 
 
+def test_add_task_reports_mismatch_when_course_is_wrong(sandbox) -> None:
+    command = ('python scripts/actions.py add_task --title 算法实验 '
+               '--due 2026-12-02T09:05 --course 算法')
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    _rewrite(sandbox, out.partition(" | ")[0].split()[2], {"course_name": "错误课程"})
+
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert state == ai_verify.MISMATCH, detail
+    assert "课程" in detail, detail
+
+
 def test_add_course_verifies_slots_and_day(sandbox) -> None:
     command = ('python scripts/actions.py add_course --name 高等数学 '
                '--day 2 --slots "3-4" --location 教学楼A')
-    state, detail = _check(sandbox, command)
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    state, detail = ai_verify.check(command, before, out, sandbox)
 
     assert state == ai_verify.VERIFIED, detail
     assert "3-4" in detail or "节" in detail
+    course_id = out.partition(" | ")[0].split()[2]
+    courses = [course for course in read_json(sandbox, "courses.json")["courses"]
+               if course["id"] == course_id]
+    assert len(courses) == 1
+    assert courses[0]["name"] == "高等数学"
+    assert courses[0]["day_of_week"] == 2
+    assert courses[0]["time_slots"] == [{"start": 3, "end": 4, "location": "教学楼A"}]
+    assert "第 2 天 3-4 节" in detail, detail
 
 
 def test_add_course_reports_mismatch_when_slots_are_wrong(sandbox) -> None:
     command = ('python scripts/actions.py add_course --name 高等数学 '
                '--day 2 --slots "3-4"')
     before = ai_verify.observe(command, sandbox)
-    _run(command)
-    _rewrite_course(sandbox, slots={"start": 5, "end": 6})
+    out = _run(command)
+    course_id = out.partition(" | ")[0].split()[2]
+    _rewrite_course(sandbox, course_id, {
+        "time_slots": [{"start": 5, "end": 6, "location": ""}],
+    })
 
-    state, detail = ai_verify.check(command, before, "OK add_course 高等数学", sandbox)
+    state, detail = ai_verify.check(command, before, out, sandbox)
 
     assert state == ai_verify.MISMATCH, detail
+    assert "节次" in detail, detail
+
+
+@pytest.mark.parametrize(("changes", "label"), [
+    ({"day_of_week": 4}, "星期"),
+    ({"time_slots": [{"start": 5, "end": 6, "location": "教学楼A"}]}, "节次"),
+    ({"time_slots": [{"start": 3, "end": 4, "location": "错误地点"}]}, "地点"),
+])
+def test_add_course_rejects_each_wrong_field(sandbox, changes, label) -> None:
+    command = ('python scripts/actions.py add_course --name 高等数学 '
+               '--day 2 --slots "3-4" --location 教学楼A')
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    _rewrite_course(sandbox, out.partition(" | ")[0].split()[2], changes)
+
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert state == ai_verify.MISMATCH, detail
+    assert label in detail, detail
 
 
 def test_add_plan_verifies_the_date_it_wrote_to(sandbox) -> None:
@@ -146,18 +243,52 @@ def _path(sandbox, name: str) -> Path:
     return semester_paths.resolve(sandbox, name)
 
 
-def _rewrite(sandbox, name: str, changes: dict) -> None:
-    path = _path(sandbox, name)
+def _rewrite(sandbox, task_id: str, changes: dict) -> None:
+    path = _path(sandbox, "tasks.json")
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["tasks"][0].update(changes)
+    tasks = [task for task in payload["tasks"] if task["id"] == task_id]
+    assert len(tasks) == 1, task_id
+    tasks[0].update(changes)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _rewrite_course(sandbox, *, slots: dict) -> None:
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_rewrite_changes_only_the_receipt_task(sandbox, reverse_order) -> None:
+    first = _run('python scripts/actions.py add_task --title interference --due 2026-12-02')
+    target = _run('python scripts/actions.py add_task --title target --due 2026-12-02')
+    first_id = first.partition(" | ")[0].split()[2]
+    target_id = target.partition(" | ")[0].split()[2]
+    payload = read_json(sandbox, "tasks.json")
+    before = {task["id"]: dict(task) for task in payload["tasks"]}
+    if reverse_order:
+        payload["tasks"].reverse()
+        _path(sandbox, "tasks.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    _rewrite(sandbox, target_id, {"notes": "changed"})
+
+    after = {task["id"]: task for task in read_json(sandbox, "tasks.json")["tasks"]}
+    assert set(after) == set(before) == {first_id, target_id}
+    assert after[target_id] == {**before[target_id], "notes": "changed"}
+    assert after[first_id] == before[first_id]
+
+
+def test_rewrite_rejects_missing_task_id_without_writing(sandbox) -> None:
+    _run('python scripts/actions.py add_task --title existing --due 2026-12-02')
+    path = _path(sandbox, "tasks.json")
+    before = path.read_bytes()
+
+    with pytest.raises(AssertionError):
+        _rewrite(sandbox, "t_missing", {"notes": "changed"})
+
+    assert path.read_bytes() == before
+
+
+def _rewrite_course(sandbox, course_id: str, changes: dict) -> None:
     path = _path(sandbox, "courses.json")
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["courses"][0]["time_slots"] = [{"start": slots["start"], "end": slots["end"],
-                                            "location": ""}]
+    courses = [course for course in payload["courses"] if course["id"] == course_id]
+    assert len(courses) == 1, course_id
+    courses[0].update(changes)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

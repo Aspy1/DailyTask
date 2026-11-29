@@ -27,6 +27,7 @@ class WeatherWorker(QThread):
 
     result = Signal(dict, str)  # (data, api_type)
     failed = Signal(str, str)  # (error_msg, api_type)
+    stats_failed = Signal(str, str)  # (error_msg, api_type)
 
     def __init__(self, host: str, key: str, location: str, api_type: str,
                  stats_file: Path) -> None:
@@ -64,7 +65,10 @@ class WeatherWorker(QThread):
 
     def _record_request(self) -> None:
         """记录 API 调用次数（原子写 + 加锁，见 `services/weather_store.py`）。"""
-        weather_store.record_request(self._stats_file, self._api_type)
+        try:
+            weather_store.record_request(self._stats_file, self._api_type)
+        except Exception as exc:  # noqa: BLE001
+            self.stats_failed.emit(str(exc), self._api_type)
 
 
 class WeatherService(QObject):
@@ -242,10 +246,22 @@ class WeatherService(QObject):
         self._workers[api_type] = worker
         worker.result.connect(on_ok)
         worker.failed.connect(self._on_error)
-        worker.finished.connect(lambda t=api_type: self._workers.pop(t, None))
+        worker.stats_failed.connect(self._on_stats_error)
+        worker.finished.connect(lambda t=api_type, w=worker: self._forget_worker(t, w))
         worker.finished.connect(worker.deleteLater)
-        worker.start()
+        try:
+            worker.start()
+        except Exception as exc:  # noqa: BLE001
+            self._forget_worker(api_type, worker)
+            worker.deleteLater()
+            self._on_error(str(exc), api_type)
+            return False
         return True
+
+    def _forget_worker(self, api_type: str, worker: WeatherWorker) -> None:
+        """仅移除同一线程的引用；主线程回收已结束或启动失败的 worker。"""
+        if self._workers.get(api_type) is worker:
+            self._workers.pop(api_type)
 
     def shutdown(self) -> None:
         """停止定时器并**等线程收尾**（退出时不能让 QThread 在运行中被销毁）。"""
@@ -256,44 +272,44 @@ class WeatherService(QObject):
                 worker.wait(11_000)
         self._workers.clear()
 
-    def _fetch_now(self, force: bool = False) -> None:
-        """获取实时天气"""
+    def _fetch_now(self, force: bool = False) -> bool:
+        """获取实时天气，返回是否实际启动新请求。"""
         if not self._host or not self._key:
-            return
+            return False
 
         # 检查缓存（除非force=True）
         if (not force and self._now_cache and self._now_cache_time
                 and (datetime.now() - self._now_cache_time).total_seconds() < self.CACHE_NOW):
             self.weather_updated.emit(self._now_cache)
-            return
+            return False
 
         # 检查配额
         ok, msg = self.check_quota()
         if not ok:
             self.error_occurred.emit(msg)
-            return
+            return False
 
         # 发起请求
-        self._start_worker("now", self._on_now_finished)
+        return self._start_worker("now", self._on_now_finished)
 
-    def _fetch_7d(self, force: bool = False) -> None:
-        """获取7天预报"""
+    def _fetch_7d(self, force: bool = False) -> bool:
+        """获取7天预报，返回是否实际启动新请求。"""
         if not self._host or not self._key:
-            return
+            return False
 
         # 检查缓存（除非force=True）
         if (not force and self._7d_cache and self._7d_cache_time
                 and (datetime.now() - self._7d_cache_time).total_seconds() < self.CACHE_7D):
             self.forecast_updated.emit(self._7d_cache)
-            return
+            return False
 
         # 检查配额
         ok, msg = self.check_quota()
         if not ok:
             self.error_occurred.emit(msg)
-            return
+            return False
 
-        self._start_worker("7d", self._on_7d_finished)
+        return self._start_worker("7d", self._on_7d_finished)
 
     def _on_now_finished(self, data: dict, api_type: str) -> None:
         """实时天气请求完成"""
@@ -325,6 +341,10 @@ class WeatherService(QObject):
         """错误处理"""
         self.error_occurred.emit(f"[{api_type}] {msg}")
 
+    def _on_stats_error(self, msg: str, api_type: str) -> None:
+        """请求成功但调用统计未能记录。"""
+        self.error_occurred.emit(f"[{api_type}] 请求成功但调用统计记录失败: {msg}")
+
     def get_now(self) -> dict:
         """获取当前实时天气（同步，返回缓存）"""
         return self._now_cache or {}
@@ -346,9 +366,9 @@ class WeatherService(QObject):
         if not self._host or not self._key:
             self.error_occurred.emit("未配置天气服务（API Host / Key），请先在设置里填写。")
             return False
-        self._fetch_now(force=True)
-        self._fetch_7d(force=True)
-        return True
+        now_started = self._fetch_now(force=True)
+        forecast_started = self._fetch_7d(force=True)
+        return now_started or forecast_started
 
     def get_weather_text_for_ai(self) -> str:
         """生成AI助手可用的天气文本"""

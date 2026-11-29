@@ -4,6 +4,7 @@
 大小与数量上限 / 缺失文件（不抛异常）/ **先提交索引再删文件** / 孤儿报告。
 """
 
+import errno
 import hashlib
 import json
 import os
@@ -150,37 +151,82 @@ def test_add_same_content_different_tasks_is_not_deduplicated(store, tmp_path) -
     assert first_path != second_path
 
 
+@pytest.mark.usefixtures("sandbox")
 def test_add_rejects_file_over_size_limit(tmp_path) -> None:
     store = att.AttachmentStore(tmp_path / "attachments", max_bytes=4)
+    root = tmp_path / "attachments"
+    assert not root.exists()
     with pytest.raises(att.AttachmentTooLarge):
         store.add("t_001", _write(tmp_path / "big.bin", b"12345"))
+    assert not root.exists()
+
+    source = _write(tmp_path / "exact.bin", b"1234")
+    entry = store.add("t_001", source)
+    copied = root / "t_001" / entry["stored_name"]
+    assert entry["size"] == 4
+    assert copied.read_bytes() == b"1234"
+    assert source.read_bytes() == b"1234"
+    assert set(root.rglob("*")) == {copied.parent, copied}
 
 
+@pytest.mark.usefixtures("sandbox")
 def test_add_rejects_more_than_file_count_limit(tmp_path) -> None:
     store = att.AttachmentStore(tmp_path / "attachments", max_files=2)
     entries = []
     for i in range(2):
         entries.append(store.add("t_001", _write(tmp_path / f"f{i}.txt", bytes([i]))))
+    folder = tmp_path / "attachments" / "t_001"
+    expected = {entry["stored_name"]: bytes([i]) for i, entry in enumerate(entries)}
+    assert len(expected) == 2
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == expected
     with pytest.raises(att.AttachmentLimitReached):
         store.add("t_001", _write(tmp_path / "f2.txt", b"third"))
     assert len(list((tmp_path / "attachments" / "t_001").iterdir())) == 2
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == expected
+    assert set((tmp_path / "attachments").rglob("*")) == {folder, *(folder / name for name in expected)}
 
 
+@pytest.mark.usefixtures("sandbox")
 def test_add_rejects_directory_and_missing_source(store, tmp_path) -> None:
     (tmp_path / "folder").mkdir()
+    _write(tmp_path / "folder" / "nested" / "keep.bin", b"directory sentinel")
+    before = {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    }
     with pytest.raises(att.AttachmentSourceRejected):
         store.add("t_001", tmp_path / "folder")
+    assert {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    } == before
     with pytest.raises(att.AttachmentSourceRejected):
         store.add("t_001", tmp_path / "nope.txt")
+    assert {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    } == before
 
 
 def test_add_rejects_symlink_source(store, tmp_path) -> None:
     target = _write(tmp_path / "real.txt", b"x")
     link = tmp_path / "link.txt"
+    assert tmp_path.is_dir()
+    assert target.is_file()
+    assert not link.exists()
     try:
         os.symlink(target, link)
-    except (OSError, NotImplementedError):
+    except NotImplementedError:
         pytest.skip("当前环境不允许创建符号链接")
+    except OSError as exc:
+        unavailable_errnos = {errno.EACCES, errno.EPERM, errno.ENOSYS}
+        unavailable_errnos.update(
+            value for value in (getattr(errno, "EOPNOTSUPP", None), getattr(errno, "ENOTSUP", None))
+            if value is not None
+        )
+        if exc.errno in unavailable_errnos or getattr(exc, "winerror", None) in {5, 50, 1314}:
+            pytest.skip("当前环境不允许创建符号链接")
+        raise
     with pytest.raises(att.AttachmentSourceRejected):
         store.add("t_001", link)
 
@@ -189,11 +235,23 @@ def test_add_rejects_symlink_source(store, tmp_path) -> None:
 
 def test_resolve_returns_none_for_missing_file_without_raising(store, tmp_path) -> None:
     entry = store.add("t_001", _write(tmp_path / "a.txt", b"x"))
-    (tmp_path / "attachments" / "t_001" / entry["stored_name"]).unlink()
+    stored_path = tmp_path / "attachments" / "t_001" / entry["stored_name"]
+    resolved = store.resolve("t_001", entry["stored_name"])
+    assert resolved == stored_path
+    assert resolved is not None
+    assert resolved.read_bytes() == b"x"
+    stored_path.unlink()
     assert store.resolve("t_001", entry["stored_name"]) is None
 
 
-def test_resolve_rejects_names_that_escape_the_task_dir(store) -> None:
+def test_resolve_rejects_names_that_escape_the_task_dir(store, sandbox) -> None:
+    folder = sandbox / "attachments" / "t_001"
+    allowed = _write(folder / "allowed.txt", b"valid attachment")
+    assert store.resolve("t_001", allowed.name) == allowed
+    for stored_name in ("../secrets.txt", r"..\..\secrets.txt", "sub/dir.txt"):
+        sentinel = _write(folder / stored_name, b"existing sentinel")
+        assert sentinel.is_file()
+
     assert store.resolve("t_001", "../secrets.txt") is None
     assert store.resolve("t_001", r"..\..\secrets.txt") is None
     assert store.resolve("t_001", "sub/dir.txt") is None

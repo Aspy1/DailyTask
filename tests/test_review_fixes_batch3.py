@@ -2,6 +2,8 @@
 # ruff: noqa: ANN002, ANN003, ANN202, RUF012
 from __future__ import annotations
 
+from copy import deepcopy
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -14,20 +16,27 @@ def test_routine_save_failure_does_not_emit(qapp, monkeypatch) -> None:
     from src.ui.panels import routine_panel
 
     emitted: list[str] = []
+    saved: list[None] = []
+    refreshed: list[None] = []
 
     class FakeRoutines:
         def save(self) -> bool:
+            saved.append(None)
             return False
 
     panel = routine_panel.RoutinePanel.__new__(routine_panel.RoutinePanel)
     panel._dm = type("DM", (), {"routines": FakeRoutines(),
                                 "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
-    panel._refresh = lambda: None
+    panel._refresh = lambda: refreshed.append(None)
     warned: list[tuple] = []
     monkeypatch.setattr(routine_panel.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a)))
     panel._save_and_refresh()
     assert warned and emitted == []
+    assert saved == [None]
+    assert refreshed == []
+    assert warned == [(panel, routine_panel.tr("common.save_failed_title"),
+                       routine_panel.tr("common.msg_save_failed"))]
 
 
 # ── 388: 脏 time_slots 让整张课表画不出来 ─────────────────────────────────
@@ -44,13 +53,21 @@ def test_place_all_skips_dirty_slots(qapp) -> None:
     holder._specs_for_course = lambda course, drawn: CourseTable._specs_for_course(
         holder, course, drawn)
     holder._conflict_spec = lambda day, cell: CourseTable._conflict_spec(holder, day, cell)
+    valid_course = {"id": "c_valid", "day_of_week": 2, "location": "default",
+                    "time_slots": [{"start": 3, "end": 4, "location": "Room 201"}]}
     specs = CourseTable._chip_specs(holder, [
         {"day_of_week": 1, "time_slots": [{"start": "x", "end": 2}]},
         {"day_of_week": 1, "time_slots": [{"start": 2, "end": None}]},
-        {"day_of_week": 2, "time_slots": [{"start": 3, "end": 4}]},
+        valid_course,
     ])
     assert len(specs) == 1, "只有合法那一节应被放入"
     assert specs[0]["col"] == 1 and specs[0]["start"] == 2
+    assert specs[0] == {
+        "key": (2, 1), "start": 2, "end": 4, "col": 1, "kind": "course",
+        "course": valid_course, "location": "Room 201",
+        "sig": ("course", repr(valid_course), "Room 201", 2, 4),
+    }
+    assert specs[0]["course"] is valid_course
 
 
 # ── 409: 新建学期没有确认、也不检查 id ────────────────────────────────────
@@ -103,18 +120,55 @@ def _fake_semester_dialog(create_returns: str):
     w._exam_input = FakeSpin(2)
     w._issues_label = FakeLabel()
     w._dm = FakeDM()
-    w._refresh = lambda: None
+    w._refresh_calls = []
+    w._refresh = lambda: w._refresh_calls.append(None)
     return SemesterDialog, w
+
+
+def test_semester_create_passes_all_form_values(qapp, monkeypatch) -> None:
+    from src.ui.widgets import semester_dialog as sd
+
+    SemesterDialog, w = _fake_semester_dialog("sem_1")
+    w._weeks_input._v = 19
+    w._periods_input._v = 7
+    w._exam_input._v = 3
+    questions: list[tuple] = []
+    monkeypatch.setattr(sd.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: questions.append((a, k))
+                                     or sd.QMessageBox.StandardButton.Yes))
+    SemesterDialog._on_create(w)
+    assert w._dm.calls == [{
+        "name": "2027 春", "start": date(2027, 2, 22),
+        "total_weeks": 19, "period_count": 7, "exam_weeks": 3,
+    }]
+    assert questions == [(
+        (w, sd.tr("dialog.semester.confirm_create_title"),
+         sd.tr("dialog.semester.confirm_create_body", name="2027 春",
+               start="2027-02-22", weeks=19, exam=3, periods=7)),
+        {},
+    )]
+    assert w._refresh_calls == [None]
+    assert w._issues_label.text == sd.tr("dialog.semester.created", name="2027 春")
 
 
 def test_semester_create_requires_confirmation(qapp, monkeypatch) -> None:
     from src.ui.widgets import semester_dialog as sd
 
     SemesterDialog, w = _fake_semester_dialog("sem_1")
+    questions: list[tuple] = []
     monkeypatch.setattr(sd.QMessageBox, "question",
-                        staticmethod(lambda *a, **k: sd.QMessageBox.StandardButton.No))
+                        staticmethod(lambda *a, **k: questions.append((a, k))
+                                     or sd.QMessageBox.StandardButton.No))
     SemesterDialog._on_create(w)
     assert w._dm.calls == [], "取消确认时不该创建"
+    assert questions == [(
+        (w, sd.tr("dialog.semester.confirm_create_title"),
+         sd.tr("dialog.semester.confirm_create_body", name="2027 春",
+               start="2027-02-22", weeks=18, exam=2, periods=5)),
+        {},
+    )]
+    assert w._refresh_calls == []
+    assert w._issues_label.text == ""
 
 
 def test_semester_create_reports_failure(qapp, monkeypatch) -> None:
@@ -126,29 +180,63 @@ def test_semester_create_reports_failure(qapp, monkeypatch) -> None:
     SemesterDialog._on_create(w)
     assert len(w._dm.calls) == 1
     assert w._issues_label.text and "失败" in w._issues_label.text
+    assert w._dm.calls == [{
+        "name": "2027 春", "start": date(2027, 2, 22),
+        "total_weeks": 18, "period_count": 5, "exam_weeks": 2,
+    }]
+    assert w._refresh_calls == []
+    assert w._issues_label.text == sd.tr("dialog.semester.create_failed")
 
 
 # ── 427: AI 命名空间没有 amount → AttributeError ──────────────────────────
 
 
-def test_consume_defaults_amount_when_missing(monkeypatch) -> None:
+def test_consume_defaults_amount_when_missing(monkeypatch, sandbox) -> None:
     import argparse
+
+    import pytest
 
     from scripts import actions_cmds_items as items
 
     used: list[int] = []
+    saved: list[tuple[str, dict]] = []
+    emitted: list[str] = []
+    events: list[str] = []
     item = {"id": "i_1", "name": "洗手液", "quantity": 1, "unit": "瓶"}
     monkeypatch.setattr(items, "load", lambda name: {"items": [item]})
-    monkeypatch.setattr(items, "save", lambda name, data: None)
+    monkeypatch.setattr(items, "save",
+                        lambda name, data: saved.append((name, deepcopy(data))) or events.append("save"))
     monkeypatch.setattr(items, "now_iso", lambda: "t")
     monkeypatch.setattr(items, "apply_consume",
                         lambda it, amount: used.append(amount) or it.update(
                             {"remaining_doses": 0}))
     monkeypatch.setattr(items, "InventoryModel",
                         type("M", (), {"derive_status": staticmethod(lambda it: "不足")}))
-    monkeypatch.setattr(items, "emit", lambda *a, **k: None)
+    monkeypatch.setattr(items, "emit",
+                        lambda message: emitted.append(message) or events.append("emit"))
     items.cmd_consume(argparse.Namespace(id="i_1"))       # 没有 amount 字段
     assert used == [1], "缺 amount 时按 1 处理"
+    expected = {"id": "i_1", "name": "洗手液", "quantity": 1, "unit": "瓶",
+                "remaining_doses": 0, "status": "不足", "updated_at": "t"}
+    expected_saved = [("inventory.json", {"items": [expected]})]
+    expected_output = ["OK consume i_1 | 剩 0 （1瓶 · 不足）"]
+    assert item == expected
+    assert saved == expected_saved
+    assert emitted == expected_output
+    assert events == ["save", "emit"]
+
+    items.cmd_consume(argparse.Namespace(id="i_1", amount=3))
+    assert used == [1, 3]
+    assert saved == expected_saved * 2
+    assert emitted == expected_output * 2
+    assert events == ["save", "emit"] * 2
+
+    with pytest.raises(ValueError):
+        items.cmd_consume(argparse.Namespace(id="i_1", amount="invalid"))
+    assert used == [1, 3]
+    assert saved == expected_saved * 2
+    assert emitted == expected_output * 2
+    assert events == ["save", "emit"] * 2
 
 
 # ── 431: 错误提示里的选项名与真实参数不一致 ──────────────────────────────
@@ -309,9 +397,9 @@ def test_rounded_button_paints_without_normal_color(qapp) -> None:
     btn = RoundedButton("x")
     btn.resize(80, 30)
     btn._bg = {"hover": QColor("#123456")}
-    btn.grab()                       # 不抛 KeyError
+    assert not btn.grab().isNull()   # 没有 normal 色也不许抛 KeyError
     btn.setEnabled(False)
-    btn.grab()
+    assert not btn.grab().isNull()
 
 
 # ── 396: DDL 快照无上界 ──────────────────────────────────────────────────
@@ -667,9 +755,11 @@ def test_habit_refresh_theme_does_not_rebuild(qapp) -> None:
     panel = hp.HabitPanel.__new__(hp.HabitPanel)
     panel._fab = FakeFab()
     panel._grid = QWidget()
-    panel._refresh = lambda: (_ for _ in ()).throw(AssertionError("不该重建整页"))
+    rebuilt: list[int] = []
+    panel._refresh = lambda: rebuilt.append(1)
 
     hp.HabitPanel.refresh_theme(panel)
+    assert rebuilt == [], "换主题不该重建整页"
 
 
 def test_habit_cards_get_remapped_to_new_theme(qapp, monkeypatch) -> None:

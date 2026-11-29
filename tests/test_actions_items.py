@@ -6,6 +6,7 @@
 """
 
 import json
+from pathlib import Path
 
 from tests.helpers import run
 
@@ -13,6 +14,13 @@ from tests.helpers import run
 def _items(sandbox) -> list[dict]:
     path = sandbox / "inventory.json"
     return json.loads(path.read_text(encoding="utf-8"))["items"] if path.exists() else []
+
+
+def _tree_snapshot(sandbox: Path) -> dict[str, bytes | None]:
+    return {
+        path.relative_to(sandbox).as_posix(): path.read_bytes() if path.is_file() else None
+        for path in sandbox.rglob("*")
+    }
 
 
 def test_update_item_can_set_notes(sandbox) -> None:
@@ -57,13 +65,17 @@ def test_add_item_keeps_instances_for_same_type(sandbox) -> None:
     assert len(item["instances"]) == 2
     assert item["instances"][0]["tags"] == ["Type-C"]
     assert item["instances"][1]["notes"] == "0.5米"
+    assert len(_items(sandbox)) == 1
+    assert item["instances"] == json.loads(spec)
 
 
 def test_instances_bad_json_is_rejected_without_writing(sandbox) -> None:
     """非法 JSON 只回 ERROR，**不写任何文件**（R-002 的入口校验）。"""
+    before = _tree_snapshot(sandbox)
     out = run('add_item --name "充电线" --instances \'不是 JSON\'')
     assert out.startswith("ERROR")
     assert _items(sandbox) == []
+    assert _tree_snapshot(sandbox) == before
 
 
 def test_consume_decrements_and_updates_status(sandbox) -> None:
@@ -83,14 +95,26 @@ def test_consume_decrements_and_updates_status(sandbox) -> None:
 
 
 def test_consume_unknown_id_is_rejected(sandbox) -> None:
+    assert run('add_item --name "洗手液" --quantity 2 --unit "瓶" --min_qty 1').startswith("OK")
+    before = _tree_snapshot(sandbox)
     assert run("consume --id i_999").startswith("ERROR")
+    assert _tree_snapshot(sandbox) == before
+    out = run("consume --id i_999")
+    assert out.startswith("ERROR"), out
+    assert "没有 id 为 i_999 的物品" in out, out
+    assert _tree_snapshot(sandbox) == before
 
 
 def test_update_item_replaces_instances_and_unit(sandbox) -> None:
-    run('add_item --name "充电线" --quantity 1 --unit "条"')
+    old_instances = [{"tags": ["Lightning"], "notes": "旧线"}]
+    spec = json.dumps(old_instances, ensure_ascii=False)
+    assert run(f'add_item --name "充电线" --quantity 1 --unit "条" '
+               f'--instances \'{spec}\'').startswith("OK")
     iid = _items(sandbox)[0]["id"]
+    assert _items(sandbox)[0]["instances"] == old_instances
 
-    run(f'update_item --id {iid} --unit "根" --instances \'[{{"tags": ["USB-C"]}}]\'')
+    out = run(f'update_item --id {iid} --unit "根" --instances \'[{{"tags": ["USB-C"]}}]\'')
+    assert out.startswith(f"OK update_item {iid}"), out
 
     item = _items(sandbox)[0]
     assert item["unit"] == "根"
@@ -153,8 +177,37 @@ def test_lookup_filters_by_location_category_and_restock(sandbox) -> None:
 
     restock = run("lookup_item --restock yes")
     assert "纸巾" in restock and "T恤" not in restock, "只看需补货的"
+    assert "QQ音乐会员" not in restock
 
     assert "FOUND 3" in run("lookup_item"), "不带条件 = 列出全部"
+
+    for query, expected, excluded in [
+        ('--location "衣柜左1"', "T恤", ("QQ音乐会员", "纸巾")),
+        ('--category "虚拟品类"', "QQ音乐会员", ("T恤", "纸巾")),
+        ('--tag "夏装"', "T恤", ("QQ音乐会员", "纸巾")),
+    ]:
+        out = run(f"lookup_item {query}")
+        assert expected in out, out
+        assert out.splitlines()[-1] == "FOUND 1", out
+        assert all(name not in out for name in excluded), out
+
+    for command in [
+        'add_item --name "夏装备件" --quantity 1 --category "衣物" '
+        '--location "书架3" --tags "夏装"',
+        'add_item --name "夏装挂件" --quantity 1 --category "日常消耗品" '
+        '--location "衣柜左1" --tags "夏装"',
+        'add_item --name "冬装外套" --quantity 1 --category "衣物" '
+        '--location "衣柜左1" --tags "冬装"',
+    ]:
+        assert run(command).startswith("OK")
+
+    combined = run('lookup_item --location "衣柜左1" --category "衣物" --tag "夏装"')
+    assert "T恤" in combined, combined
+    assert combined.splitlines()[-1] == "FOUND 1", combined
+    assert all(name not in combined for name in (
+        "QQ音乐会员", "纸巾", "夏装备件", "夏装挂件", "冬装外套",
+    )), combined
+    assert run('lookup_item --location "衣柜左1" --category "虚拟品类" --tag "夏装"') == "NOT_FOUND"
 
 
 def test_consume_keeps_the_partial_box(sandbox) -> None:
@@ -199,12 +252,22 @@ def test_consume_more_than_left_floors_at_zero(sandbox) -> None:
 
 def test_partial_box_is_not_reported_as_need_buy(sandbox) -> None:
     """⚠ 连带回归：一盒用剩 23 片时 `quantity` 是 0，**不能**因此判成"需购"。"""
-    run('add_item --name "布洛芬" --quantity 1 --unit "盒" '
-        '--doses-per-unit 24 --min-doses 5')
+    assert run('add_item --name "布洛芬" --quantity 1 --unit "盒" '
+               '--doses-per-unit 24 --min-doses 5').startswith("OK")
     iid = _items(sandbox)[0]["id"]
-    run(f"consume --id {iid} --amount 1")
+    assert run(f"consume --id {iid} --amount 1").startswith(f"OK consume {iid}")
+    item = _items(sandbox)[0]
+    assert item["remaining_doses"] == 23
+    assert item["quantity"] == 0
+    assert item["status"] == "充足"
+    assert run('add_item --name "纸巾" --quantity 0 --min_qty 1 --location "学校"').startswith("OK")
 
     assert "布洛芬" not in run("need_restock"), "还有 23 片，不该进补货列表"
+    restock = run("need_restock")
+    assert restock.strip(), restock
+    assert not restock.startswith("ERROR"), restock
+    assert "纸巾" in restock, restock
+    assert "布洛芬" not in restock, restock
 
 
 def test_model_and_cli_share_one_consume_algorithm(tmp_path) -> None:
