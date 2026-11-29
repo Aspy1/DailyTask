@@ -11,9 +11,17 @@
 ⚠ 名字保持下划线开头：调用方（`ai_service`）与测试都按原名导入。
 """
 
+import re
+
 READ_ONLY = ("lookup_item", "need_restock", "status")
 # 记账类：为写物品做准备，**不算**用户可见效果（否则"只加了位置"会被当成成功）
 BOOKKEEPING = ("add_location", "set_locations")
+
+_TOOL_CALL_PREFIX = re.compile(
+    r"<(?:[\uff5c|]{1,2}DSML[\uff5c|]{1,2}\s*(?:invoke\s+name\s*=|function_calls\s*>)"
+    r"|(?:tool_call|function_calls)\s*>|invoke\s+name\s*=)",
+    re.IGNORECASE,
+)
 
 
 def _looks_like_tool_call(text: str) -> bool:
@@ -22,8 +30,9 @@ def _looks_like_tool_call(text: str) -> bool:
     2026-10-18 探针实测：模型偶尔输出 `<｜｜DSML｜｜ invoke name="add_item">…<｜｜DSML｜｜ parameter …>`
     —— `InstructionParser` 只认 ```sh 代码块，于是那一轮**什么都不做**（用户看起来就是
     "AI 没反应"）。这里识别出来，好让上层明确纠正格式。
+    仅检查去掉前导空白后的协议起始标记；行文、引号与代码块里的示例不触发纠偏。
     """
-    return "invoke name=" in text or "<｜" in text or "｜>" in text
+    return _TOOL_CALL_PREFIX.match(text.lstrip()) is not None
 
 def _claims_done(text: str) -> bool:
     """模型是不是在**声称已经写入**（"已记录 / 已录入 / 已更新 / 已将…改为"…）。

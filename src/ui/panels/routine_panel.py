@@ -39,6 +39,7 @@ from src.ui.widgets.menu import add_action, new_menu, show_at_cursor
 from src.ui.widgets.rounded_button import RoundedButton
 
 MIME_ROUTINE = "application/x-routine-id"
+MAX_ROUTINE_ID_BYTES = 128
 BOX_SIZE = 22          # 三态框边长（与卡片首列对齐）
 HANDLE_WIDTH = 18      # 拖动手柄宽度
 CARD_MIN_HEIGHT = 52
@@ -239,7 +240,25 @@ class RoutineBoard(QWidget):
             ev.acceptProposedAction()
 
     def dropEvent(self, ev) -> None:
-        rid = bytes(ev.mimeData().data(MIME_ROUTINE)).decode("utf-8")
+        mime = ev.mimeData()
+        source = ev.source()
+        if (not mime.hasFormat(MIME_ROUTINE)
+                or not isinstance(source, RoutineCard)
+                or source not in self._cards):
+            ev.ignore()
+            return
+        payload = mime.data(MIME_ROUTINE)
+        if payload.size() > MAX_ROUTINE_ID_BYTES:
+            ev.ignore()
+            return
+        try:
+            rid = bytes(payload).decode("utf-8")
+        except UnicodeDecodeError:
+            ev.ignore()
+            return
+        if not rid or rid != source._rid:
+            ev.ignore()
+            return
         self.reordered.emit(rid, self.index_at(ev.position().y()))
         ev.acceptProposedAction()
 

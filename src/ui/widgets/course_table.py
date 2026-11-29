@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.i18n.loader import tr
+from src.models.coerce import as_int
 from src.models.course import ATTENDANCE_LEAD_MINUTES, PERIOD_TIMES
 from src.models.course_rules import slots_of
 from src.ui.styles.theme import (
@@ -50,21 +51,23 @@ DAY_LABELS = [tr("day.monday"), tr("day.tuesday"), tr("day.wednesday"),
 
 
 def _rgba(color: str, alpha: float | None = None) -> QColor:
-    """token 的 `rgba(r,g,b,a)` / `#rrggbb` → QColor（可覆盖 alpha）。"""
-    m = re.match(r"rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)", color)
+    """颜色 → QColor（统一覆盖 alpha）；格式或范围错误返回无效颜色。"""
+    m = re.fullmatch(
+        r"rgba\(\s*(\d{1,3}),\s*(\d{1,3}),\s*(\d{1,3}),\s*"
+        r"(\d+(?:\.\d*)?|\.\d+)\s*\)", color.strip())
     if m:
         r, g, b = (int(m.group(i)) for i in (1, 2, 3))
-        a = float(m.group(4)) if alpha is None else alpha
-        return QColor(r, g, b, int(a * 255))
-    if color.startswith("#"):
-        h = color[1:]
-        if len(h) == 3:
-            h = "".join(ch * 2 for ch in h)
-        c = QColor(f"#{h}")
-        if alpha is not None:
-            c.setAlpha(int(alpha * 255))
-        return c
-    return QColor(color)
+        a = float(m.group(4))
+        if max(r, g, b) > 255 or not 0 <= a <= 1:
+            return QColor()
+        c = QColor(r, g, b, int(a * 255))
+    else:
+        c = QColor(color)
+    if alpha is not None:
+        if not 0 <= alpha <= 1 or not c.isValid():
+            return QColor()
+        c.setAlpha(int(alpha * 255))
+    return c
 
 
 class _CourseChip(QFrame):
@@ -236,15 +239,24 @@ DAY_COL_MIN_WIDTH = 96
 ROW_MIN_HEIGHT = 56
 
 
+def _grid_int(value: object) -> int | None:
+    """Keep integer-compatible values while rejecting non-finite input."""
+    try:
+        return as_int(value)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _slot_bounds(slot: dict, period_count: int) -> tuple[int, int, int] | None:
     """把一节课的 `start/end` 折成 0 基行号；脏数据返回 None（复盘 388）。
 
     单门课的坏数据不该让整张课表画不出来。
     """
-    try:
-        raw_start = int(slot.get("start") or 0)
-        raw_end = int(slot.get("end") or 0)
-    except (TypeError, ValueError):
+    if not isinstance(slot, dict):
+        return None
+    raw_start = _grid_int(slot.get("start"))
+    raw_end = _grid_int(slot.get("end"))
+    if raw_start is None or raw_end is None:
         return None
     start = raw_start - 1
     end = min(raw_end, period_count)
@@ -400,16 +412,22 @@ class CourseTable(QTableWidget):
         return specs
 
     def _specs_for_course(self, course: dict, drawn: set[tuple[int, int]]) -> list[dict]:
-        day = course.get("day_of_week", 1) - 1
-        if day < 0 or day > 6:
+        if not isinstance(course, dict):
             return []
+        day = _grid_int(course.get("day_of_week", 1))
+        if day is None or not 1 <= day <= 7:
+            return []
+        slots = course.get("time_slots", [])
+        if not isinstance(slots, (list, tuple)):
+            return []
+        day -= 1
         specs: list[dict] = []
-        for slot in course.get("time_slots", []):
+        for slot in slots:
             bounds = _slot_bounds(slot, self._period_count)
             if bounds is None:
                 continue
             start, end, raw_start = bounds
-            cell = (course.get("day_of_week", 1), raw_start)
+            cell = (day + 1, raw_start)
             if cell in self._last_conflicts:
                 if cell in drawn:
                     continue

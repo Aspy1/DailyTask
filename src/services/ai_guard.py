@@ -164,9 +164,17 @@ def run_batch(commands: list[str], *, data_dir, broker=None,
 
         executor = InstructionParser.execute_one
     batch = BatchResult()
-    for command in commands:
-        batch.runs.append(_run_one(command, data_dir=data_dir, broker=broker, audit=audit,
-                                   undo=undo, request_id=request_id, executor=executor))
+    for index, command in enumerate(commands):
+        try:
+            batch.runs.append(_run_one(command, data_dir=data_dir, broker=broker, audit=audit,
+                                       undo=undo, request_id=request_id, executor=executor))
+        except Exception as error:  # noqa: BLE001
+            # _execute 保留执行尝试后的故障；能外抛到这里的故障发生在执行器调用前。
+            reason = f"执行前处理异常（{type(error).__name__}）"
+            batch.runs.append(_blocked_run(command, reason))
+            batch.runs.extend(_blocked_run(pending, "批次因前一条命令处理失败而中止")
+                              for pending in commands[index + 1:])
+            break
     return batch
 
 
@@ -220,28 +228,62 @@ def _execute(command: str, decision: ai_policy.Decision, *, data_dir, audit, und
     if undo is not None and decision.writes:
         snapshot = undo.capture(command, operation=decision.operation,
                                 request_id=request_id, label=label)
-    result = _execute_with_snapshot(command, decision, data_dir, executor, undo, snapshot)
-    after = ai_verify.observe(command, data_dir) if data_dir and decision.writes else {}
-    verdict = check_ex(command, before, result, data_dir) if data_dir else \
-        Verdict(FAILED if not str(result).startswith("OK") else UNVERIFIED, str(result)[:80])
-    _record_execution(
-        audit, request_id=request_id, command=command, decision=decision,
-        result=str(result), before=before, after=after, snapshot=snapshot, verdict=verdict,
-        duration_ms=round((time.monotonic() - started) * 1000, 1))
-    return CommandRun(command=command, result=str(result), verdict=verdict, executed=True,
-                      label=label, snapshot_id=snapshot.snapshot_id if snapshot else "")
+    run = CommandRun(command=command, label=label,
+                     snapshot_id=snapshot.snapshot_id if snapshot else "")
+
+    def execute_one(cmd: object) -> object:
+        run.executed = True
+        result = executor(cmd)
+        run.result = str(result)
+        return result
+
+    after = {}
+    try:
+        _execute_with_snapshot(command, decision, data_dir, execute_one, undo, snapshot)
+        after = ai_verify.observe(command, data_dir) if data_dir and decision.writes else {}
+        run.verdict = check_ex(command, before, run.result, data_dir) if data_dir else \
+            Verdict(FAILED if not run.result.startswith("OK") else UNVERIFIED, run.result[:80])
+    except Exception as error:  # noqa: BLE001
+        _execution_failure(run, error)
+    _record_run(audit, run, request_id=request_id, decision=decision, before=before,
+                after=after, snapshot=snapshot,
+                duration_ms=round((time.monotonic() - started) * 1000, 1))
+    return run
+
+
+def _execution_failure(run: CommandRun, error: Exception) -> None:
+    detail = f"执行门异常（{type(error).__name__}）；请先核对执行回执，勿自动重试"
+    run.result = f"{run.result}\nERROR {detail}".strip()
+    run.verdict = Verdict(UNVERIFIED if run.executed else BLOCKED, detail)
+    run.blocked_reason = "" if run.executed else detail
+
+
+def _record_run(audit, run: CommandRun, *, request_id, decision, before, after,
+                snapshot, duration_ms) -> None:
+    if snapshot is not None and snapshot.pending_repair:
+        run.result += "\n[撤销] 已提交，撤销记录待修复"
+    try:
+        _record_execution(
+            audit, request_id=request_id, command=run.command, decision=decision,
+            result=run.result, before=before, after=after, snapshot=snapshot,
+            verdict=run.verdict, duration_ms=duration_ms)
+    except Exception as error:  # noqa: BLE001
+        _execution_failure(run, error)
 
 
 def _execute_with_snapshot(command: str, decision, data_dir, executor, undo, snapshot) -> str:
     if snapshot is None:
         return executor(command)
     previous = _receipt_for(decision, data_dir)
-    result = executor(command)
-    receipt = getattr(result, "receipt", None) or _receipt_for(decision, data_dir)
-    if receipt is previous or not str(result).startswith("OK "):
-        receipt = None
-    undo.finalize(snapshot, receipt=receipt)
-    return result
+    receipt = None
+    try:
+        result = executor(command)
+        receipt = getattr(result, "receipt", None) or _receipt_for(decision, data_dir)
+        if receipt is previous or not str(result).startswith("OK "):
+            receipt = None
+        return result
+    finally:
+        undo.finalize(snapshot, receipt=receipt)
 
 
 def _receipt_for(decision, data_dir) -> dict | None:

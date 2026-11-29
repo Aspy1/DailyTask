@@ -92,8 +92,10 @@ def _range_issues(value: object, missing: str, out_of_range: str,
 
 def _optional_range_issue(value: object, code: str, low: int, high: int) -> list[str]:
     """选填的整数范围检查（缺失不算错）。"""
+    if value in (None, ""):
+        return []
     number = as_int(value)
-    return [] if number is None or low <= number <= high else [code]
+    return [] if number is not None and low <= number <= high else [code]
 
 
 def validate_semester(semester: dict) -> list[str]:
@@ -177,7 +179,8 @@ def semester_status(semester: dict | None, today: date) -> dict:
     status.update({
         "total_weeks": total,
         "exam_weeks": exam,
-        "period_count": period if period and period > 0 else DEFAULT_PERIOD_COUNT,
+        "period_count": (period if period is not None and MIN_PERIOD_COUNT <= period <= MAX_PERIOD_COUNT
+                         else DEFAULT_PERIOD_COUNT),
         "start_date": start,
         "teaching_end_date": teaching_end,
         "end_date": semester_end,
@@ -220,6 +223,15 @@ def week_number_for(semester: dict | None, target: date) -> int | None:
     return week if 1 <= week <= total else None
 
 
+def _slot_invalid(slot: object, period_count: int | None) -> bool:
+    if not isinstance(slot, dict):
+        return True
+    start, end = as_int(slot.get("start")), as_int(slot.get("end"))
+    if start is None or end is None or start < 1 or end < start:
+        return True
+    return period_count is not None and end > period_count
+
+
 def _slots_invalid(slots: list[dict], period_count: int | None) -> bool:
     """节次是否无效。
 
@@ -227,22 +239,22 @@ def _slots_invalid(slots: list[dict], period_count: int | None) -> bool:
     所以合法性要求是 `end >= start`，**不是** `end > start`。
     （2026-10-16 曾按 `start < end` 校验，把用户 24 门单节课全部误报。）
     """
-    if not slots:
+    if not isinstance(slots, list) or not slots:
         return True
-    for slot in slots:
-        start, end = as_int(slot.get("start")), as_int(slot.get("end"))
-        if start is None or end is None or start < 1 or end < start:
-            return True
-        if period_count and end > period_count:
-            return True
-    return False
+    return any(_slot_invalid(slot, period_count) for slot in slots)
 
 
 def _weeks_out_of_range(course: dict, total_weeks: int | None) -> bool:
-    weeks = course.get("weeks") or {}
+    """整体缺省兼容旧数据；已填写区间须完整有序，再按已知总周数验上界。"""
+    weeks = course.get("weeks")
+    if weeks is None or weeks == {}:
+        return False
+    if not isinstance(weeks, dict):
+        return True
     w_start, w_end = as_int(weeks.get("start")), as_int(weeks.get("end"))
-    return bool(total_weeks and w_start is not None and w_end is not None
-                and (w_start < 1 or w_end > total_weeks or w_start > w_end))
+    if w_start is None or w_end is None:
+        return True
+    return not (1 <= w_start <= w_end) or (total_weeks is not None and w_end > total_weeks)
 
 
 def _course_issues(course: dict, total_weeks: int | None,

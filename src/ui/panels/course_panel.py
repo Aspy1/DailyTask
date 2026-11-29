@@ -126,7 +126,9 @@ class CoursePanel(QWidget):
         status = self._dm.courses.semester_status()
         total = status.get("total_weeks") or DEFAULT_TOTAL_WEEKS
         base = status.get("week") or (total if status["state"] == STATE_EXPIRED else 1)
-        return max(1, min(base + self._current_week_offset, total))
+        week = max(1, min(base + self._current_week_offset, total))
+        self._current_week_offset = week - base
+        return week
 
     def _refresh(self) -> None:
         status = self._dm.courses.semester_status()
@@ -178,6 +180,8 @@ class CoursePanel(QWidget):
                 markers.setdefault(day.isoweekday(), []).append(text)
 
         def parse(value: str) -> date | None:
+            if not isinstance(value, str):
+                return None
             try:
                 return date.fromisoformat((value or "")[:10])
             except ValueError:

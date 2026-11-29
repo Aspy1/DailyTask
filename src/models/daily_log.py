@@ -1,10 +1,15 @@
 """Daily log + plans model."""
 
+import logging
+import math
+from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
 
 from src.models.base import BaseJsonModel, next_id
-from src.models.course import schedule_date
+from src.models.course import PERIOD_TIMES, schedule_date
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DAILY_LOGS = {
     "_version": 4,
@@ -16,6 +21,45 @@ DEFAULT_DAILY_LOGS = {
 
 
 STUDY, LIFE = "study", "life"
+
+
+def _normalize_saving_amount(amount: object) -> float:
+    if isinstance(amount, bool):
+        raise TypeError("Saving amount must be numeric")
+    try:
+        value = float(amount)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Saving amount must be numeric") from exc
+    if not math.isfinite(value):
+        raise ValueError("Saving amount must be finite")
+    return value
+
+
+def _sum_savings(entries: object, day: str) -> float:
+    if not isinstance(entries, list):
+        logger.warning("Ignoring malformed savings for %s", day)
+        return 0.0
+    amounts = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "amount" not in entry:
+            logger.warning("Ignoring malformed saving entry for %s", day)
+            continue
+        try:
+            amounts.append(_normalize_saving_amount(entry["amount"]))
+        except (TypeError, ValueError) as exc:
+            logger.warning("Ignoring invalid saving amount for %s: %s", day, exc)
+            continue
+    return math.fsum(amounts)
+
+
+def _reminder_matches(reminder: object, item_type: str, item_name: str, item_date: str) -> bool:
+    fields = {"item_type", "item_name", "item_date"}
+    if not isinstance(reminder, dict) or not fields.issubset(reminder):
+        logger.warning("Ignoring malformed reminder")
+        return False
+    return (reminder["item_type"] == item_type
+            and reminder["item_name"] == item_name
+            and reminder["item_date"] == item_date)
 
 
 def plan_category(plan: dict) -> str:
@@ -64,12 +108,23 @@ class DailyLogModel(BaseJsonModel):
         return self._data.get("plans", {}).get(day, [])
 
     def add_plan(self, plan: dict, day: str | None = None) -> None:
+        if not isinstance(plan, dict):
+            raise ValueError("Plan must be a dictionary")
+        title = plan.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Plan title must be non-empty text")
+        plan_type = plan.get("type", "custom")
+        if not isinstance(plan_type, str) or not plan_type.strip():
+            raise ValueError("Plan type must be non-empty text")
+        if "time_slot" in plan:
+            time_slot = plan["time_slot"]
+            if type(time_slot) is not int or not 1 <= time_slot <= len(PERIOD_TIMES):
+                raise ValueError("Plan time_slot is out of range")
+        candidate = deepcopy(plan)
+        candidate.setdefault("type", "custom")
         if day is None:
             day = date.today().isoformat()
-        plans = self._data.setdefault("plans", {})
-        day_plans = plans.setdefault(day, [])
-        plan.setdefault("type", "custom")
-        day_plans.append(plan)
+        self._data.setdefault("plans", {}).setdefault(day, []).append(candidate)
 
     def get_today_plans(self) -> list[dict]:
         return self.get_plans()
@@ -97,12 +152,14 @@ class DailyLogModel(BaseJsonModel):
         return self.set_plan_done(day, index, True)
 
     def set_plan_category(self, day: str, index: int, category: str) -> bool:
-        """把某天的第 `index` 条计划标成 `study` / `life`（幂等）。返回是否找到。
+        """把某天的第 `index` 条计划标成 `study` / `life`（幂等）。非法分类返回 False。
 
         用户用例表第 13 条（"日程表界面有些拥挤了，加功能区分学习和生活"）：
         **默认由规则推**（见 `plan_category`），用户可在右键菜单里改；改过的以存下来的为准。
         字段**纯新增**（`category`）：老数据没有 = 按规则推。
         """
+        if category not in (STUDY, LIFE):
+            return False
         day_plans = self._data.get("plans", {}).get(day, [])
         if not (0 <= index < len(day_plans)):
             return False
@@ -126,6 +183,7 @@ class DailyLogModel(BaseJsonModel):
         return self._data.get("savings", {}).get(day, [])
 
     def add_saving(self, amount: float, note: str = "", day: str | None = None) -> str:
+        amount = _normalize_saving_amount(amount)
         if day is None:
             day = date.today().isoformat()
         sav = self._data.setdefault("savings", {})
@@ -146,7 +204,7 @@ class DailyLogModel(BaseJsonModel):
 
     def today_savings_total(self) -> float:
         today = date.today().isoformat()
-        return sum(s.get("amount", 0) for s in self.get_savings(today))
+        return _sum_savings(self.get_savings(today), today)
 
     # ── Custom Email Reminders ──────────────────────────────
 
@@ -177,7 +235,7 @@ class DailyLogModel(BaseJsonModel):
 
     def find_reminder(self, item_type: str, item_name: str, item_date: str) -> dict | None:
         for r in self._data.get("reminders", []):
-            if r["item_type"] == item_type and r["item_name"] == item_name and r["item_date"] == item_date:
+            if _reminder_matches(r, item_type, item_name, item_date):
                 return r
         return None
 
@@ -187,7 +245,7 @@ class DailyLogModel(BaseJsonModel):
         kept = []
         removed = 0
         for r in reminders:
-            if r["item_type"] == item_type and r["item_name"] == item_name and r["item_date"] == item_date:
+            if _reminder_matches(r, item_type, item_name, item_date):
                 removed += 1
             else:
                 kept.append(r)
@@ -201,8 +259,8 @@ class DailyLogModel(BaseJsonModel):
         if month is None:
             month = date.today().month
         prefix = f"{year}-{month:02d}"
-        total = 0.0
+        totals = []
         for day_str, entries in self._data.get("savings", {}).items():
             if day_str.startswith(prefix):
-                total += sum(s.get("amount", 0) for s in entries)
-        return total
+                totals.append(_sum_savings(entries, day_str))
+        return math.fsum(totals)

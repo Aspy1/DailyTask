@@ -20,7 +20,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from math import isfinite
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 # ⚠ 必须**在 import src / scripts 之前**设置：各模块在 import 时读数据目录
@@ -29,7 +34,7 @@ os.environ["LIFE_ASSISTANT_DATA_DIR"] = str(SANDBOX)
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(ROOT))
 
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QMenu, QMessageBox  # noqa: E402
 
 from scripts.actions import run_in_process  # noqa: E402
 from src.services.ai_service import AIService  # noqa: E402
@@ -40,6 +45,13 @@ from src.ui.main_window import MainWindow  # noqa: E402
 from src.ui.styles.theme import get_mode, init_theme  # noqa: E402
 
 CHECKS: list[tuple[str, bool, str]] = []
+UI_READY_TIMEOUT = 2.0
+_EXPECTED_PANELS = {
+    "schedule": "_schedule_view", "tasks": "_task_panel", "exams": "_exam_panel",
+    "daily": "_habit_panel", "routines": "_routine_panel", "study": "_study_panel",
+    "expenses": "_expense_panel", "inventory": "_inventory_panel",
+    "meals": "_meal_panel", "settings": "_settings_panel",
+}
 
 
 def check(name: str, ok: bool, detail: str = "") -> None:
@@ -64,22 +76,96 @@ def seed() -> None:
 
 
 def patch_modals() -> None:
-    """离屏走查里不弹真模态框（否则脚本永远卡住）。"""
+    """给三个消息框助手提供默认回答；调用方必须使用 _modal_scope 恢复。"""
     QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
     QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
 
 
-def walk_panels(mw) -> None:
-    for key, index in mw._workspace._panel_map.items():
-        mw._on_sidebar_nav(key)
-        check(f"nav/{key}", mw._workspace._stack.currentIndex() == index)
+def _unexpected_modal(*_args: object, **_kwargs: object) -> None:
+    raise RuntimeError("unexpected modal exit; declare an explicit scripted scenario")
 
-    sv = mw._workspace.schedule_view
-    sv._set_mode("week")
-    check("schedule/week", sv._stack.currentIndex() == 1)
-    sv._set_mode("day")
-    check("schedule/day", sv._stack.currentIndex() == 0)
+
+@contextmanager
+def _modal_scope(question_answer=None) -> Iterator[None]:
+    """按场景回答确认框，作用域退出时恢复全部方法，包括异常路径。
+
+    未声明的对话框/菜单/输入/文件选择出口立即报错，不伪造有效输入。
+    仅拦截以下 Qt 基类方法；不宣称覆盖子类覆写的 exec 或原生平台弹窗。
+    """
+    answer = QMessageBox.StandardButton.Yes if question_answer is None else question_answer
+    with ExitStack() as stack:
+        for name in ("information", "warning", "question"):
+            stack.enter_context(patch.object(QMessageBox, name, getattr(QMessageBox, name)))
+        patch_modals()
+        QMessageBox.question = staticmethod(lambda *a, **k: answer)
+        guarded = (
+            (QDialog, ("exec",)),
+            (QMenu, ("exec",)),
+            (QMessageBox, ("exec", "critical", "about", "aboutQt")),
+            (QInputDialog, ("exec", "getText", "getMultiLineText", "getInt", "getDouble", "getItem")),
+            (QFileDialog, ("exec", "getOpenFileName", "getOpenFileNames", "getSaveFileName",
+                           "getExistingDirectory", "getOpenFileUrl", "getOpenFileUrls",
+                           "getSaveFileUrl", "getExistingDirectoryUrl")),
+        )
+        for owner, names in guarded:
+            for name in names:
+                stack.enter_context(patch.object(owner, name, _unexpected_modal))
+        yield
+
+
+def _wait_for_ui(predicate) -> bool:
+    """在集中定义的期限内处理事件，并要求连续两轮满足就绪条件。"""
+    deadline = time.monotonic() + UI_READY_TIMEOUT
+    while True:
+        QApplication.processEvents()
+        if time.monotonic() >= deadline:
+            return False
+        if predicate():
+            QApplication.processEvents()
+            if predicate():
+                return time.monotonic() < deadline
+
+
+def _panel_ready(workspace, panel) -> bool:
+    return workspace._stack.currentWidget() is panel and panel.isVisible()
+
+
+def _sidebar_ready(sidebar, key: str) -> bool:
+    checked = {name for name, item in sidebar._nav_items.items() if item.isChecked()}
+    return sidebar._current_nav == key and checked == {key}
+
+
+def _schedule_ready(workspace, schedule, mode: str, content) -> bool:
+    page = schedule._stack.currentWidget()
+    return (_panel_ready(workspace, schedule) and schedule._view_mode == mode
+            and content.isVisible() and page is not None
+            and (page is content or page.isAncestorOf(content)))
+
+
+def walk_panels(mw) -> None:
+    """核对页面身份、可见渲染和高亮；不等同于全量真实点击验收。"""
+    workspace = mw._workspace
+    check("nav/coverage", set(workspace._panel_map) == set(_EXPECTED_PANELS))
+    errors: list[str] = []
+    with patch.object(sys, "excepthook", lambda kind, error, _tb:
+                      errors.append(f"{kind.__name__}: {error}")):
+        for key, attribute in _EXPECTED_PANELS.items():
+            mw._on_sidebar_nav(key)
+            panel = getattr(workspace, attribute)
+            ready = _wait_for_ui(lambda panel=panel: _panel_ready(workspace, panel))
+            check(f"nav/{key}", ready)
+            check(f"nav/{key}/sidebar", _sidebar_ready(mw._sidebar, key))
+            check(f"nav/{key}/render", ready and not panel.grab().isNull())
+
+        mw._on_sidebar_nav("schedule")
+        sv = workspace._schedule_view
+        for mode, content in (("week", sv.course_panel), ("day", sv._content)):
+            sv._set_mode(mode)
+            ready = _wait_for_ui(lambda mode=mode, content=content:
+                                 _schedule_ready(workspace, sv, mode, content))
+            check(f"schedule/{mode}", ready)
+    check("nav/queued-errors", not errors, "; ".join(errors))
 
 
 def walk_actions(mw, dm) -> None:
@@ -129,15 +215,36 @@ def walk_actions(mw, dm) -> None:
 
 
 class ScriptedProvider:
-    """按顺序返回预设回复的模型（离线、确定性）。"""
+    """严格消费回复并保存请求快照的模型（离线、确定性、单工作线程使用）。"""
 
     def __init__(self, replies: list[str]) -> None:
-        self._replies = replies
+        if not isinstance(replies, list):
+            raise TypeError("scripted replies must be a list of strings")
+        if not replies:
+            raise ValueError("at least one scripted reply is required")
+        if not all(isinstance(reply, str) for reply in replies):
+            raise TypeError("every scripted reply must be a string")
+        self._replies = tuple(replies)
         self.calls = 0
+        self.requests: list[dict] = []
 
     def chat(self, system_prompt: str, messages: list[dict], model: str,
              max_tokens: int, temperature: float) -> str:
-        reply = self._replies[min(self.calls, len(self._replies) - 1)]
+        if not isinstance(system_prompt, str) or not isinstance(messages, list):
+            raise TypeError("system_prompt must be a string and messages a list")
+        if not isinstance(model, str) or not model:
+            raise ValueError("model must be a nonempty string")
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        if type(temperature) not in (int, float) or not isfinite(temperature):
+            raise ValueError("temperature must be a finite number")
+        if self.calls >= len(self._replies):
+            raise RuntimeError(f"scripted replies exhausted after {self.calls} calls")
+        self.requests.append(deepcopy({
+            "system_prompt": system_prompt, "messages": messages, "model": model,
+            "max_tokens": max_tokens, "temperature": temperature,
+        }))
+        reply = self._replies[self.calls]
         self.calls += 1
         return reply
 
@@ -242,10 +349,10 @@ def launch_real_app() -> None:
     check("app/no-traceback", "Traceback" not in log_text, log_text[-300:])
 
 
+@_modal_scope()
 def main() -> int:
     print(f"sandbox: {SANDBOX}")
     seed()
-    patch_modals()
 
     app = QApplication.instance() or QApplication([])
     app.setStyleSheet(init_theme(app, "light"))

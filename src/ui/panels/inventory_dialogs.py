@@ -31,6 +31,12 @@ from src.ui.widgets.rounded_button import RoundedButton
 from src.ui.widgets.rounded_input import RoundedLineEdit
 
 
+def _tag_exists(tag_list, text: str, exclude: int = -1) -> bool:
+    """Check tag uniqueness, optionally excluding the row being edited."""
+    return any(i != exclude and tag_list.item(i).text() == text
+               for i in range(tag_list.count()))
+
+
 def _tag_input_row(layout, tag_list) -> None:
     """「新标签」输入行 + 添加按钮（回车或点按钮都能加）。
 
@@ -46,7 +52,7 @@ def _tag_input_row(layout, tag_list) -> None:
 
     def add_tag() -> None:
         t = tag_input.text().strip()
-        if t and not any(tag_list.item(i).text() == t for i in range(tag_list.count())):
+        if t and not _tag_exists(tag_list, t):
             tag_list.addItem(t)
             tag_input.clear()
 
@@ -84,8 +90,9 @@ def edit_tags_dialog(parent, dm, item: dict) -> bool:
             new, ok = QInputDialog.getText(
                 dlg, tr("panel.inventory.dialog_edit_tag_title"),
                 tr("panel.inventory.label_tag_text"), text=old)
-            if ok and new.strip():
-                tag_list.item(row).setText(new.strip())
+            new = new.strip()
+            if ok and new and not _tag_exists(tag_list, new, row):
+                tag_list.item(row).setText(new)
 
     tag_list.doubleClicked.connect(lambda _: edit_tag())
     _tag_input_row(layout, tag_list)

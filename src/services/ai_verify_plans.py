@@ -174,10 +174,50 @@ def observe_replace_plans(args: dict, data_dir: Path) -> dict:
 
 def _plan_difference(wanted: dict, got: dict) -> str:
     """逐字段比对 `--plans` 里**显式传了**的字段；没传的字段不要求。"""
+    differences = []
     for field in PLAN_FIELDS:
-        if field in wanted and wanted[field] != got.get(field):
-            return f"{field}: 期望 {wanted[field]!r}，实际 {got.get(field)!r}"
-    return ""
+        if field not in wanted:
+            continue
+        if field not in got:
+            differences.append(f"{field}: 期望 {wanted[field]!r}，实际缺失")
+        elif wanted[field] != got[field]:
+            differences.append(f"{field}: 期望 {wanted[field]!r}，实际 {got[field]!r}")
+    return "；".join(differences)
+
+
+def _read_day_plans(data_dir: Path, day: str) -> list[dict] | None:
+    """只读回读；失败或结构损坏与合法的空计划列表分别表示。"""
+    try:
+        payload = json.loads((Path(data_dir) / "daily_logs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    by_day = payload.get("plans", {})
+    if not isinstance(by_day, dict):
+        return None
+    plans = by_day.get(day, [])
+    if not isinstance(plans, list) or not all(isinstance(plan, dict) for plan in plans):
+        return None
+    return plans
+
+
+def _replace_plan_differences(wanted: list[dict], plans: list[dict]) -> list[str]:
+    """即使条数或前面的字段不符，也核对全部提交字段。"""
+    differences = []
+    if len(plans) != len(wanted):
+        differences.append(f"计划是 {len(plans)} 条，期望 {len(wanted)} 条")
+    for index, want in enumerate(wanted):
+        got = plans[index] if index < len(plans) else {}
+        difference = _plan_difference(want, got)
+        if difference:
+            differences.append(f"第 {index + 1} 条计划不一致（{difference}）")
+    return differences
+
+
+def _plan_checked_fields(wanted: list[dict]) -> str:
+    fields = sorted({field for plan in wanted for field in PLAN_FIELDS if field in plan})
+    return "、".join(fields) or "无显式字段"
 
 
 def check_replace_plans(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
@@ -188,20 +228,22 @@ def check_replace_plans(before: dict, args: dict, data_dir: Path) -> tuple[str, 
     if not isinstance(wanted, list) or not all(isinstance(p, dict) for p in wanted):
         return UNVERIFIED, "未验收（--plans 必须是对象数组）"
     day = args.get("date", "")
-    plans = (_read(data_dir, "daily_logs.json").get("plans") or {}).get(day) or []
-    if len(plans) != len(wanted):
-        return MISMATCH, f"{day} 的计划是 {len(plans)} 条，期望 {len(wanted)} 条"
-    for index, (want, got) in enumerate(zip(wanted, plans, strict=False), start=1):
-        difference = _plan_difference(want, got)
-        if difference:
-            return MISMATCH, f"{day} 第 {index} 条计划不一致（{difference}）"
-    return VERIFIED, f"{day} 的计划已整体替换为 {len(plans)} 条（逐字段核对）"
+    plans = _read_day_plans(data_dir, day)
+    if plans is None:
+        return UNVERIFIED, "未验收（计划数据无法读取或结构不合法）"
+    differences = _replace_plan_differences(wanted, plans)
+    checked = f"（逐字段核对：{_plan_checked_fields(wanted)}）"
+    if differences:
+        return MISMATCH, f"{day} " + "；".join(differences) + checked
+    return VERIFIED, f"{day} 的计划已整体替换为 {len(plans)} 条{checked}"
 
 
 def observe_delete_plan(args: dict, data_dir: Path) -> dict:
     day = args.get("date", "")
-    plans = (_read(data_dir, "daily_logs.json").get("plans") or {}).get(day) or []
-    return {"titles": [p.get("title") for p in plans]}
+    plans = _read_day_plans(data_dir, day)
+    if plans is None:
+        return {}
+    return {"titles": [p.get("title") for p in plans], "plans": plans}
 
 
 def check_delete_plan(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
@@ -209,13 +251,18 @@ def check_delete_plan(before: dict, args: dict, data_dir: Path) -> tuple[str, st
         idx = int(args.get("index", "-1"))
     except ValueError:
         return UNVERIFIED, "未验收（index 不是整数）"
-    before_titles = list(before.get("titles") or [])
-    if not 0 <= idx < len(before_titles):
-        return NOOP, "本来就没有这条计划"
-    expected = before_titles[:idx] + before_titles[idx + 1:]
+    before_plans = before.get("plans")
+    if not isinstance(before_plans, list) or not all(isinstance(p, dict) for p in before_plans):
+        return UNVERIFIED, "未验收（缺少有效的计划快照）"
     day = args.get("date", "")
-    plans = (_read(data_dir, "daily_logs.json").get("plans") or {}).get(day) or []
-    got = [p.get("title") for p in plans]
-    if got == expected:
-        return VERIFIED, f"计划「{before_titles[idx]}」已删除"
+    plans = _read_day_plans(data_dir, day)
+    if plans is None:
+        return UNVERIFIED, "未验收（计划数据无法读取或结构不合法）"
+    if not 0 <= idx < len(before_plans):
+        if plans == before_plans:
+            return NOOP, "本来就没有这条计划"
+        return MISMATCH, "计划列表与预期不一致（本来不存在的计划发生了变化）"
+    expected = before_plans[:idx] + before_plans[idx + 1:]
+    if plans == expected:
+        return VERIFIED, f"计划「{before_plans[idx].get('title')}」已删除"
     return MISMATCH, "计划列表与预期不一致（可能删错了那条）"

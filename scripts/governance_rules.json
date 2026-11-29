@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "comment": "49 条规则的唯一登记来源；auto 检查点使用脚本.py::符号，model/policy 可为空。checker 仅为 governance_report 兼容元数据，须与 auto enforced_by 对齐；矩阵由 gen_rules_matrix.py 生成。",
+  "comment": "53 条规则的唯一登记来源；auto 检查点使用脚本.py::符号，model/policy 可为空。checker 仅为 governance_report 兼容元数据，须与 auto enforced_by 对齐；矩阵由 gen_rules_matrix.py 生成。",
   "rules": [
     {
       "id": "S-01",
@@ -589,6 +589,19 @@
       "level": "report",
       "enforced_by": [],
       "notes": "破坏 = 原功能失效，或原功能的时间/空间开销变大；正常使用甚至更快不算破坏；功能正常但开销增加必须在推送说明里附数据并讨论"
+    },
+    {
+      "id": "H-01",
+      "title": "界面文案符合规范（机械子集）",
+      "category": "H. 文案与体验",
+      "mode": "auto",
+      "checker": "scripts/check_text_style.py::scan_catalogs",
+      "level": "ratchet",
+      "enforced_by": [
+        "scripts/check_text_style.py::scan_catalogs",
+        "scripts/ci_local.py::_steps"
+      ],
+      "notes": "指示词/按钮句式/符号当词/自夸/漏底/公文腔/tooltip 过长；判断类由 ux-writer 复核"
     }
   ]
 }

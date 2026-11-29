@@ -47,8 +47,45 @@ from src.ui.widgets.toggle_switch import ToggleSwitch
 # 数据目录（与 App / CLI 同一入口；可用环境变量指到沙箱）
 _DATA_DIR = get_data_dir()
 _HERMES_POLL_MS = 3000
+_SMTP_PORT_MIN = 1
+_SMTP_PORT_MAX = 65535
+_LATITUDE_MAX = 90
+_LONGITUDE_MAX = 180
 
 logger = logging.getLogger(__name__)
+
+
+def _email_server_or_warn(panel) -> tuple[str, int] | None:
+    host = panel._smtp_host.text().strip()
+    try:
+        port = int(panel._smtp_port.text().strip())
+    except ValueError:
+        port = 0
+    if host and _SMTP_PORT_MIN <= port <= _SMTP_PORT_MAX:
+        return host, port
+    QMessageBox.warning(
+        panel, tr("panel.settings.dialog_title_error"),
+        f"{tr('panel.settings.label_smtp_host')}\n"
+        f"{tr('panel.settings.label_smtp_port')}: {_SMTP_PORT_MIN}–{_SMTP_PORT_MAX}")
+    return None
+
+
+def _weather_coordinates_or_warn(panel) -> tuple[str, str] | None:
+    lat = panel._weather_lat.text().strip()
+    lon = panel._weather_lon.text().strip()
+    try:
+        valid = (-_LATITUDE_MAX <= float(lat) <= _LATITUDE_MAX
+                 and -_LONGITUDE_MAX <= float(lon) <= _LONGITUDE_MAX)
+    except ValueError:
+        valid = False
+    if not valid:
+        QMessageBox.warning(
+            panel, tr("panel.settings.dialog_title_error"),
+            f"{tr('dialog.api_test.msg_invalid_coords')}\n"
+            f"{tr('panel.settings.label_weather_lat')}: -{_LATITUDE_MAX}…{_LATITUDE_MAX}\n"
+            f"{tr('panel.settings.label_weather_lon')}: -{_LONGITUDE_MAX}…{_LONGITUDE_MAX}")
+        return None
+    return lat, lon
 
 
 def _show_test_email_result(parent, ok: bool, error: str, user: str) -> None:
@@ -294,11 +331,10 @@ class SettingsPanel(QWidget):
 
     def _send_test_email(self) -> None:
         """发送测试邮件 —— **后台线程**（SMTP 10s 超时不能卡住界面）。"""
-        host = self._smtp_host.text().strip() or "smtp.qq.com"
-        try:
-            port = int(self._smtp_port.text().strip())
-        except ValueError:
-            port = 587
+        server = _email_server_or_warn(self)
+        if server is None:
+            return
+        host, port = server
         user = self._smtp_user.text().strip()
         pwd = self._smtp_pass.text().strip()
 
@@ -331,8 +367,12 @@ class SettingsPanel(QWidget):
         return False
 
     def _save_email_settings(self) -> None:
-        self._settings.set("Email", "smtp_host", self._smtp_host.text().strip())
-        self._settings.set("Email", "smtp_port", self._smtp_port.text().strip())
+        server = _email_server_or_warn(self)
+        if server is None:
+            return
+        host, port = server
+        self._settings.set("Email", "smtp_host", host)
+        self._settings.set("Email", "smtp_port", str(port))
         self._settings.set("Email", "smtp_user", self._smtp_user.text().strip())
         self._settings.set("Email", "smtp_pass", self._smtp_pass.text().strip())
         if not self._save_settings_or_warn():
@@ -434,17 +474,13 @@ class SettingsPanel(QWidget):
 
     def _save_weather_settings(self) -> None:
         """保存天气设置"""
+        coordinates = _weather_coordinates_or_warn(self)
+        if coordinates is None:
+            return
         self._settings.weather_api_key = self._weather_api_key.text().strip()
         self._settings.weather_api_host = self._weather_api_host.text().strip()
         self._settings.weather_auto_update = self._weather_auto_update.isChecked()
-        for field, attr, default in ((self._weather_lat, "weather_lat", "31.23"),
-                                     (self._weather_lon, "weather_lon", "121.47")):
-            raw = field.text().strip()
-            try:
-                float(raw)
-            except ValueError:
-                raw = default
-            setattr(self._settings, attr, raw)
+        self._settings.weather_lat, self._settings.weather_lon = coordinates
         if not self._save_settings_or_warn():
             return
         self._update_weather_stats()
@@ -483,7 +519,11 @@ class SettingsPanel(QWidget):
 
     def _open_data_dir(self) -> None:
         """在文件管理器里打开 data/（数据是本地 JSON，用户可能想直接看）。"""
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(_DATA_DIR)))
+        data_dir = getattr(self._data_manager, "data_dir", None) or _DATA_DIR
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_dir))):
+            QMessageBox.warning(
+                self, tr("panel.settings.dialog_title_failed"),
+                f"{tr('panel.plugins.msg_open_failed')}\n{data_dir}")
 
     def _build_plugins_card(self) -> QFrame:
         self._c()
@@ -680,9 +720,9 @@ class SettingsPanel(QWidget):
         self._settings.set("General", "reminder_enabled", str(self._reminder.isChecked()).lower())
         self._settings.set("General", "animations_enabled",
                            str(self._animations.isChecked()).lower())
-        animations.set_enabled(self._animations.isChecked())
         if not self._save_settings_or_warn():
             return
+        animations.set_enabled(self._animations.isChecked())
         publish_reminder_preference(self._settings.file_path.parent, self._reminder.isChecked())
         from src.app import set_autostart
         set_autostart(self._auto_start.isChecked())

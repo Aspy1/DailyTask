@@ -13,16 +13,29 @@ from src.models.coerce import as_int
 
 
 def _in_week_range(course: dict, week: int) -> bool:
-    weeks = course.get("weeks") or {}
-    if not weeks:
+    """Keep wholly unspecified ranges; validate explicit positive closed ranges."""
+    weeks = course.get("weeks")
+    if weeks is None or weeks == {}:
         return True
-    w_start = as_int(weeks.get("start")) or 1
-    w_end = as_int(weeks.get("end")) or 20
+    if not isinstance(weeks, dict):
+        raise ValueError("weeks must be an object with positive integer endpoints")
+    try:
+        w_start, w_end = as_int(weeks.get("start")), as_int(weeks.get("end"))
+    except (ValueError, OverflowError) as error:
+        raise ValueError("weeks contains an invalid endpoint") from error
+    if w_start is None or w_end is None or not 1 <= w_start <= w_end:
+        raise ValueError("weeks must be an ordered positive integer range")
     return w_start <= week <= w_end
 
 
 def _parity_allows(course: dict, week: int) -> bool:
+    """缺字段兼容 all；显式非法枚举以字段名诊断。"""
     parity = course.get("week_parity", "all")
+    if not isinstance(parity, str):
+        raise ValueError("week_parity must be all, odd or even")
+    parity = parity.strip().lower()
+    if parity not in ("all", "odd", "even"):
+        raise ValueError("week_parity must be all, odd or even")
     if parity == "odd":
         return week % 2 == 1
     if parity == "even":
@@ -30,10 +43,26 @@ def _parity_allows(course: dict, week: int) -> bool:
     return True
 
 
+def _excluded_weeks(course: dict) -> set[int]:
+    """缺字段或 None 兼容为空；整数文本归一，非法容器/周次报错。"""
+    values = course.get("excluded_weeks")
+    if values is None:
+        return set()
+    if not isinstance(values, list):
+        raise ValueError("excluded_weeks must be a list of positive integer weeks")
+    try:
+        weeks = {as_int(value) for value in values}
+    except (ValueError, OverflowError) as error:
+        raise ValueError("excluded_weeks contains an invalid week") from error
+    if None in weeks or any(value < 1 for value in weeks):
+        raise ValueError("excluded_weeks contains an invalid week")
+    return weeks
+
+
 def is_active_week(course: dict, week: int) -> bool:
     """该课程在第 `week` 周是否上课（周次范围 / 排除周 / 单双周）。"""
     return (_in_week_range(course, week)
-            and week not in (course.get("excluded_weeks") or [])
+            and week not in _excluded_weeks(course)
             and _parity_allows(course, week))
 
 
@@ -42,9 +71,17 @@ def slots_of(course: dict) -> list[int]:
 
     ⚠ `end` 是**闭区间**：单节连堂写 `{"start": 1, "end": 1}`（真实数据就是这样），
     所以展开是 `range(start, end + 1)`。
+    缺字段/None 兼容为空；非法容器或元素抛出含 time_slots 的 ValueError。
     """
     slots: list[int] = []
-    for slot in course.get("time_slots") or []:
+    time_slots = course.get("time_slots")
+    if time_slots is None:
+        return slots
+    if not isinstance(time_slots, list):
+        raise ValueError("time_slots must be a list of objects")
+    for slot in time_slots:
+        if not isinstance(slot, dict):
+            raise ValueError("time_slots must be a list of objects")
         start, end = as_int(slot.get("start")), as_int(slot.get("end"))
         if start is None or end is None or start < 1 or end < start:
             continue

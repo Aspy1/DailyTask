@@ -13,6 +13,8 @@
 """
 
 import logging
+from datetime import UTC, datetime
+from math import isfinite
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QDialog, QLabel
@@ -33,9 +35,22 @@ logger = logging.getLogger(__name__)
 _TICK_MS = 1000
 
 
+def _remaining_timeout(request: ApprovalRequest, timeout_s: float | None) -> float:
+    """保留零时长；非法或已过期的请求交给零延迟计时器拒绝。"""
+    duration = request.timeout_s if timeout_s is None else timeout_s
+    try:
+        seconds = float(DEFAULT_TIMEOUT_S if duration is None else duration)
+        created_at = datetime.fromisoformat(request.created_at)
+        elapsed = max(0.0, (datetime.now(UTC) - created_at).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return max(0.0, seconds - elapsed) if isfinite(seconds) else 0.0
+
+
 def _value_label(text: str) -> QLabel:
     """值标签（可换行、可选中，长命令不会被截断成"看不出改了什么"）。"""
     label = QLabel(text or "—")
+    label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     return label
@@ -53,15 +68,15 @@ class ApprovalDialog(DialogShell):
         self.request = request
         self.gesture_id = ""
         self.timed_out = False
+        self._decided = False
         self._broker = broker
-        self._remaining = float(timeout_s if timeout_s is not None else
-                                (request.timeout_s or DEFAULT_TIMEOUT_S))
+        self._remaining = _remaining_timeout(request, timeout_s)
         self._build_body()
         self._timer = QTimer(self)
         self._timer.setInterval(_TICK_MS)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
         self._update_countdown()
+        self._timer.start(0 if self._remaining <= 0 else _TICK_MS)
 
     # ── 界面 ──────────────────────────────────────────────
     def _build_body(self) -> None:
@@ -96,6 +111,8 @@ class ApprovalDialog(DialogShell):
 
     # ── 出口（三个都**不写数据**）────────────────────────────
     def _tick(self) -> None:
+        if self._decided:
+            return
         self._remaining -= _TICK_MS / 1000.0
         if self._remaining <= 0:
             self._on_timeout()
@@ -104,22 +121,35 @@ class ApprovalDialog(DialogShell):
 
     def _on_approve(self) -> None:
         """允许：gesture id 由 **UI 侧**申请（模型拿不到，也无法伪造）。"""
-        self._stop_timer()
-        if self._broker is not None:
-            self.gesture_id = self._broker.issue_gesture()
-        self.decided.emit(True)
-        self.accept()
+        if self._remaining <= 0:
+            self._on_timeout()
+            return
+        self._finish(True)
 
     def _on_deny(self) -> None:
-        self._stop_timer()
-        self.decided.emit(False)
         self.reject()
 
     def _on_timeout(self) -> None:
-        self.timed_out = True
+        self._finish(False, timed_out=True)
+
+    def _finish(self, approved: bool, *, timed_out: bool = False) -> None:
+        """先锁定唯一决定，再签发凭证和通知，防止同步信号重入。"""
+        if self._decided:
+            return
+        self._decided = True
         self._stop_timer()
-        self.decided.emit(False)
-        self.reject()
+        self.timed_out = timed_out
+        if approved and self._broker is not None:
+            try:
+                self.gesture_id = self._broker.issue_gesture()
+            except Exception:
+                approved = False
+                logger.exception("审批凭证申请失败，已拒绝请求")
+        self.decided.emit(approved)
+        if approved:
+            super().accept()
+        else:
+            super().reject()
 
     def _stop_timer(self) -> None:
         if getattr(self, "_timer", None) is not None:
@@ -127,8 +157,7 @@ class ApprovalDialog(DialogShell):
 
     def reject(self) -> None:
         """关窗口 / Esc = 拒绝（**默认不写**）。"""
-        self._stop_timer()
-        super().reject()
+        self._finish(False)
 
 
 class ApprovalPrompt:

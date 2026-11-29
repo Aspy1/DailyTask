@@ -13,11 +13,28 @@
 """
 
 from datetime import date, timedelta
+from math import isfinite
 
+from src.models.coerce import parse_date
 from src.models.inventory import days_until
 
 HISTORY_DAYS = 90          # 用最近 90 天估日均
 RENEW_WINDOW = 30          # 30 天内到期的会员算"即将扣费"
+
+
+def _expense_values(record: object) -> tuple[date, float] | None:
+    """无效日期或金额整条跳过；合计与历史天数共用同一套校验。"""
+    if not isinstance(record, dict):
+        return None
+    day = parse_date(str(record.get("date") or ""))
+    value = record.get("amount")
+    if day is None or isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (day, amount) if isfinite(amount) else None
 
 
 def _spent_between(records: list, since: str, until: str) -> float:
@@ -27,11 +44,12 @@ def _spent_between(records: list, since: str, until: str) -> float:
     算进"本月已花"和"近 90 天日均"。复现：只记一条 `2030-01-01` 的 1000 元，
     以 2026-10-19 预测 → `spent=1000`、`projected=1144`（凭空多了 1000）✗。
     """
+    start, end = date.fromisoformat(since), date.fromisoformat(until)
     total = 0.0
-    for r in records or []:
-        day = str(r.get("date", ""))[:10]
-        if since <= day <= until:
-            total += float(r.get("amount") or 0)
+    for record in records or []:
+        values = _expense_values(record)
+        if values is not None and start <= values[0] <= end:
+            total += values[1]
     return total
 
 
@@ -39,18 +57,14 @@ def history_days(records: list, today: date | None = None) -> int:
     """估算日均该除多少天 —— **实际有记账的天数**（封顶 `HISTORY_DAYS`）。
 
     ⚠ 固定除 90 等于把"还没开始记账的那些天"当成"花了 0" → 日均偏低 ✗（审查指出）。
-    从**最早一条记录**算到今天，最多 `HISTORY_DAYS` 天；没有记录 → 0（日均就是 0 ✓）。
+    从**最早一条有效记录**算到今天，最多 `HISTORY_DAYS` 天；没有有效记录 → 0。
     """
     today = today or date.today()
-    days = [str(r.get("date", ""))[:10] for r in records or [] if str(r.get("date", ""))]
+    days = [values[0] for record in records or []
+            if (values := _expense_values(record)) is not None]
     if not days:
         return 0
-    try:
-        earliest = date.fromisoformat(min(days)[:10])
-    except ValueError:
-        # 脏日期不能让整个提示条崩；退回最保守的 1 天（日均偏高，宁可早提醒）
-        return 1
-    span = (today - earliest).days + 1
+    span = (today - min(days)).days + 1
     return max(1, min(HISTORY_DAYS, span))
 
 

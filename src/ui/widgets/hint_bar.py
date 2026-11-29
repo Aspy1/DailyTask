@@ -45,15 +45,15 @@ class HintBar(FlowGrid):
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(REFRESH_INTERVAL_MS)
         self._refresh_timer.timeout.connect(self.refresh)
-        if self._data_dir is not None:
+        if self._data_dir is not None or self._dm is not None:
             self._refresh_timer.start()
 
     def refresh(self) -> None:
-        """重新算一遍今天的提示并重画（换主题 / 数据变化都走这里）。"""
-        if self._data_dir is None:
+        """重算提示；仅注入模型时也刷新，无目录则省略天气缓存。"""
+        if self._data_dir is None and self._dm is None:
             self.show_hints([])
             return
-        weather = load_weather(self._data_dir)
+        weather = load_weather(self._data_dir) if self._data_dir is not None else ({}, [])
         if self._dm is None:
             self.show_hints(today_hints(self._data_dir, weather=weather))
             return

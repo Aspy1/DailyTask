@@ -18,13 +18,17 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import io
 import json
+import os
 import re
 import sys
+import tempfile
+import textwrap
 import tokenize
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKENS_FILE = ROOT / "design/tokens.json"
@@ -33,78 +37,99 @@ RE_HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 RE_RGB = re.compile(r"\brgba?\(\s*\d[^)]*\)")   # 必须紧跟数字：`rgba({x},{y})` 是构造式，不是字面量
 # 误报豁免：`ERRORS #020` / `条目 #012` 这类**问题编号**不是颜色字面量
 RE_ISSUE_REF = re.compile(r"(?:ERRORS|ERR|条目|问题|issue)\s*#\d+\b", re.IGNORECASE)
-RE_QSS_CLASS = re.compile(r"(?<![\w.])(_?[A-Z][A-Za-z0-9_]*)\s*\{\{")
+RE_QSS_CLASS = re.compile(
+    r"(?<![\w.#])(_?[A-Z][A-Za-z0-9_]*)\s*\{\{?(?=\s*(?:$|\}|[a-z-]+\s*:))")
+QT_QSS_CLASSES = frozenset(["QAbstractButton", "QAbstractItemView", "QAbstractScrollArea", "QAbstractSlider", "QAbstractSpinBox", "QCalendarWidget", "QCheckBox", "QComboBox", "QCommandLinkButton", "QDateEdit", "QDateTimeEdit", "QDial", "QDialog", "QDialogButtonBox", "QDockWidget", "QDoubleSpinBox", "QFocusFrame", "QFontComboBox", "QFrame", "QGroupBox", "QHeaderView", "QLabel", "QLCDNumber", "QLineEdit", "QListView", "QListWidget", "QMainWindow", "QMdiArea", "QMdiSubWindow", "QMenu", "QMenuBar", "QMessageBox", "QPlainTextEdit", "QProgressBar", "QPushButton", "QRadioButton", "QRubberBand", "QScrollArea", "QScrollBar", "QSizeGrip", "QSlider", "QSpinBox", "QSplashScreen", "QSplitter", "QSplitterHandle", "QStackedWidget", "QStatusBar", "QTabBar", "QTableView", "QTableWidget", "QTabWidget", "QTextBrowser", "QTextEdit", "QTimeEdit", "QToolBar", "QToolBox", "QToolButton", "QToolTip", "QTreeView", "QTreeWidget", "QWidget", "QWizard", "QWizardPage"])
 RE_PX = re.compile(r"font-size:\s*(\d+)px")
 # 固定尺寸里写死的像素（`setFixedHeight(36)` / `setFixedSize(44, 24)`）——
 # 应改用 tokens 的 `controls`（审查 §6.2："另检查当前盲区"）
-RE_SIZE_LIT = re.compile(r"set(?:Fixed|Minimum|Maximum)(?:Height|Width|Size)\(\s*(\d+)")
-RE_SUBSCRIPT = re.compile(r"\[['\"]([a-z][a-z0-9_]{2,})['\"]\]")
-RE_QFONT = re.compile(r"QFont\(")
+RE_SIZE_SETTER = re.compile(r"set(?:Fixed|Minimum|Maximum)(?:Height|Width|Size)")
 
 # 行级豁免：行内出现该标记则跳过（用于图标绘制等非 QSS 场景）
 IGNORE_MARK = "token-check: ignore"
 
 
-def _split_args(s: str) -> list[str]:
-    """按顶层逗号切分函数实参（忽略嵌套括号）。"""
-    args, depth, cur = [], 0, ""
-    for ch in s:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        if ch == "," and depth == 0:
-            args.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    if cur.strip():
-        args.append(cur)
-    return args
+def _parse_source(source: str) -> ast.Module | None:
+    """不完整的单行或当前解释器不支持的语法，交由扫描入口逐行回退。"""
+    try:
+        return ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return None
+
+
+def _call_name(node: ast.Call) -> str:
+    return getattr(node.func, "id", getattr(node.func, "attr", ""))
+
+
+def _is_integer(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
+def _qfont_sizes(node: ast.Call) -> list[str]:
+    positional = node.args[1:2]
+    if any(isinstance(arg, ast.Starred) for arg in node.args[:2]):
+        positional = []
+    candidates = positional + [kw.value for kw in node.keywords if kw.arg == "pointSize"]
+    return [str(arg.value) for arg in candidates if _is_integer(arg)]
 
 
 def find_qfont_sizes(line: str) -> list[str]:
-    """返回 QFont(...) 中第 2 个位置参数为整数字面量的实参（= 硬编码 pointSize）。
+    """按 Python 语法检查字号字面量，支持跨行及 pointSize 关键字。
 
-    QFont 位置参数顺序为 (family, pointSize, weight, ...)，故只查第 2 个，
-    避免把第 3 个参数（字重 600）误判为字号。
+    常量名、运算表达式、布尔值和字重不是整数字号字面量。
     """
-    out = []
-    for m in RE_QFONT.finditer(line):
-        i, depth, j = m.end(), 1, m.end()
-        while j < len(line) and depth:
-            if line[j] == "(":
-                depth += 1
-            elif line[j] == ")":
-                depth -= 1
-            j += 1
-        args = _split_args(line[i:j - 1])
-        if len(args) >= 2 and re.fullmatch(r"\d+", args[1].strip()):
-            out.append(args[1].strip())
+    tree = _parse_source(line)
+    if tree is None:
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node) == "QFont":
+            out.extend(_qfont_sizes(node))
     return out
-
-# 令牌名合法前缀（用于识别"疑似拼错的令牌名"）
-TOKEN_PREFIXES = (
-    "bg_", "fg_", "border", "divider", "accent", "nav_", "sidebar_", "chat_",
-    "status_bar_", "card_", "input_", "btn_", "badge_", "table_", "section_",
-    "red", "green", "yellow", "orange",
-)
 
 SKIP_DIRS = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "build", "dist"}
 # 令牌文件本身就是颜色字面量的定义处，不参与检查
-SKIP_FILES = {"tokens.json"}
+SKIP_FILES = {"design/tokens.json"}
+TOKEN_GROUPS = ("controls", "layout", "spacing", "radius", "motion", "surfaces",
+                "font", "sizes", "text_roles")
+TOKEN_MAPPINGS = frozenset(section.upper() for section in TOKEN_GROUPS)
+# design/tokens.json 的 color_notes 明确将这个存量字段定义为长度，保持兼容。
+LEGACY_COLOR_TYPES = {"badge_radius": int}
+
+
+def _token_mapping(value: object, section: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{TOKENS_FILE}: {section} must be an object")
+    return value
+
+
+def _theme_colors(data: dict) -> dict:
+    colors = _token_mapping(data.get("colors"), "colors")
+    themes = {mode: _token_mapping(colors.get(mode), f"colors.{mode}")
+              for mode in ("light", "dark")}
+    if themes["light"].keys() != themes["dark"].keys():
+        raise ValueError(f"{TOKENS_FILE}: colors.light/dark keys must match")
+    for mode, values in themes.items():
+        for name, value in values.items():
+            expected = LEGACY_COLOR_TYPES.get(name, str)
+            if type(value) is not expected:
+                raise ValueError(f"{TOKENS_FILE}: colors.{mode}.{name} must be {expected.__name__}")
+    return themes
 
 
 def load_tokens() -> tuple[set[str], dict[str, str]]:
-    data = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
-    # 合法令牌名包括颜色，也包括 controls / layout / spacing / radius / motion / surfaces 的**键**
-    # （`LAYOUT["dialog_width_lg"]` / `MOTION["switch_fade_from"]` 都是合法用法，不该被判成拼写错误）
-    names = set(data["colors"]["light"])
-    for section in ("controls", "layout", "spacing", "radius", "motion", "surfaces"):
-        names |= set(data.get(section, {}))
+    try:
+        raw = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{TOKENS_FILE}: invalid JSON at {exc.lineno}:{exc.colno}") from exc
+    data = _token_mapping(raw, "root")
+    themes = _theme_colors(data)
+    names = set(themes["light"])
+    for section in TOKEN_GROUPS:
+        names.update(_token_mapping(data.get(section, {}), section))
     value_to_name: dict[str, str] = {}
-    for mode in ("light", "dark"):
-        for name, value in data["colors"][mode].items():
+    for values in themes.values():
+        for name, value in values.items():
             if isinstance(value, str):
                 value_to_name.setdefault(value.strip().lower(), name)
     return names, value_to_name
@@ -130,50 +155,142 @@ def _find_color_findings(line: str, value_to_name: dict[str, str]) -> list:
 
 
 def _find_qss_class_findings(line: str) -> list:
-    """自定义类名 QSS 选择器（Qt 内置 Q* 类合法）。"""
+    """兼容普通及 f-string QSS，只豁免明确的 Qt 内置类。"""
     findings = []
     for m in RE_QSS_CLASS.finditer(line):
         cls = m.group(1)
-        if cls.startswith("Q"):        # Qt 内置类（QWidget/QPushButton…）合法
+        if cls in QT_QSS_CLASSES:
             continue
         findings.append(("QSS-CLASS", cls, "→ 自定义类选择器在 Windows PySide6 不生效，改用 #objectName"))
     return findings
 
 
-def _find_token_name_findings(line: str, names: set[str]) -> list:
-    """疑似令牌名拼写错误（不在 tokens.json 中，且带合法令牌前缀）。"""
-    if line.strip().startswith("#") or "tokens.json" in line:
+def _call_findings(node: ast.Call) -> list[tuple[str, str, str]]:
+    name = _call_name(node)
+    if name == "QFont":
+        return [("QFONT", f"pointSize={size}", "→ 用 SIZE_* 常量") for size in _qfont_sizes(node)]
+    if not RE_SIZE_SETTER.fullmatch(name):
         return []
-    findings = []
-    for m in RE_SUBSCRIPT.finditer(line):
-        name = m.group(1)
-        if name in names:
-            continue
-        if name.startswith(TOKEN_PREFIXES) or name in {"fff", "fff0"}:
-            findings.append(("TOKEN-NAME", name, "→ 不在 tokens.json，疑似拼写错误"))
+    args = node.args + [kw.value for kw in node.keywords if kw.arg in {"w", "h", "width", "height"}]
+    return [("SIZE-LIT", f"{name}({arg.value})", "→ 用 tokens 的 controls 规格")
+            for arg in args if _is_integer(arg)]
+
+
+def _is_token_source(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+            and node.value.id == "_TOKENS_DATA" and isinstance(node.slice, ast.Constant)
+            and node.slice.value in TOKEN_GROUPS)
+
+
+def _is_token_mapping(node: ast.AST, mappings: set[str], getters: set[str]) -> bool:
+    if ast.unparse(node) in mappings:
+        return True
+    if isinstance(node, ast.Call):
+        return _call_name(node) in getters
+    return _is_token_source(node)
+
+
+class _SyntaxChecks(ast.NodeVisitor):
+    """文件级检查；令牌别名在当前作用域内跟踪，重新赋值后失效。"""
+
+    def __init__(self, names: set[str]) -> None:
+        self.names = names
+        self.mappings = set(TOKEN_MAPPINGS)
+        self.getters = {"get_colors"}
+        self.findings: dict[int, list[tuple[str, str, str]]] = {}
+
+    def _record(self, node: ast.AST, findings: list) -> None:
+        if findings:
+            self.findings.setdefault(node.lineno, []).extend(findings)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        self._record(node, _call_findings(node))
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if isinstance(node.slice, ast.Constant):
+            name = node.slice.value
+            if (isinstance(name, str) and name not in self.names
+                    and _is_token_mapping(node.value, self.mappings, self.getters)):
+                self._record(node, [("TOKEN-NAME", name, "→ 不在 tokens.json，疑似拼写错误")])
+        self.generic_visit(node)
+
+    def _bind(self, target: ast.AST, value: ast.AST) -> None:
+        if not isinstance(target, (ast.Name, ast.Attribute)):
+            return
+        known = _is_token_mapping(value, self.mappings, self.getters)
+        name = ast.unparse(target)
+        self.mappings.discard(name)
+        if known:
+            self.mappings.add(name)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.generic_visit(node)
+        for target in node.targets:
+            self._bind(target, node.value)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.generic_visit(node)
+        if node.value is not None:
+            self._bind(node.target, node.value)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module != "src.ui.styles.theme":
+            return
+        for alias in node.names:
+            if alias.name in TOKEN_MAPPINGS:
+                self.mappings.add(alias.asname or alias.name)
+            elif alias.name == "get_colors":
+                self.getters.add(alias.asname or alias.name)
+
+    def _visit_scope(self, node: ast.AST) -> None:
+        saved, getters = self.mappings.copy(), self.getters.copy()
+        arguments = getattr(node, "args", ast.arguments())
+        for argument in ast.walk(arguments):
+            if isinstance(argument, ast.arg):
+                self.mappings.discard(argument.arg)
+                self.getters.discard(argument.arg)
+        self.generic_visit(node)
+        self.mappings, self.getters = saved, getters
+
+    visit_FunctionDef = _visit_scope
+    visit_AsyncFunctionDef = _visit_scope
+    visit_ClassDef = _visit_scope
+    visit_Lambda = _visit_scope
+
+
+def _python_findings(source: str, names: set[str]) -> dict | None:
+    tree = _parse_source(source)
+    if tree is None:
+        return None
+    checker = _SyntaxChecks(names)
+    checker.visit(tree)
+    return checker.findings
+
+
+def _find_token_name_findings(line: str, names: set[str]) -> list:
+    """只核验已知令牌映射的字面键，不按前缀猜测无关字典。"""
+    findings = _python_findings(line, names) or {}
+    return [finding for values in findings.values() for finding in values if finding[0] == "TOKEN-NAME"]
+
+
+def _text_findings(line: str, value_to_name: dict[str, str], check_px: bool) -> list:
+    findings = _find_color_findings(line, value_to_name)
+    findings += _find_qss_class_findings(line)
+    if check_px:
+        for m in RE_PX.finditer(line):
+            findings.append(("PX", m.group(0), "→ 用 SIZE_* 常量"))
     return findings
 
 
 def check_line(line: str, names: set[str], value_to_name: dict[str, str], check_px: bool) -> list[tuple[str, str, str]]:
-    """返回 [(kind, 片段, 建议), ...]"""
-    if IGNORE_MARK in line:          # 行级豁免
+    """返回 [(kind, 片段, 建议), ...]；完整文件由 _scan_files 统一解析。"""
+    if IGNORE_MARK in line:
         return []
-
-    findings = _find_color_findings(line, value_to_name)
-    findings += _find_qss_class_findings(line)
-
-    for size in find_qfont_sizes(line):
-        findings.append(("QFONT", f"pointSize={size}", "→ 用 SIZE_* 常量"))
-
-    if check_px:
-        for m in RE_PX.finditer(line):
-            findings.append(("PX", m.group(0), "→ 用 SIZE_* 常量"))
-
-    # 固定尺寸字面量：**始终检查**（它的存量走基线，不靠 `--check-px` 开关）
-    for m in RE_SIZE_LIT.finditer(line):
-        findings.append(("SIZE-LIT", m.group(0), "→ 用 tokens 的 controls 规格"))
-
-    findings += _find_token_name_findings(line, names)
+    line = "\n".join(_visible_lines(line.splitlines()))
+    findings = _text_findings(line, value_to_name, check_px)
+    syntax = _python_findings(line, names) or {}
+    findings += syntax.get(1, [])
     return findings
 
 
@@ -187,45 +304,90 @@ def _parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-def _collect_files(paths: list[str]) -> list[Path]:
-    """展开待检查文件列表（目录递归 *.py，跳过 SKIP_DIRS）。"""
+def _directory_files(path: Path) -> list[Path]:
+    """在递归前剪枝，不进入排除目录。"""
     files: list[Path] = []
-    for p in paths:
-        path = (ROOT / p) if not Path(p).is_absolute() else Path(p)
-        if path.is_dir():
-            files.extend(f for f in sorted(path.rglob("*.py")) if not any(s in f.parts for s in SKIP_DIRS))
-        elif path.exists():
-            files.append(path)
+    for root, directories, names in os.walk(path):
+        directories[:] = sorted(name for name in directories if name not in SKIP_DIRS)
+        files.extend(Path(root) / name for name in sorted(names) if name.endswith(".py"))
     return files
 
 
-def mask_doc_lines(lines: list[str]) -> list[bool]:
-    """标记「整行属于注释或文档字符串」的行。
+def _collect_files(paths: list[str]) -> list[Path]:
+    """规范路径去重；缺失的显式输入必须失败。"""
+    files: dict[Path, None] = {}
+    for p in paths:
+        path = (ROOT / p).resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"Explicit scan path does not exist: {path}")
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        candidates = _directory_files(path) if path.is_dir() else [path]
+        for candidate in candidates:
+            files[candidate.resolve()] = None
+    return list(files)
 
-    这些行里的 `rgba(...)` / `#hex` 是**说明文字**，不是颜色字面量。
-    误报会让人开始绕过检查器（加 ignore 注释 / 干脆不写引用），所以按规则修而不是改文案。
 
-    用 `tokenize` 判断而不是数引号：多行 f-string（QSS 内容）**不能**被掩掉，
-    单行 docstring 又必须掩掉，靠引号计数两头都会错。
-    """
-    mask = [False] * len(lines)
+def _docstring_spans(lines: list[str], tokens: list) -> list:
+    """只排除模块、类和函数首条语句中的文档字符串。"""
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        ignored = {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT}
+        first = next((tok for tok in tokens if tok.type not in ignored), None)
+        return [(first.start, first.end)] if first and first.type == tokenize.STRING else []
+    spans = []
+    for scope in ast.walk(tree):
+        if (isinstance(scope, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and ast.get_docstring(scope, clean=False) is not None):
+            value = scope.body[0].value
+            spans.append(tuple((row, len(lines[row - 1].encode("utf-8")[:col].decode("utf-8")))
+                               for row, col in ((value.lineno, value.col_offset),
+                                                (value.end_lineno, value.end_col_offset))))
+    return spans
+
+
+def _visible_lines(lines: list[str]) -> list[str]:
+    """按字符范围遮盖注释与文档，保留同行代码及原始行号。"""
     try:
         tokens = list(tokenize.generate_tokens(io.StringIO("\n".join(lines)).readline))
     except (tokenize.TokenError, IndentationError, SyntaxError):
-        return mask                     # 解析不了就全查（宁可误报，不可漏报）
+        return lines.copy()
+    spans = [(tok.start, tok.end) for tok in tokens if tok.type == tokenize.COMMENT]
+    spans += _docstring_spans(lines, tokens)
+    visible = lines.copy()
+    for (start_row, start_col), (end_row, end_col) in spans:
+        for row in range(start_row - 1, end_row):
+            start = start_col if row == start_row - 1 else 0
+            end = end_col if row == end_row - 1 else len(visible[row])
+            visible[row] = visible[row][:start] + " " * (end - start) + visible[row][end:]
+    return visible
 
-    prev_kind = tokenize.NEWLINE
-    for tok in tokens:
-        if tok.type == tokenize.COMMENT:
-            mask[tok.start[0] - 1] = True
-        elif tok.type == tokenize.STRING and prev_kind in (
-                tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.NL):
-            # 语句级字符串 = docstring（含跨行）
-            for row in range(tok.start[0], tok.end[0] + 1):
-                mask[row - 1] = True
-        if tok.type not in (tokenize.NL, tokenize.COMMENT):
-            prev_kind = tok.type
-    return mask
+
+def mask_doc_lines(lines: list[str]) -> list[bool]:
+    """兼容行级调用者：仅标记移除注释/文档后没有代码的非空行。"""
+    return [bool(original.strip()) and not visible.strip()
+            for original, visible in zip(lines, _visible_lines(lines), strict=True)]
+
+
+def _file_findings(file: Path, names: set[str], value_to_name: dict[str, str],
+                   check_px: bool) -> list[tuple[int, str, str, str]]:
+    """返回可复用的结构化诊断；单个文件读取失败不阻止其余文件。"""
+    try:
+        source = file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return [(0, "SCAN-ERROR", str(exc), "→ 文件不可检查，扫描失败")]
+    lines = source.splitlines()
+    syntax = _python_findings(source, names)
+    result = []
+    for lineno, line in enumerate(_visible_lines(lines), 1):
+        if IGNORE_MARK in lines[lineno - 1]:
+            continue
+        findings = _text_findings(line, value_to_name, check_px)
+        row_syntax = (_python_findings(line, names) or {}) if syntax is None else syntax
+        findings += row_syntax.get(1 if syntax is None else lineno, [])
+        result.extend((lineno, *finding) for finding in findings)
+    return result
 
 
 def _scan_files(files: list[Path], names: set[str], value_to_name: dict[str, str],
@@ -242,21 +404,16 @@ def _scan_files(files: list[Path], names: set[str], value_to_name: dict[str, str
     per_kind_file: dict[str, dict[str, int]] = {}
 
     for f in files:
-        if f.name in SKIP_FILES:
+        rel = f.relative_to(ROOT).as_posix()
+        if rel in SKIP_FILES:
             continue
-        lines = f.read_text(encoding="utf-8").splitlines()
-        masked = mask_doc_lines(lines)
-        for lineno, line in enumerate(lines, 1):
-            if masked[lineno - 1]:          # 注释 / docstring 行不判颜色
-                continue
-            for kind, frag, hint in check_line(line, names, value_to_name, check_px):
-                total += 1
-                by_kind[kind] = by_kind.get(kind, 0) + 1
-                rel = f.relative_to(ROOT)
-                per_file[str(rel)] = per_file.get(str(rel), 0) + 1
-                bucket = per_kind_file.setdefault(kind, {})
-                bucket[str(rel)] = bucket.get(str(rel), 0) + 1
-                print(f"{rel}:{lineno}: [{kind}] {frag} {hint}")
+        for lineno, kind, frag, hint in _file_findings(f, names, value_to_name, check_px):
+            total += 1
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+            per_file[rel] = per_file.get(rel, 0) + 1
+            bucket = per_kind_file.setdefault(kind, {})
+            bucket[rel] = bucket.get(rel, 0) + 1
+            print(f"{rel}:{lineno}: [{kind}] {frag} {hint}")
     return total, by_kind, per_file, per_kind_file
 
 
@@ -301,25 +458,64 @@ def _load_px_baseline() -> dict:
         return {}
 
 
+def _baseline_key(path: str) -> str:
+    if not isinstance(path, str):
+        raise ValueError("Baseline paths must be strings")
+    relative = PureWindowsPath(path)
+    if relative.anchor or ".." in relative.parts or not relative.parts:
+        raise ValueError(f"Baseline path must be repository-relative: {path!r}")
+    return relative.as_posix()
+
+
+def _normalized_counts(counts: dict) -> dict[str, int]:
+    if not isinstance(counts, dict):
+        raise ValueError("Baseline counts must be an object")
+    normalized: dict[str, int] = {}
+    for path, count in counts.items():
+        if type(count) is not int or count < 0:
+            raise ValueError(f"Invalid baseline count: {path!r}={count!r}")
+        key = _baseline_key(path)
+        normalized[key] = min(normalized.get(key, count), count)
+    return normalized
+
+
 def _write_px_baseline(counts: dict) -> None:
-    _baseline_path().write_text(
-        json.dumps({"_note": "UI 令牌门禁的存量台账：只防新增，改完重写。",
-                    **counts}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
+    if not isinstance(counts, dict) or set(counts) != {"px", "size_lit"}:
+        raise ValueError("Baseline requires exactly px and size_lit counts")
+    data = {kind: _normalized_counts(values) for kind, values in counts.items()}
+    payload = json.dumps({"_note": "UI 令牌门禁的存量台账：只防新增，改完重写。", **data},
+                         ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    path = _baseline_path()
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _require_full_src_scan(files: list[Path]) -> None:
+    if set(files) != set(_collect_files(["src"])):
+        raise SystemExit("重建基线必须完整且仅扫描 src；局部扫描不能覆盖全量基线。")
 
 
 def main() -> None:
     _force_utf8_stdout()
     args = _parse_args()
-    if args.write_px_baseline:
-        args.check_px = True          # ⚠ 写基线必须真的扫 PX，否则会记成 0
-
     names, value_to_name = load_tokens()
 
     files = _collect_files(args.paths)
+    if args.write_px_baseline:
+        args.check_px = True          # ⚠ 写基线必须真的扫 PX，否则会记成 0
+        _require_full_src_scan(files)
 
     total, by_kind, per_file, per_kind_file = _scan_files(files, names, value_to_name, args.check_px)
     _print_summary(len(files), total, by_kind, per_file)
+    if by_kind.get("SCAN-ERROR"):
+        raise SystemExit(1)
 
     if args.write_px_baseline:
         counts = {"px": per_kind_file.get("PX", {}),
@@ -357,9 +553,11 @@ def _over_baseline(per_kind_file: dict[str, dict[str, int]], baseline: dict) -> 
         base = baseline.get(kind)
         if not isinstance(base, dict):      # 老格式（纯数字）→ 当作没有可比基线
             continue
+        base = _normalized_counts(base)
         for path, count in (per_kind_file.get(bucket) or {}).items():
-            if count > int(base.get(path, 0)):
-                over.append(f"{kind} {path}: {count} > 基线 {int(base.get(path, 0))}")
+            limit = base.get(_baseline_key(path), 0)
+            if count > limit:
+                over.append(f"{kind} {path}: {count} > 基线 {limit}")
     return over
 
 

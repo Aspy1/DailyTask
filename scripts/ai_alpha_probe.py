@@ -4,7 +4,7 @@
 
 1. 模型发出的命令（agent 回路里所有轮次，命令在**沙箱**执行）
 2. 助手回复文本（用户实际看到的）
-3. `inventory.json` / `daily_logs.json` 等文件的**前后 diff**
+3. 获准业务文件的 SHA-256 **前后 diff**（不导出 JSON 内容）
 
 逐条**追加**写报告，中途失败可 `--from N` 续跑。用例之间**累积**（同一条对话流），
 因为表里第 15/23/28 条明确引用前面的用例。
@@ -19,7 +19,7 @@
 
 import argparse
 import difflib
-import json
+import hashlib
 import sys
 import tempfile
 import time
@@ -28,13 +28,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from src.models.semester_paths import PER_SEMESTER_NAMES, SEMESTER_DIR
 from src.services.ai_service import AIService, AIWorker
 from src.services.data_manager import DataManager
+from src.services.git_sync import DATA_FILES
 from src.services.settings_manager import SettingsManager
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 DEFAULT_OUT = ROOT / "dev-logs" / "2026-10-18-α测试记录.md"
+MAX_DIFF_CHARS = 4096
+DIFF_TRUNCATION = "\n[diff truncated]\n"
 
 # (编号, 原始提示词, 表里备注) —— 提示词**逐字**照抄，不修标点、不补主语
 CASES: list[tuple[int, str, str]] = [
@@ -92,49 +96,43 @@ SEED_LOCATIONS = ("衣柜左1,衣柜左2,衣柜左3,衣柜左4,衣柜右1,衣柜
 # 模型反问时补的**中性**一句：不给新信息（不暗示"新建"也不暗示"改已有"），只让它把活干完
 NUDGE = "嗯，你先按我说的处理吧。"
 
-# 只读命令：只发了这些就说明**这一轮什么都没写**（多半是在反问）→ 也补一句让它继续
-READ_ONLY = {"lookup_item", "need_restock", "status"}
-
-
-def _wrote_something(commands: list[str]) -> bool:
-    """命令里有没有**写操作**（纯查询不算）。"""
-    for cmd in commands:
-        tail = cmd.split("actions.py", 1)[-1].strip().split()
-        if tail and tail[0] not in READ_ONLY:
-            return True
-    return False
-
-
 def _snapshot(root: Path) -> dict[str, str]:
-    """把沙箱里所有 JSON 读成 `相对路径 -> 格式化文本`，用于前后 diff。
-
-    ⚠ 跳过 `backup/` —— 那是 `reload_all` 顺手建的，会把 diff 淹掉。
-    """
+    """只采集获准业务文件的流式 SHA-256 摘要，不导出 JSON 内容。"""
     out: dict[str, str] = {}
-    for path in sorted(root.rglob("*.json")):
-        if "backup" in path.parts:
+    paths = [root / name for name in (*DATA_FILES, *PER_SEMESTER_NAMES)]
+    for name in PER_SEMESTER_NAMES:
+        paths.extend((root / SEMESTER_DIR).glob(f"*/{name}"))
+    resolved_root = root.resolve()
+    for path in sorted(paths):
+        if not path.exists() or path.resolve() != resolved_root / path.relative_to(root):
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
-            out[str(path.relative_to(root))] = f"<读不了：{e}>"
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        except FileNotFoundError:
             continue
-        out[str(path.relative_to(root))] = json.dumps(data, ensure_ascii=False, indent=1)
+        except OSError:
+            out[path.relative_to(root).as_posix()] = "<unreadable>"
+        else:
+            out[path.relative_to(root).as_posix()] = f"sha256: {digest}"
     return out
 
 
 def _diff(before: dict[str, str], after: dict[str, str]) -> str:
-    """只列**变动**的文件（新增 / 修改），返回 Markdown 代码块；无变动返回空串。"""
+    """有界报告新增、修改或删除；缺失文件与空内容分别表示。"""
     chunks: list[str] = []
     for name in sorted(set(before) | set(after)):
-        old = before.get(name, "")
-        new = after.get(name, "")
+        old = before.get(name, "<missing>")
+        new = after.get(name, "<missing>")
         if old == new:
             continue
         lines = difflib.unified_diff(old.splitlines(), new.splitlines(),
                                      fromfile=f"before/{name}", tofile=f"after/{name}",
                                      lineterm="", n=1)
         chunks.append("```diff\n" + "\n".join(lines) + "\n```")
+        rendered = "\n\n".join(chunks)
+        if len(rendered) > MAX_DIFF_CHARS:
+            return rendered[:MAX_DIFF_CHARS - len(DIFF_TRUNCATION)] + DIFF_TRUNCATION
     return "\n\n".join(chunks)
 
 
@@ -186,7 +184,7 @@ def _run_case(svc, dm, settings, n: int, prompt: str, note: str,
                                   [*history, {"role": "user", "content": prompt}])
     elapsed = time.monotonic() - started
     follow = ""
-    if not _wrote_something(commands) and not error and reply.strip():
+    if _snapshot(dm.data_dir) == before and not error and reply.strip():
         # 模型在**反问**（应用的 `_continuation_nudge` 故意不硬续跑 —— 那是给用户的提问）。
         # 用例判定看**第一轮**；这里补一句中性话让流程走完，好让后面用例有累积上下文。
         r2, c2, e2 = _ask(svc, dm, settings, [
@@ -227,7 +225,7 @@ def _override_endpoint(settings, args) -> None:
 
 def _write_header(out: Path, settings, dm) -> None:
     """写报告抬头（表 / 模型 / 方式 / 数据目录）。"""
-    mode = "真实 `data/`（**已备份**）" if dm.data_dir == DATA_DIR else f"沙箱 `{dm.data_dir}`"
+    mode = f"沙箱 `{dm.data_dir}`"
     out.write_text(
         f"# α 用例逐条测试记录（{datetime.now():%Y-%m-%d %H:%M}）\n\n"
         f"- 表：`D:\\360MoveData\\Users\\ASUS\\OneDrive\\Desktop\\新建 XLSX 工作表.xlsx`\n"
@@ -240,21 +238,8 @@ def _write_header(out: Path, settings, dm) -> None:
 
 
 def _prepare_real(args) -> None:
-    """`--real`：先把真实数据备份，再（可选）清空 inventory 的 items。"""
-    import shutil
-
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = DATA_DIR / "backup" / f"alpha-real-{stamp}"
-    backup.mkdir(parents=True, exist_ok=True)
-    for name in ("inventory.json", "daily_logs.json"):
-        if (DATA_DIR / name).exists():
-            shutil.copy2(DATA_DIR / name, backup / name)
-    print(f"⚠ 真实模式：已备份 {backup}")
-    if args.clear:
-        dm = DataManager(DATA_DIR)
-        dm.inventory.data["items"] = []
-        dm.inventory.save()
-        print(f"⚠ 已清空 inventory items（位置清单保留 {len(dm.inventory.locations)} 个）")
+    """保留旧入口并拒绝真实数据模式；评估只允许隔离沙箱。"""
+    raise ValueError("probe requires an isolated sandbox; real mode is disabled")
 
 
 def _run_all(svc, dm, settings, todo: list, out: Path) -> None:
@@ -271,53 +256,70 @@ def _run_all(svc, dm, settings, todo: list, out: Path) -> None:
 
 
 def _setup(args, settings, sandbox: Path) -> tuple:
-    """准备 `core.DATA` / `DataManager` / `AIService`（真实模式 vs 沙箱）。"""
+    """只在隔离沙箱准备 `core.DATA` / `DataManager` / `AIService`。"""
+    import scripts.actions as actions
     import scripts.actions_core as core
-    from scripts.actions import run_in_process
 
-    if args.real:
-        core.DATA = DATA_DIR
-        dm = DataManager(DATA_DIR)
+    if args.real or args.clear:
         _prepare_real(args)
-    else:
-        core.DATA = sandbox
-        dm = DataManager(sandbox)
-        run_in_process(f'set_locations --values "{SEED_LOCATIONS}"')
+    core.DATA = actions.DATA = sandbox
+    dm = DataManager(sandbox)
+    receipt = actions.run_in_process(f'set_locations --values "{SEED_LOCATIONS}"')
+    if not receipt.startswith("OK set_locations |"):
+        raise RuntimeError("sandbox initialization failed")
     return dm, AIService(settings, dm)
+
+
+def _select_cases(args, parser) -> list:
+    """准备配置和沙箱之前拒绝非法编号，避免空跑或部分选择。"""
+    known = {case[0] for case in CASES}
+    if args.start not in known or not args.only <= known:
+        parser.error("case numbers must exist in CASES")
+    return [case for case in CASES
+            if (case[0] in args.only if args.only else case[0] >= args.start)]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--from", dest="start", type=int, default=1, help="从第 N 条开始")
-    parser.add_argument("--only", default="",
+    parser.add_argument("--only", default=set(),
+                        type=lambda value: {int(number) for number in value.split(",")},
                         help="只跑第 N 条（可逗号分隔多个，如 2,3,5）")
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="报告路径")
     parser.add_argument("--tag", default="",
                         help="报告文件名后缀（**别在命令行写中文**，会被编码吃掉）")
     parser.add_argument("--real", action="store_true",
-                        help="⚠ 直接写**真实 data/**（先自动备份；AI 命令真的落库）")
+                        help="已禁用；评估只允许隔离沙箱")
     parser.add_argument("--clear", action="store_true",
-                        help="跑之前清空 inventory 的 items（配合 --real 用；位置清单保留）")
+                        help="已禁用；评估不会清空真实数据")
     parser.add_argument("--endpoint", default="",
                         help="临时改用别的 OpenAI 兼容端点（只改内存）")
     parser.add_argument("--model-override", default="", help="临时覆盖模型名")
     parser.add_argument("--key-file", default="", help="从文件读 key（不进命令行/日志）")
     args = parser.parse_args()
+    if args.real or args.clear:
+        parser.error("probe requires an isolated sandbox; --real/--clear are disabled")
+    todo = _select_cases(args, parser)
 
     settings = SettingsManager(DATA_DIR / "settings.ini")
     settings.load()
     if args.endpoint:
         _override_endpoint(settings, args)
-    sandbox = Path(tempfile.mkdtemp(prefix="ai_alpha_"))
-    dm, svc = _setup(args, settings, sandbox)
+    import scripts.actions as actions
+    import scripts.actions_core as core
 
-    only = {int(x) for x in str(args.only).split(",") if x.strip()}
-    out = _resolve_out(args)
-    if args.start == 1 and not only:
-        _write_header(out, settings, dm)
-
-    todo = [c for c in CASES if (c[0] in only if only else c[0] >= args.start)]
-    _run_all(svc, dm, settings, todo, out)
+    with tempfile.TemporaryDirectory(prefix="ai_alpha_") as directory:
+        previous_core, previous_actions = core.DATA, actions.DATA
+        try:
+            sandbox = Path(directory)
+            core.DATA = actions.DATA = sandbox
+            dm, svc = _setup(args, settings, sandbox)
+            out = _resolve_out(args)
+            if args.start == 1 and not args.only:
+                _write_header(out, settings, dm)
+            _run_all(svc, dm, settings, todo, out)
+        finally:
+            core.DATA, actions.DATA = previous_core, previous_actions
 
     print(f"\n报告：{out}")
 

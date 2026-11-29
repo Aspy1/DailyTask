@@ -1,6 +1,7 @@
 """API 测试窗口 - 用于验证外部 API 调用"""
 
 from datetime import datetime
+from math import isfinite, nan
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -16,6 +17,9 @@ from src.ui.styles.theme import LAYOUT, SIZE_BODY, SIZE_BODY_S, SIZE_CAPTION, fo
 from src.ui.widgets.dialog_shell import action_row, form_row
 from src.ui.widgets.rounded_button import RoundedButton
 from src.ui.widgets.rounded_input import RoundedLineEdit
+
+_LATITUDE_MAX = 90
+_LONGITUDE_MAX = 180
 
 
 class ApiTestDialog(QDialog):
@@ -138,6 +142,9 @@ class ApiTestDialog(QDialog):
         try:
             lat = float(self._lat_input.text().strip())
             lon = float(self._lon_input.text().strip())
+            if not (-_LATITUDE_MAX <= lat <= _LATITUDE_MAX
+                    and -_LONGITUDE_MAX <= lon <= _LONGITUDE_MAX):
+                raise ValueError("Coordinates out of range")
         except ValueError:
             self._result_text.append(tr("dialog.api_test.msg_invalid_coords"))
             return
@@ -174,9 +181,14 @@ class ApiTestDialog(QDialog):
             self._result_text.append(
                 tr("dialog.api_test.result_balance_error", error=result['error']))
         else:
+            raw_total = result.get("total_balance")
+            try:
+                total = float(raw_total) if not isinstance(raw_total, bool) else nan
+            except (TypeError, ValueError, OverflowError):
+                total = nan
             self._result_text.append(tr(
                 "dialog.api_test.result_balance_success",
-                total=f"{result.get('total_balance', 0):.4f}",
+                total=f"{total:.4f}" if isfinite(total) else tr("dialog.api_test.value_unknown"),
                 currency=result.get('currency', 'CNY'),
                 available=(tr("dialog.api_test.value_yes") if result.get('is_available')
                            else tr("dialog.api_test.value_no")),

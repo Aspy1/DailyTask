@@ -7,6 +7,8 @@ from tempfile import NamedTemporaryFile
 
 logger = logging.getLogger(__name__)
 
+MAX_PREFERENCE_BYTES = 16
+
 
 def _path(data_dir: Path) -> Path:
     return data_dir / "backup" / "reminder-preference"
@@ -29,7 +31,12 @@ def publish_reminder_preference(data_dir: Path, enabled: bool) -> None:
 
 
 def reminders_enabled(data_dir: Path) -> bool:
+    """Read bounded on/off tokens; missing files retain the legacy default."""
     try:
-        return _path(data_dir).read_bytes() != b"off"
+        with _path(data_dir).open("rb") as handle:
+            value = handle.read(MAX_PREFERENCE_BYTES + 1)
     except FileNotFoundError:
         return True
+    except OSError:
+        return False
+    return len(value) <= MAX_PREFERENCE_BYTES and value.strip().lower() == b"on"

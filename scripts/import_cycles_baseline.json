@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "reviewed_head": "593131bd7112aa3f9c7339e569eda799ca36eeda",
+  "reviewed_head": "593131b",
   "scope": "Current worktree src static imports; includes local and TYPE_CHECKING imports",
   "edges": [
     ["src.app", "src.ui.main_window"],

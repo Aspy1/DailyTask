@@ -50,9 +50,19 @@ CLICKED: list[str] = []
 
 
 def _label(widget: QAbstractButton) -> str:
-    name = widget.objectName() or "-"
-    text = (widget.text() or "").replace("\n", " ")[:24]
-    return f"{type(widget).__name__}({name}:{text})"
+    identity = f"{type(widget).__name__}@{id(widget):x}"
+    try:
+        path = []
+        current = widget
+        while current is not None:
+            parent = current.parent()
+            index = parent.children().index(current) if parent is not None else 0
+            path.append(f"{type(current).__name__}({current.objectName() or '-'}:{index})")
+            current = parent
+        text = (widget.text() or "").replace("\n", " ")[:24]
+    except Exception as exc:  # noqa: BLE001 - diagnostics must survive an invalid Qt wrapper
+        return f"{identity}(unavailable:{type(exc).__name__})"
+    return f"{'/'.join(reversed(path))}:{text} [{identity}]"
 
 
 def _click(widget: QAbstractButton, context: str) -> None:
@@ -65,18 +75,19 @@ def _click(widget: QAbstractButton, context: str) -> None:
             return
     except Exception:  # noqa: BLE001
         return
-    CLICKED.append(f"{context} :: {_label(widget)}")
+    label = _label(widget)
+    CLICKED.append(f"{context} :: {label}")
     buf = io.StringIO()
     try:
         with contextlib.redirect_stderr(buf):
             widget.click()
         sys.stdout.flush()
     except Exception as exc:  # noqa: BLE001 - 冒烟要把异常收集起来而不是中断
-        ERRORS.append({"context": context, "widget": _label(widget),
+        ERRORS.append({"context": context, "widget": label,
                        "error": "".join(traceback.format_exception(exc))})
     ERRORS_TEXT = buf.getvalue()
     if "Traceback (most recent call last)" in ERRORS_TEXT:
-        ERRORS.append({"context": context, "widget": _label(widget),
+        ERRORS.append({"context": context, "widget": label,
                        "error": ERRORS_TEXT[-2000:]})
 
 

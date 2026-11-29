@@ -10,7 +10,11 @@
 本模块**纯函数**：给定记录 + 用户设的值 → 一张汇总表。
 """
 
+import logging
 from datetime import date
+from math import isfinite
+
+logger = logging.getLogger(__name__)
 
 BASIS_MONTHS = 3
 
@@ -22,9 +26,9 @@ def monthly_totals(records: list) -> dict[str, float]:
         month = str(record.get("date") or "")[:7]
         if len(month) != 7:
             continue
-        try:
-            amount = float(record.get("amount") or 0)
-        except (TypeError, ValueError):
+        amount = _finite_number(record.get("amount"))
+        if amount is None:
+            logger.warning("Skipping expense record with invalid amount")
             continue
         out[month] = out.get(month, 0.0) + amount
     return {month: round(total, 2) for month, total in out.items()}
@@ -77,8 +81,23 @@ def summary(records: list, finance: dict | None = None,
     }
 
 
-def _number(value) -> float:
+def _finite_number(value) -> float | None:
+    """非法值返回 None，使调用方能区分无效金额与显式零。"""
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value or 0)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
+
+
+def _number(value) -> float:
+    """缺省显示为零；非法值有诊断再回退，维持现有数值展示接口。"""
+    if value is None:
         return 0.0
+    number = _finite_number(value)
+    if number is None:
+        logger.warning("Invalid finance value; using display default 0")
+        return 0.0
+    return number

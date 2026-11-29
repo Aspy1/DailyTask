@@ -82,6 +82,21 @@ def _drop_stale_cards(old_cards: dict, new_cards: dict) -> None:
             _drop_card(card)
 
 
+def _save_habit_edit(model, hid: str, data: dict) -> bool:
+    """Recheck the target and restore its state if saving is refused."""
+    habit = next((h for h in model.habits if h["id"] == hid), None)
+    if habit is None:
+        return False
+    before = habit.copy()
+    if not model.update_habit(hid, data):
+        return False
+    if model.save():
+        return True
+    habit.clear()
+    habit.update(before)
+    return False
+
+
 class _HabitCard(Card):
     """Warm-paper card."""
     toggled = Signal(str)
@@ -186,8 +201,10 @@ class _HabitCard(Card):
         """「每周一二三」形式的标签文本。"""
         # 脏数据（None / "2" / 9）会让 `dn[d - 1]` 抛 IndexError/TypeError，
         # 而这条路径在刷新列表时执行 → 整个习惯页白屏（2026-11-25 复盘 283）。
-        raw = sched.get("days") or []
-        days = sorted({d for d in raw if isinstance(d, int) and 1 <= d <= 7})
+        raw = sched.get("days")
+        if not isinstance(raw, (list, tuple, set)):
+            raw = []
+        days = sorted({d for d in raw if type(d) is int and 1 <= d <= 7})
         dn = [
             tr("panel.habit.day_mon"), tr("panel.habit.day_tue"),
             tr("panel.habit.day_wed"), tr("panel.habit.day_thu"),
@@ -426,9 +443,20 @@ class HabitPanel(QWidget):
     def _postpone_habit(self, hid: str) -> None:
         """Postpone habit to tomorrow."""
         from datetime import date, timedelta
+        model = self._dm.habits
+        habit = next((h for h in model.habits if h["id"] == hid), None)
+        if habit is None:
+            return
+        before = habit.copy()
         tomorrow = (date.today() + timedelta(days=1)).isoformat()
-        self._dm.habits.postpone(hid, tomorrow)
-        self._dm.habits.save()
+        if not model.postpone(hid, tomorrow):
+            return
+        if not model.save():
+            habit.clear()
+            habit.update(before)
+            QMessageBox.warning(self, tr("common.save_failed_title"),
+                                tr("common.msg_save_failed"))
+            return
         self._dm.data_changed.emit("habit")
         self._refresh()
 
@@ -480,9 +508,11 @@ class HabitPanel(QWidget):
         if not habit:
             return
         dialog = HabitDialog(self._dm, habit, parent=self)
-        if dialog.exec():
-            data = dialog.result_data
-            self._dm.habits.update_habit(hid, data)
-            self._dm.habits.save()
+        while dialog.exec():
+            if not _save_habit_edit(self._dm.habits, hid, dialog.result_data):
+                QMessageBox.warning(self, tr("common.save_failed_title"),
+                                    tr("common.msg_save_failed"))
+                continue
             self._dm.data_changed.emit("habit")
             self._refresh()
+            return

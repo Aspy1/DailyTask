@@ -26,7 +26,10 @@ def visible(category: str, kind: str, plan: dict | None = None) -> bool:
     """当前筛选下这条该不该显示。`kind` ∈ `course` / `habit` / `plan`。
 
     课程算**学习**、习惯算**生活**、计划按 `plan_category()`（规则默认，用户可改）。
+    `category` 仅接受 all/study/life；未知分类或类型稳定返回 False。
     """
+    if category not in (ALL, STUDY, LIFE) or kind not in ("course", "habit", "plan"):
+        return False
     if category == ALL:
         return True
     if kind == "course":

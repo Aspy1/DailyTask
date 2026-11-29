@@ -113,16 +113,14 @@ class RoundedButton(QPushButton):
 
     def _absorb_qss(self) -> None:
         """把 QSS 里的背景/描边/圆角搬到自己身上（**每次样式变化都要重做**）。"""
-        if self._absorbed:
+        if self._absorbed or self._absorbing:
             return
         qss = self._original_qss or self.styleSheet()
         if not qss:
             # ⚠ 首次 paint 可能发生在调用方 setStyleSheet 之前：
             # 这里**不能**锁死，否则之后永远不再吸收，QSS 底色会与自绘叠加（实测色偏深）
             return
-        self._absorbed = True
         colors, border, radius = _extract(qss)
-        self._bg, self._border, self._radius = colors, border, radius
         cleaned = re.sub(_DECL, "", qss)
         # 基底规则补上透明底（否则 QSS 仍会画方形底）
         cleaned = re.sub(r"(QPushButton\s*\{)", r"\1 background: transparent; border: none;",
@@ -130,7 +128,10 @@ class RoundedButton(QPushButton):
         self._absorbing = True          # 别把自己的这次 setStyleSheet 当成"外部换样式"
         try:
             self.setStyleSheet(cleaned)
+            # 写回成功后再提交绘制状态和缓存；失败时保留旧状态，下一轮重试。
+            self._bg, self._border, self._radius = colors, border, radius
             self._applied_qss = cleaned
+            self._absorbed = True
         finally:
             self._absorbing = False
 

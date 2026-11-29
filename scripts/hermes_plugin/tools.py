@@ -207,6 +207,18 @@ def _failure(action: str, code: str, message: str, *, uncertain: bool = False) -
                        "uncertain": uncertain, "retry_safe": not uncertain}, ensure_ascii=False)
 
 
+def _invalid_receipt_fields(action: str, payload: dict) -> bool:
+    """Check receipt content and optional outcome flags after ok/action validation."""
+    if any(type(payload[key]) is not bool for key in ("uncertain", "retry_safe")
+           if key in payload):
+        return True
+    if payload.get("uncertain") and (payload["ok"], payload.get("retry_safe")) != (False, False):
+        return True
+    if payload["ok"]:
+        return action == "context" and not isinstance(payload.get("data"), dict)
+    return not isinstance(payload.get("message"), str) or not payload["message"].strip()
+
+
 def _prompt_section(session: Mapping[str, object]) -> str:
     return _WEIXIN_INSTRUCTIONS if session.get("platform") == "weixin" else ""
 
@@ -306,6 +318,10 @@ class BridgeClient:
             return _failure(action, "verification_missing",
                             "The mutation outcome is unknown because verification is missing. Query context first.",
                             uncertain=True)
+        if _invalid_receipt_fields(action, payload):
+            return _failure(action, "bridge_output_invalid",
+                            "Bridge receipt has invalid fields or inconsistent outcome flags.",
+                            uncertain=action != "context")
         return json.dumps(payload, ensure_ascii=False)
 
 

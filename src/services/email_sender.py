@@ -40,8 +40,11 @@ def send_email_sync(config: EmailConfig, subject: str, body: str) -> None:
     msg["Subject"] = subject
     msg["From"] = config.user
     msg["To"] = recipient
-    with smtplib.SMTP(config.host, config.port, timeout=config.timeout) as s:
-        s.starttls()
+    implicit_tls = config.port == smtplib.SMTP_SSL_PORT
+    smtp = smtplib.SMTP_SSL if implicit_tls else smtplib.SMTP
+    with smtp(config.host, config.port, timeout=config.timeout) as s:
+        if not implicit_tls:
+            s.starttls()
         s.login(config.user, config.password)
         s.send_message(msg)
 

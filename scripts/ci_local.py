@@ -31,6 +31,7 @@ def _steps(with_audit: bool = True, commit_msg_file: str | None = None) -> list[
         ("UI 令牌门禁", [PY, "scripts/check_ui_tokens.py", "--strict", "--check-px"]),
         ("工程规范门禁", [PY, "scripts/check_quality.py", "--strict"]),
         ("文档引用一致", [PY, "scripts/check_docs_refs.py", "--strict"]),
+        ("文案风格", [PY, "scripts/check_text_style.py", "--strict"]),
         ("治理规则覆盖", [PY, "scripts/governance_report.py", "--strict"]),
         ("测试卫生", [PY, "scripts/check_test_hygiene.py", "--strict"]),
         ("碰了就修", [PY, "scripts/check_touch_it_fix.py", "--strict"]),

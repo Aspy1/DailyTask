@@ -215,13 +215,13 @@ class MatrixTests(IsolatedTests):
 
 
 class RepositoryTests(unittest.TestCase):
-    def test_registry_has_exact_52_rule_universe_and_15_model_rules(self) -> None:
+    def test_registry_has_exact_53_rule_universe_and_15_model_rules(self) -> None:
         entries = registry.load_rules(registry.REGISTRY)
         expected = {f"{prefix}-{number:02d}" for prefix, count in
-                    (("S", 6), ("T", 8), ("C", 12), ("X", 10), ("D", 5), ("E", 6), ("P", 5))
+                    (("S", 6), ("T", 8), ("C", 12), ("X", 10), ("D", 5), ("E", 6), ("P", 5), ("H", 1))
                     for number in range(1, count + 1)}
         self.assertEqual({entry["id"] for entry in entries}, expected)
-        self.assertEqual(len(entries), 52)
+        self.assertEqual(len(entries), 53)
         self.assertEqual(sum(entry["mode"] == "model" for entry in entries), 15)
         self.assertEqual(registry.validate_rules(entries), [])
 
@@ -247,7 +247,7 @@ class RepositoryTests(unittest.TestCase):
     def test_consistency_cli_succeeds_for_real_registry(self) -> None:
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(registry.main([]), 0)
-        self.assertIn("52", output.getvalue())
+        self.assertIn("53", output.getvalue())
 
 
 class CommandTests(IsolatedTests):

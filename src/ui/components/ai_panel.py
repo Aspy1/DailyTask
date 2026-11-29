@@ -91,6 +91,7 @@ class _ChatInput(QTextEdit):
 class AIPanel(QWidget):
     message_sent = Signal(str)
     undo_requested = Signal()          # 用户点了「撤销 AI 写入」（只回滚 AI 的写入，不给模型）
+    _online = False
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -237,6 +238,8 @@ class AIPanel(QWidget):
         self._on_response_done()
 
     def set_status(self, online: bool, thinking: bool = False) -> None:
+        if not thinking:
+            self._online = online
         c = get_colors()
         if thinking:
             self._status_indicator.setStyleSheet(f"color: {c['yellow']}; font-size: {SIZE_BODY}px; border: none;")
@@ -260,6 +263,7 @@ class AIPanel(QWidget):
         self._input.setEnabled(True)
         self._send_btn.setText(tr("ai.send"))
         self._input.setFocus()
+        self.set_status(self._online)
 
     # ── 撤销入口（H3：只回滚 AI 的写入，模型看不到这个能力）────────
     def set_undo_available(self, available: bool) -> None:

@@ -26,6 +26,8 @@ SINGLE_INSTANCE_KEY = (
 # 就会拆错（`ERRORS #045` 那类问题的近亲）。
 CONNECT_TIMEOUT_MS = 300
 REPLY_TIMEOUT_MS = 5000
+# Bound JSON parsing to 1 Mi characters; parser depth/integer-limit errors reject the frame.
+MAX_FRAME_CHARS = 1024 * 1024
 
 CHANNEL_DELEGATE = "delegate"
 CHANNEL_DIRECT = "direct"
@@ -56,12 +58,14 @@ def encode_request(argv: list[str]) -> bytes:
 
 def decode_request(line: str) -> list[str] | None:
     """解析请求行；不是合法请求返回 None（服务端据此回错误而不是崩）。"""
+    if len(line) > MAX_FRAME_CHARS:
+        return None
     try:
         payload = json.loads(line)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     argv = payload.get("argv") if isinstance(payload, dict) else None
-    return [str(a) for a in argv] if isinstance(argv, list) else None
+    return argv if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv) else None
 
 
 def encode_reply(ok: bool, out: str) -> bytes:
@@ -73,9 +77,11 @@ def decode_reply(line: str) -> tuple[bool, str] | None:
 
     ⚠ 调用方拿到 None 时必须**拒绝**，不能把原文当结果交出去（审查 2026-10-17 #7）。
     """
+    if len(line) > MAX_FRAME_CHARS:
+        return None
     try:
         payload = json.loads(line)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None

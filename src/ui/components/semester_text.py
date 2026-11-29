@@ -22,7 +22,10 @@ def semester_state_text(status: dict) -> str:
     """状态 → 一句文案。"""
     state = status.get("state", STATE_NONE)
     if state == STATE_ACTIVE:
-        return tr("semester.state.active", week=status.get("week") or 1,
+        week = status.get("week")
+        if not isinstance(week, int) or isinstance(week, bool) or week <= 0:
+            week = "?"
+        return tr("semester.state.active", week=week,
                   total=status.get("total_weeks") or "?")
     return {
         STATE_NONE: tr("semester.state.none"),
@@ -30,7 +33,7 @@ def semester_state_text(status: dict) -> str:
         STATE_NOT_STARTED: tr("semester.state.not_started"),
         STATE_EXAM: tr("semester.state.exam"),
         STATE_EXPIRED: tr("semester.state.expired"),
-    }.get(state, tr("semester.state.none"))
+    }.get(state, tr("semester.state.invalid"))
 
 
 def issue_text(code: str) -> str:

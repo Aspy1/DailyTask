@@ -41,6 +41,8 @@ def judge(improvement_pct: float, min_improvement_pct: float) -> bool:
 def decide(rows: list[dict]) -> dict:
     """拿 `perf_sqlite_bench.py` 的结果套预算 → 逐项判定 + 总决策。"""
     measured = {row["label"].split("·")[0]: row for row in rows}
+    if len(measured) != len(rows):
+        raise ValueError("Duplicate metric operation keys")
     results = []
     for label, key, allowed, note in BUDGETS:
         row = measured.get(key)

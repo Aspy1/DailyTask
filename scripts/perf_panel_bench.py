@@ -87,27 +87,45 @@ def measure_first_task_switch(lazy: bool, repeat: int, tier: int = 200) -> bench
     return bench.measure(once, label=label, repeat=repeat, warmup=2)
 
 
+def _switch_ready(ws: object, key: str) -> None:
+    """End at synchronous refresh and stack activation, before animation/rendering."""
+    try:
+        index = ws._panel_map[key]
+        ws.switch_to(key)
+        if ws._stack.currentIndex() != index:
+            raise RuntimeError(f"{key}: target page is not active")
+        if key in ws._slots:
+            raise RuntimeError(f"{key}: target panel is not constructed")
+    except Exception as error:
+        print(f"Panel {key} navigation/readiness failed: {error}", file=sys.stderr)
+        raise
+
+
 def measure_repeat_switch(lazy: bool, repeat: int, tier: int = 200) -> bench.Sample:
-    """已打开过作业页后的**重复**切页（不该有构造成本）。"""
+    """作业页预热后，从日程热切回；回到日程的准备不计时。"""
     prepared = _prepare(tier)
     ws = _build_workspace(lazy, prepared)
-    ws.switch_to("tasks")
-    label = "重复切作业·全构造" if not lazy else "重复切作业·延迟模式"
-    return bench.measure(lambda: ws.switch_to("tasks"), label=label,
-                         repeat=repeat, warmup=3)
+    _switch_ready(ws, "tasks")
+    label = "热切回作业·全构造" if not lazy else "热切回作业·延迟模式"
+    return bench.measure(lambda: _switch_ready(ws, "tasks"), label=label,
+                         repeat=repeat, warmup=3,
+                         before_each=lambda: _switch_ready(ws, "schedule"))
 
 
 def measure_all_panels(lazy: bool, repeat: int, tier: int = 200) -> bench.Sample:
-    """把 10 个导航项全切一遍（用户真的逐页浏览）。"""
+    """从工作区构造开始，到全部导航项同步刷新且激活；不含动画/渲染。"""
     keys = ("schedule", "tasks", "exams", "daily", "routines",
             "study", "expenses", "inventory", "meals", "settings")
-    label = "全页切换·全构造" if not lazy else "全页切换·延迟模式"
+    label = "构造并全页就绪·全构造" if not lazy else "构造并全页就绪·延迟模式"
     prepared = _prepare(tier)
 
     def once() -> None:
         ws = _build_workspace(lazy, prepared)
+        if set(keys) != set(ws._panel_map):
+            print("Navigation coverage differs from workspace keys", file=sys.stderr)
+            raise ValueError("Navigation coverage differs from workspace keys")
         for key in keys:
-            ws.switch_to(key)
+            _switch_ready(ws, key)
 
     return bench.measure(once, label=label, repeat=repeat, warmup=2)
 
@@ -118,6 +136,12 @@ SCENARIOS = (
     (measure_repeat_switch, 100),
     (measure_all_panels, 50),
 )
+
+
+def _valid_samples(base: bench.Sample, cand: bench.Sample, repeat: int) -> bool:
+    """Only complete, failure-free pairs may publish an improvement."""
+    return (repeat > 0 and base.failures == cand.failures == 0
+            and base.n == cand.n == repeat)
 
 
 def run(json_out: Path | None = None, tiers: tuple[int, ...] = (200,)) -> dict:
@@ -143,10 +167,15 @@ def run(json_out: Path | None = None, tiers: tuple[int, ...] = (200,)) -> dict:
         for fn, repeat in SCENARIOS:
             base = fn(False, repeat, tier)
             cand = fn(True, repeat, tier)
+            samples[f"{tier}/{base.label}·全构造"] = base
+            samples[f"{tier}/{base.label}·首屏延迟"] = cand
+            if not _valid_samples(base, cand, repeat):
+                print(f"  {base.label}: invalid samples; expected {repeat}, "
+                      f"baseline n={base.n} failures={base.failures}, "
+                      f"candidate n={cand.n} failures={cand.failures}; comparison skipped")
+                continue
             row = bench.compare(base, cand)
             rows.append(row)
-            samples[f"{tier}/{row['label']}·全构造"] = base
-            samples[f"{tier}/{row['label']}·首屏延迟"] = cand
             print(f"\n  {row['label']}")
             print(f"    基线 中位 {base.median:8.2f} ms  P95 {base.p95:8.2f} ms  "
                   f"最大 {base.worst:8.2f} ms  失败 {base.failures}")
@@ -172,8 +201,9 @@ def main() -> int:
     ap.add_argument("--full", action="store_true", help="加 10k / 50k 档（手册 §1.2）")
     args = ap.parse_args()
     tiers = bench.DATA_TIERS if args.full else (200,)
-    run(args.json, tiers)
-    return 0
+    payload = run(args.json, tiers)
+    return 0 if all(len(payload["tiers"][str(tier)]) == len(SCENARIOS)
+                    for tier in tiers) else 1
 
 
 if __name__ == "__main__":

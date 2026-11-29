@@ -11,6 +11,7 @@
 
 import logging
 from datetime import datetime
+from math import isfinite
 from typing import Any
 
 import requests
@@ -36,15 +37,19 @@ def fetch_balance(api_key: str, timeout: int = 5) -> dict[str, Any]:
         status = resp.status_code
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("balance_infos", []), list):
+            raise ValueError("Invalid DeepSeek balance response")
+        infos = data.get("balance_infos", [])
+        total = sum(float(i.get("total_balance", 0)) for i in infos)
+        if not isfinite(total):
+            raise ValueError("Non-finite DeepSeek balance")
     except requests.HTTPError:
         logger.warning("DeepSeek 余额返回 HTTP %s", status)
         return {"error": f"HTTP {status}", "error_kind": "http"}
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
         logger.debug("DeepSeek 余额查询失败", exc_info=True)
         return {"error": str(e), "error_kind": "network"}
 
-    infos = data.get("balance_infos", [])
-    total = sum(float(i.get("total_balance", 0)) for i in infos)
     return {
         "total_balance": total,
         "currency": "CNY",

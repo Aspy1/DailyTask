@@ -14,6 +14,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime
+from math import isfinite
 from pathlib import Path
 
 from src.services.weather_store import read_json_safe
@@ -43,21 +44,32 @@ def is_rain(code: int) -> bool:
     return any(lo <= code <= hi for lo, hi in RAIN_RANGES)
 
 
+def _weather_number(value: object) -> float | None:
+    """天气数值统一归一；布尔、不可解析及非有限值按未知处理。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
+
+
 def weather_hints(now: dict | None, forecast: list | None = None) -> list[Hint]:
     """从天气推"带伞 / 加衣 / 防暑"这类提示。**纯函数**（好测、不碰界面）。
 
     `now` 是当天天气（`{"weathercode": 61, "temp": 12}` 这种），`forecast` 可省。
     """
-    if not now:
+    if not isinstance(now, dict):
         return []
     out: list[Hint] = []
-    code = int(now.get("weathercode") or 0)
-    temp = now.get("temp")
+    code = _weather_number(now.get("weathercode"))
+    temp = _weather_number(now.get("temp"))
     # ⚠ 不要在这里放 emoji：Windows 的 QSS 字体回退不稳定，☔/🧺 会显示成方框
     # （2026-11-01 截图实测）。提示文案本身已经说清楚了。
-    if is_rain(code):
+    if code is not None and code.is_integer() and is_rain(int(code)):
         out.append(Hint("weather.rain", "今天有雨，记得带伞", "warn"))
-    if isinstance(temp, (int, float)):
+    if temp is not None:
         if temp >= HOT_C:
             out.append(Hint("weather.hot", f"今天 {temp:.0f}°C，注意防暑", "warn"))
         elif temp < COLD_C:
@@ -114,9 +126,11 @@ def load_weather(data_dir: Path) -> tuple[dict, list]:
     """读天气派生缓存（`weather_cache.json`）→ `(当天, 预报列表)`。
 
     读不到就返回空 —— 提示少一条，不影响别的功能 ✓。
+    本层只读快照并归一类型；刷新时效由 WeatherService 管理，保留无时间戳旧缓存兼容。
     """
     cache = read_json_safe(Path(data_dir) / "weather_cache.json")
-    return cache.get("now") or {}, cache.get("forecast") or []
+    now, forecast = cache.get("now"), cache.get("forecast")
+    return now if isinstance(now, dict) else {}, forecast if isinstance(forecast, list) else []
 
 
 def budget_hints(data_dir: Path, items: list, records: list | None = None,
@@ -192,9 +206,11 @@ def _courses_today(data_dir: Path, today: date) -> list:
     于是"今天有课"永远为假，只有"今天有安排"才会提醒出门（2026-10-19 审查 R7）。
     现在交给 `CourseModel.get_courses_for_date()`，**不再自己写一套简化日历** ✓。
 
-    读不到（学期缺失 / 未开学 / 文件损坏）→ 返回空列表：**少一条提示，不影响别的功能** ✓。
+    读不到（学期缺失 / 未开学 / 文件损坏）→ 返回空列表；已知读取错误记 warning，
+    实现错误继续抛出，避免被误当作今天没课。
     """
     from src.models import semester_paths
+    from src.models.base import DataCorrupted, Unreadable
     from src.models.course import CourseModel
     from src.models.semester_registry import SemesterRegistry
 
@@ -202,6 +218,6 @@ def _courses_today(data_dir: Path, today: date) -> list:
         registry = SemesterRegistry(semester_paths.registry_path(Path(data_dir)))
         model = CourseModel(semester_paths.resolve(Path(data_dir), "courses.json"), registry)
         return model.get_courses_for_date(today)
-    except Exception:
-        logger.debug("hints 读今日课程失败", exc_info=True)
+    except (OSError, DataCorrupted, Unreadable):
+        logger.warning("hints 读今日课程失败", exc_info=True)
         return []

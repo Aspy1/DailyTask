@@ -85,6 +85,33 @@ def slot_layout_index(slot_cards: dict, period: int) -> int:
     return sum(1 for p in slot_cards if p < period)
 
 
+def _stage_day_cards(view, target: date, force: bool, colors: dict) -> tuple[int, dict]:
+    """Build replacements before changing the visible day; discard them on failure."""
+    courses = view._dm.courses.get_courses_for_date(target)
+    plans = view._dm.daily_logs.get_plans(target.isoformat())
+    current_slot = view._current_slot()
+    period_count = view._dm.courses.get_period_count()
+    slot_data = view._build_slot_data(courses, plans, view._dm.habits.habits)
+    ddl_by_slot = view._build_ddl_by_slot(target, period_count)
+    staged = {}
+    try:
+        for period in range(1, period_count + 1):
+            items = slot_data.get(period, [])
+            ddls = ddl_by_slot.get(period, [])
+            is_current = (period == current_slot and view._day_offset == 0)
+            new_hash = slot_content_hash(items, ddls, is_current)
+            if not force and period in view._slot_cards and view._slot_hashes.get(period) == new_hash:
+                continue
+            staged[period] = (
+                view._create_slot_card(period, items, ddls, plans, is_current, colors), new_hash,
+            )
+    except Exception:
+        for slot_card, _ in staged.values():
+            slot_card.deleteLater()
+        raise
+    return period_count, staged
+
+
 def secondary_button(text: str, c: dict, slot=None) -> "RoundedButton":
     """次级按钮（刷新 / 上一天 / 今天 / 下一天）：统一的次级配色与圆角。
 
@@ -492,32 +519,16 @@ class ScheduleView(QWidget):
         target_str = target.isoformat()
         day_names = [tr("day.monday"), tr("day.tuesday"), tr("day.wednesday"), tr("day.thursday"),
                      tr("day.friday"), tr("day.saturday"), tr("day.sunday")]
+        period_count, staged = _stage_day_cards(self, target, force, c)
         self._date_label.setText(f"{target_str} {day_names[target.weekday()]}")
 
-        courses = self._dm.courses.get_courses_for_date(target)
-        plans = self._dm.daily_logs.get_plans(target_str)
-        current_slot = self._current_slot()
-        period_count = self._dm.courses.get_period_count()
-
-        slot_data = self._build_slot_data(courses, plans, self._dm.habits.habits)
-        ddl_by_slot = self._build_ddl_by_slot(target, period_count)
-
-        for period in range(1, period_count + 1):
-            items = slot_data.get(period, [])
-            ddls = ddl_by_slot.get(period, [])
-            is_current = (period == current_slot and self._day_offset == 0)
-            new_hash = slot_content_hash(items, ddls, is_current)
-
-            if not force and period in self._slot_cards and self._slot_hashes.get(period) == new_hash:
-                continue  # 未变，跳过重建
-
+        for period, (card_widget, new_hash) in staged.items():
             if period in self._slot_cards:
                 self._content_layout.removeWidget(self._slot_cards[period])
                 self._slot_cards[period].deleteLater()
 
-            card = self._create_slot_card(period, items, ddls, plans, is_current, c)
-            self._content_layout.insertWidget(slot_layout_index(self._slot_cards, period), card)
-            self._slot_cards[period] = card
+            self._content_layout.insertWidget(slot_layout_index(self._slot_cards, period), card_widget)
+            self._slot_cards[period] = card_widget
             self._slot_hashes[period] = new_hash
 
         # 清理已消失的时段（如 period_count 变小）

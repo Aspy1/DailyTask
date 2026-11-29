@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,11 +57,18 @@ def _color_table(data: dict) -> str:
     return "\n".join(lines)
 
 
+def _ordered_names(values: dict, order: list[str], section: str) -> list[str]:
+    missing = set(order).difference(values)
+    if missing:
+        raise SystemExit(f"{section}: missing required tokens: {', '.join(sorted(missing))}")
+    return order + sorted(set(values).difference(order))
+
+
 def _size_table(data: dict) -> str:
     sizes = data["sizes"]
     notes = data.get("size_notes", {})
     lines = ["| Token | px | 用途 | 字重 | 行高 |", "|---|---|---|---|---|"]
-    for name in SIZE_ORDER:
+    for name in _ordered_names(sizes, SIZE_ORDER, "sizes"):
         meta = notes.get(name, {})
         lines.append(
             f"| `{name}` | {sizes[name]} | {meta.get('use', '')} "
@@ -72,7 +81,7 @@ def _spacing_table(data: dict) -> str:
     spacing = data["spacing"]
     notes = data.get("spacing_notes", {})
     lines = ["| Token | px | 用途 |", "|---|---|---|"]
-    for name in SPACING_ORDER:
+    for name in _ordered_names(spacing, SPACING_ORDER, "spacing"):
         lines.append(f"| `{name}` | {spacing[name]} | {notes.get(name, {}).get('use', '')} |")
     return "\n".join(lines)
 
@@ -109,36 +118,59 @@ def _surface_table(data: dict) -> str:
     """
     surfaces = data["surfaces"]
     notes = data.get("surface_notes", {})
-    light, dark = data["colors"]["light"], data["colors"]["dark"]
+    light, dark = data["colors"].get("light", {}), data["colors"].get("dark", {})
     lines = ["| 角色 | 颜色令牌 | 浅色 | 暗色 | 用途 |", "|---|---|---|---|---|"]
     for role, token in surfaces.items():
-        lines.append(f"| `{role}` | `{token}` | `{light.get(token, '—')}` "
-                     f"| `{dark.get(token, '—')}` | {notes.get(role, '')} |")
+        for theme, colors in (("light", light), ("dark", dark)):
+            if token not in colors:
+                raise SystemExit(f"Surface {role}: token {token} missing from {theme}")
+        lines.append(f"| `{role}` | `{token}` | `{light[token]}` "
+                     f"| `{dark[token]}` | {notes.get(role, '')} |")
     return "\n".join(lines)
 
 
 def _replace_between(text: str, tag: str, body: str) -> str:
     begin = f"<!-- TOKENS:{tag}:BEGIN -->"
     end = f"<!-- TOKENS:{tag}:END -->"
-    if begin not in text or end not in text:
-        raise SystemExit(f"标记缺失: {tag}（请先在 design/DESIGN_TOKENS.md 插入 BEGIN/END 标记）")
+    if text.count(begin) != 1 or text.count(end) != 1:
+        raise SystemExit(f"Invalid or non-unique BEGIN/END markers: {tag}")
     i = text.index(begin) + len(begin)
     j = text.index(end)
+    if i > j:
+        raise SystemExit(f"END marker precedes BEGIN: {tag}")
     return text[:i] + "\n" + body + "\n" + text[j:]
+
+
+def _write_doc(doc: str) -> None:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=DOC_FILE.parent,
+            prefix=f".{DOC_FILE.name}.", suffix=".tmp", delete=False,
+        ) as temp:
+            temp_path = Path(temp.name)
+            temp.write(doc)
+            temp.flush()
+            os.fsync(temp.fileno())
+        temp_path.chmod(DOC_FILE.stat().st_mode)
+        temp_path.replace(DOC_FILE)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def main() -> None:
     data = json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
     doc = DOC_FILE.read_text(encoding="utf-8")
 
-    doc = _replace_between(doc, "colors", _color_table(data))
     doc = _replace_between(doc, "surfaces", _surface_table(data))
+    doc = _replace_between(doc, "colors", _color_table(data))
     doc = _replace_between(doc, "sizes", _size_table(data))
     doc = _replace_between(doc, "spacing", _spacing_table(data))
     doc = _replace_between(doc, "layout", _control_table(data))
     doc = _replace_between(doc, "motion", _motion_table(data))
 
-    DOC_FILE.write_text(doc, encoding="utf-8", newline="")
+    _write_doc(doc)
     # 文件可能被 `--out`/测试指到 ROOT 之外：写盘已经完成，这里再抛 ValueError
     # 会让 CI 误判失败（2026-11-25 复盘 1877）。
     try:

@@ -27,10 +27,12 @@ def install_exception_hooks() -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             previous(exc_type, exc, tb)
             return
-        logging.getLogger(LOGGER_NAME).error("主线程未捕获异常：%s", "".join(
-            traceback.format_exception(exc_type, exc, tb)))
-        # 保留默认行为（stderr 仍可见，便于开发时直接看到）
-        previous(exc_type, exc, tb)
+        try:
+            detail = "".join(traceback.format_exception(exc_type, exc, tb))
+            logging.getLogger(LOGGER_NAME).error("主线程未捕获异常：%s", detail)
+        finally:
+            # 保留默认行为；日志格式化或 handler 失败也必须转发原异常。
+            previous(exc_type, exc, tb)
 
     def _thread_hook(args: threading.ExceptHookArgs) -> None:
         if args.exc_type is SystemExit:

@@ -16,6 +16,7 @@
 import copy
 import logging
 from datetime import date, datetime, timedelta
+from math import isfinite
 from pathlib import Path
 
 from src.models.base import BaseJsonModel, next_id
@@ -44,6 +45,8 @@ DEFAULT_STUDY = {
 REVIEW_INTERVALS = (1, 2, 4, 7, 15, 30)
 MAX_MINUTES = 24 * 60
 DEFAULT_FULL_SCORE = 150
+MAX_TREND_DAYS = 366
+MAX_MOCK_HISTORY = 1000
 
 
 def _today(day: date | str | None) -> date:
@@ -60,6 +63,27 @@ def default_target(today: date | None = None) -> str:
     today = today or date.today()
     year = today.year if (today.month, today.day) <= (12, 25) else today.year + 1
     return date(year, 12, 25).isoformat()
+
+
+def _review_progress(mistake: dict) -> tuple[int, int]:
+    """校验旧阶段和次数，返回下一次进度；不修改条目。"""
+    stage = mistake.get("stage", 0)
+    count = mistake.get("reviewed_count", 0)
+    if type(stage) is not int or not 0 <= stage < len(REVIEW_INTERVALS):
+        raise ValueError("stage must be an integer within the review ladder")
+    if type(count) is not int or count < 0:
+        raise ValueError("reviewed_count must be a nonnegative integer")
+    return stage + 1, count + 1
+
+
+def _mock_scores(score: float, full_score: float) -> tuple[float, float]:
+    """满分必须有限且为正；得分必须有限且处于 [0, 满分]。"""
+    score, full_score = float(score), float(full_score)
+    if not isfinite(full_score) or full_score <= 0:
+        raise ValueError("full_score must be finite and positive")
+    if not isfinite(score) or not 0 <= score <= full_score:
+        raise ValueError("score must be finite and between zero and full_score")
+    return score, full_score
 
 
 class StudyModel(BaseJsonModel):
@@ -138,8 +162,10 @@ class StudyModel(BaseJsonModel):
                 for s in self.subjects}
 
     def daily_minutes(self, days: int = 30, day: date | str | None = None) -> dict[str, int]:
-        """最近 `days` 天每天的总分钟数（含没学习的天 = 0），用于趋势/复盘。"""
+        """最近 days 天的分钟数（含零值）；正整数，最多 MAX_TREND_DAYS，不早于 date.min。"""
         end = _today(day)
+        if type(days) is not int or not 1 <= days <= min(MAX_TREND_DAYS, end.toordinal()):
+            raise ValueError("days must be a positive integer within the available trend range")
         out: dict[str, int] = {}
         for offset in range(days - 1, -1, -1):
             current = end - timedelta(days=offset)
@@ -153,10 +179,14 @@ class StudyModel(BaseJsonModel):
         if goal <= 0:
             return 0
         if self.minutes_on(target) < goal:
+            if target == date.min:
+                return 0
             target -= timedelta(days=1)
         streak = 0
         while self.minutes_on(target) >= goal:
             streak += 1
+            if target == date.min:
+                break
             target -= timedelta(days=1)
         return streak
 
@@ -203,17 +233,12 @@ class StudyModel(BaseJsonModel):
         if mistake.get("mastered"):
             return mistake
         today = _today(day)
-        stage = int(mistake.get("stage") or 0) + 1
-        mistake["stage"] = stage
-        mistake["reviewed_count"] = int(mistake.get("reviewed_count") or 0) + 1
-        if stage >= len(REVIEW_INTERVALS):
-            mistake["mastered"] = True
-            mistake["next_review"] = None
-            mistake["interval_days"] = REVIEW_INTERVALS[-1]
-        else:
-            interval = REVIEW_INTERVALS[stage]
-            mistake["interval_days"] = interval
-            mistake["next_review"] = (today + timedelta(days=interval)).isoformat()
+        stage, count = _review_progress(mistake)
+        mastered = stage == len(REVIEW_INTERVALS)
+        interval = REVIEW_INTERVALS[min(stage, len(REVIEW_INTERVALS) - 1)]
+        next_review = None if mastered else (today + timedelta(days=interval)).isoformat()
+        mistake.update(stage=stage, reviewed_count=count, mastered=mastered,
+                       interval_days=interval, next_review=next_review)
         return mistake
 
     def master_mistake(self, mid: str) -> bool:
@@ -246,18 +271,23 @@ class StudyModel(BaseJsonModel):
     def add_mock(self, subject: str, score: float, full_score: float = DEFAULT_FULL_SCORE,
                  duration_minutes: int = 180, note: str = "",
                  day: date | str | None = None) -> str:
-        records = self._data.setdefault("mocks", [])
+        """新增有效模考；时长为 0..MAX_MINUTES 的整数，失败时不追加记录。"""
+        score, full_score = _mock_scores(score, full_score)
+        if type(duration_minutes) is not int or not 0 <= duration_minutes <= MAX_MINUTES:
+            raise ValueError("duration_minutes must be an integer between zero and MAX_MINUTES")
+        records = self.mocks
         kid = next_id("k", (r.get("id", "") for r in records), width=3)
-        records.append({
+        record = {
             "id": kid,
             "date": _today(day).isoformat(),
             "subject": self.resolve_subject(subject),
-            "score": float(score),
-            "full_score": float(full_score or DEFAULT_FULL_SCORE),
-            "duration_minutes": int(duration_minutes),
+            "score": score,
+            "full_score": full_score,
+            "duration_minutes": duration_minutes,
             "note": note or "",
             "created_at": datetime.now().isoformat(),
-        })
+        }
+        self._data.setdefault("mocks", []).append(record)
         return kid
 
     def latest_mock(self, subject: str | None = None) -> dict | None:
@@ -275,6 +305,11 @@ class StudyModel(BaseJsonModel):
         return latest
 
     def mock_history(self, subject: str | None = None, limit: int = 8) -> list[dict]:
+        """最近 limit 条模考，按时间正序；整数范围 0..MAX_MOCK_HISTORY，0 返回空列表。"""
+        if type(limit) is not int or not 0 <= limit <= MAX_MOCK_HISTORY:
+            raise ValueError("limit must be an integer between zero and MAX_MOCK_HISTORY")
+        if limit == 0:
+            return []
         subject_id = self.resolve_subject(subject) if subject else None
         records = [m for m in self.mocks
                    if subject_id is None or m.get("subject") == subject_id]

@@ -3,11 +3,13 @@
 Reads JSON data files from the repo. No Qt dependencies.
 Config via environment variables / GitHub Secrets:
   SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS
+  SMTP_PORT=465 uses implicit TLS; other ports use STARTTLS (default: 587).
   DATA_DIR — path to data/ directory (default: ./data)
 """
 
 import json
 import logging
+import math
 import os
 import smtplib
 import sys
@@ -38,6 +40,9 @@ WEEKDAY_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "�
 # 考试提醒阈值（天）——与 src/services/reminder_service.py 的 EXAM_DAYS 保持一致
 EXAM_ALERT_DAYS = (14, 7, 3)
 
+SMTP_SSL_PORT = 465
+SMTP_PORT_MAX = 65535
+
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +55,15 @@ def load_json(path: Path) -> dict:
     """
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            payload = json.load(f)
+        if not isinstance(payload, dict):
+            logger.error("数据文件根节点不是对象，按空数据继续: %s", path.name)
+            return {}
+        return payload
     except FileNotFoundError:
         logger.info("数据文件不存在，按空数据继续: %s", path.name)
         return {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         # 一个坏文件不能让整封日报发不出去（提示词/应用侧已有留档机制）
         logger.error("数据文件无法解析，按空数据继续: %s", path.name, exc_info=True)
         return {}
@@ -169,11 +178,24 @@ def collect_exam_items(tasks_data: dict, exams_data: dict) -> list[dict]:
     return sorted(items.values(), key=lambda i: i["date"])
 
 
+def _digest_date(value: object) -> date | None:
+    """解析规范 ISO 日期前缀，兼容已有的日期时间字符串。"""
+    if not isinstance(value, str):
+        return None
+    try:
+        day = date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+    return day if value[:10] == day.isoformat() else None
+
+
 def _add_exam_item(items: dict[str, dict], name: str, date_str: str) -> None:
-    name = (name or "").strip()
-    day = (date_str or "")[:10]
-    if not name or not day:
+    parsed_day = _digest_date(date_str)
+    if not isinstance(name, str) or not name.strip() or parsed_day is None:
+        logger.warning("Skipping invalid exam name/date")
         return
+    name = name.strip()
+    day = parsed_day.isoformat()
     key = f"{name}@{day}"
     items.setdefault(key, {"key": key, "name": name, "date": day})
 
@@ -194,7 +216,11 @@ def _load_semester_data(data_dir: Path) -> dict:
 
 def build_digest(data_dir: Path) -> str:
     """组装每日摘要文本（按分区拼接）。"""
-    today = beijing_today()
+    return _build_digest_for_date(data_dir, beijing_today())
+
+
+def _build_digest_for_date(data_dir: Path, today: date) -> str:
+    """Build all dated sections from the caller's single date sample."""
     today_str = today.isoformat()
     weekday = WEEKDAY_NAMES[today.weekday()]
 
@@ -268,7 +294,13 @@ def _digest_courses(courses_data: dict, today) -> list[str]:
 
 
 def _digest_plans(daily_data: dict, today_str: str) -> list[str]:
-    plans = daily_data.get("plans", {}).get(today_str, [])
+    plans_by_day = daily_data.get("plans")
+    if not isinstance(plans_by_day, dict):
+        return []
+    plans = plans_by_day.get(today_str)
+    if not isinstance(plans, list):
+        return []
+    plans = [p for p in plans if isinstance(p, dict)]
     if not plans:
         return []
     lines = ["", "── 今日计划 ──"]
@@ -305,12 +337,16 @@ def _digest_urgent(pending: list, today) -> list[str]:
 
 
 def _urgent_line(t: dict, today) -> str:
-    due = (t.get("due_date", "") or "")[:10]
-    try:
-        due_dt = date.fromisoformat(due) if due else None
-    except ValueError:
-        due_dt = None
-    days_left = f"（{(due_dt - today).days}天后）" if due_dt and due_dt >= today else "（已过期）"
+    due_dt = _digest_date(t.get("due_date"))
+    due = due_dt.isoformat() if due_dt else "?"
+    if due_dt is None:
+        days_left = "（日期无效）"
+    elif due_dt < today:
+        days_left = "（已过期）"
+    elif due_dt == today:
+        days_left = "（今天截止）"
+    else:
+        days_left = f"（{(due_dt - today).days}天后）"
     course = t.get("course_name", "") or ""
     c_str = f" [{course}]" if course else ""
     return f"  • {due}: {t.get('title', '')}{c_str} {days_left}"
@@ -335,8 +371,20 @@ def _digest_exams(exam_items: list[dict], today) -> list[str]:
     return lines
 
 
+def _balance_values(balance: str, threshold: str) -> tuple[float, float] | None:
+    """余额须为有限数值；阈值还须非负，空阈值兼容为零。"""
+    try:
+        b = float(balance)
+        t = float(threshold) if threshold else 0
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(b) and math.isfinite(t)) or t < 0:
+        return None
+    return b, t
+
+
 def _digest_balance(data_dir: Path) -> list[str]:
-    """余额分区（读 settings.ini；缺文件/缺配置则静默跳过）。"""
+    """余额分区：可选配置缺失则跳过，坏配置明确提示。"""
     try:
         import configparser
         config = configparser.ConfigParser()
@@ -347,31 +395,55 @@ def _digest_balance(data_dir: Path) -> list[str]:
             thr = config.get("Balance", f"{key}_threshold", fallback="")
             if not bal:
                 continue
-            try:
-                b = float(bal)
-                t = float(thr) if thr else 0
-            except ValueError:
+            values = _balance_values(bal, thr)
+            if values is None:
+                bal_lines.append(f"  {label}: 配置无效")
                 continue
+            b, t = values
             s = f"  {label}: ¥{b:.1f}"
             if b <= t:
-                s += f" ⚠ 低于阈值 {t:.0f} 元"
+                s += f" ⚠ 不高于阈值 {t:.0f} 元"
             bal_lines.append(s)
         if not bal_lines:
             return []
         return ["", "── 余额 ──", *bal_lines]
     except Exception:
         logger.debug("_digest_balance 中忽略异常", exc_info=True)
-        return []
+        return ["", "── 余额 ──", "  （余额配置无法读取）"]
+
+
+def _expense_number(value: object) -> float | None:
+    """Accept finite numeric values and strings, excluding booleans."""
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) else None
+
+
+def _expense_record(record: object) -> dict | None:
+    """Normalize one record without changing the loaded data."""
+    if not isinstance(record, dict):
+        return None
+    day = _digest_date(record.get("date"))
+    amount = _expense_number(record.get("amount", 0))
+    if day is None or amount is None:
+        return None
+    return {**record, "date": day.isoformat(), "amount": amount}
 
 
 def _records_on(expenses: dict, day: str, prefix_len: int) -> list[dict]:
-    """取 records 中 date 前缀匹配的条目（prefix_len=10 按天，=7 按月）。"""
-    return [r for r in expenses.get("records", [])
-            if (r.get("date", "") or "")[:prefix_len] == day[:prefix_len]]
+    """取日期合法且金额有限的条目（prefix_len=10 按天，=7 按月）。"""
+    return [record for item in expenses.get("records", [])
+            if (record := _expense_record(item)) is not None
+            and record["date"][:prefix_len] == day[:prefix_len]]
 
 
 def _expense_lines(today_records: list, month_records: list, expenses: dict) -> list[str]:
-    budget = expenses.get("budget", {}).get("monthly", 0)
+    budget_data = expenses.get("budget")
+    budget = _expense_number(budget_data.get("monthly")) if isinstance(budget_data, dict) else None
     budget_str = f" / 预算 ¥{budget:.0f}" if budget else ""
     return [
         "", "── 支出 ──",
@@ -383,21 +455,34 @@ def _expense_lines(today_records: list, month_records: list, expenses: dict) -> 
 def _digest_expenses(data_dir: Path, today_str: str) -> list[str]:
     try:
         expenses = load_json(data_dir / "expenses.json")
-        today_records = _records_on(expenses, today_str, 10)
+        month_records = _records_on(expenses, today_str, 7)
+        today_records = [r for r in month_records if r["date"] == today_str]
         if not today_records:
             return []
-        return _expense_lines(today_records, _records_on(expenses, today_str, 7), expenses)
+        return _expense_lines(today_records, month_records, expenses)
     except Exception:
         logger.debug("_digest_expenses 中忽略异常", exc_info=True)
         return []
 
 
+def _shopping_needed(item: dict, index: int) -> bool:
+    """Keep an invalid item from hiding other shopping needs."""
+    item_id = index
+    try:
+        item_id = item.get("id", index)
+        return (item.get("status") == "need"
+                or InventoryModel.effective_status(item) in ("需购", "不足"))
+    except Exception:
+        logger.warning("Skipping invalid inventory item %s", item_id, exc_info=True)
+        return False
+
+
 def _digest_shopping(data_dir: Path) -> list[str]:
     try:
         # 状态按**当前日期**重算（会员到期 / 保质期 / 预计用完）；旧数据里的 "need" 兼容保留
-        needs = [i for i in load_json(data_dir / "inventory.json").get("items", [])
-                 if i.get("status") == "need"
-                 or InventoryModel.effective_status(i) in ("需购", "不足")]
+        needs = [item for index, item in enumerate(
+            load_json(data_dir / "inventory.json").get("items", []))
+            if _shopping_needed(item, index)]
         if not needs:
             return []
         lines = ["", "── 购物需求 ──"]
@@ -410,15 +495,25 @@ def _digest_shopping(data_dir: Path) -> list[str]:
         return []
 
 
+def _smtp_port() -> int:
+    """Parse and validate the configured TCP port before opening a socket."""
+    try:
+        port = int(os.environ.get("SMTP_PORT", "587"))
+    except ValueError:
+        port = 0
+    if not 0 < port <= SMTP_PORT_MAX:
+        raise ValueError("SMTP_PORT must be an integer between 1 and 65535")
+    return port
+
+
 def send_email(subject: str, body: str) -> None:
     host = os.environ.get("SMTP_HOST", "smtp.qq.com")
-    port = int(os.environ.get("SMTP_PORT", "587"))
     user = os.environ.get("SMTP_USER", "")
     pwd = os.environ.get("SMTP_PASS", "")
 
     if not user or not pwd:
         print("ERROR: SMTP_USER or SMTP_PASS not set")
-        return
+        raise SystemExit(1)
 
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = subject
@@ -426,27 +521,31 @@ def send_email(subject: str, body: str) -> None:
     msg["To"] = user
 
     try:
-        with smtplib.SMTP(host, port, timeout=15) as s:
-            s.starttls()
+        port = _smtp_port()
+        smtp_class = smtplib.SMTP_SSL if port == SMTP_SSL_PORT else smtplib.SMTP
+        with smtp_class(host, port, timeout=15) as s:
+            if port != SMTP_SSL_PORT:
+                s.starttls()
             s.login(user, pwd)
             s.send_message(msg)
         print(f"Email sent: {subject}")
-    # 边界捕获：本层已处理/记录，不允许异常向上逃逸（CODE_STANDARDS Q-I1）
-    except Exception as e:  # noqa: BLE001
+    # CLI boundary: diagnose configuration/SMTP failures and report a failed job.
+    except Exception as e:
         print(f"ERROR sending email: {e}")
+        raise SystemExit(1) from e
 
 
 def main() -> None:
     data_dir = Path(os.environ.get("DATA_DIR", "data"))
-    if not data_dir.exists():
+    if not data_dir.is_dir():
         print(f"Data directory not found: {data_dir}")
-        return
+        raise SystemExit(1)
 
     today = beijing_today()
     today_str = today.isoformat()
     weekday = WEEKDAY_NAMES[today.weekday()]
 
-    body = build_digest(data_dir)
+    body = _build_digest_for_date(data_dir, today)
     send_email(f"每日日程 - {today_str} {weekday}", body)
 
 

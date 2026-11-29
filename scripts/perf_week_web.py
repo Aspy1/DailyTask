@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -33,15 +35,19 @@ def _courses(n: int = 30) -> list[dict]:
 
 
 def instrument_week(html: str, token: str) -> str:
-    """Add a readiness marker understood by both browser hosts."""
+    """Add a readiness marker; reject HTML without a closing body tag."""
+    closing = re.search(r"</body\s*>", html, re.IGNORECASE)
+    if closing is None:
+        raise ValueError("Missing </body> readiness injection point")
+    token_json = json.dumps(token).replace("<", "\\u003c")
     probe = (
         "<script>requestAnimationFrame(() => requestAnimationFrame(() => {"
         "if (document.querySelectorAll('#head th').length === 7 && "
         "document.querySelectorAll('#body td').length === 7) "
-        f"document.title = '{token}';"
+        f"document.title = {token_json};"
         "}));</script>"
     )
-    return html.replace("</body>", probe + "</body>", 1)
+    return html[:closing.start()] + probe + html[closing.start():]
 
 
 def wait_for_week(view, html: str, serial: int) -> None:

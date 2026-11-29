@@ -232,6 +232,13 @@ class ExpensePanel(QWidget):
         self._sum_today = summary_card("today", tr("panel.expense.sum_today"))
         self._sum_budget = summary_card("budget", tr("panel.expense.sum_budget"))
         self._sum_saved = summary_card("saved", tr("panel.expense.sum_saved"))
+        self._sum_labels: dict[str, QLabel] = {}
+        for key, card in {"month": self._sum_month, "today": self._sum_today,
+                          "budget": self._sum_budget, "saved": self._sum_saved}.items():
+            label = card.findChild(QLabel, f"sum_{key}")
+            if label is None:
+                raise RuntimeError(f"Missing expense summary label: sum_{key}")
+            self._sum_labels[key] = label
         self._forecast = ForecastCard()
         grid = FlowGrid(uniform=False)
         grid.setSpacing(12)
@@ -249,10 +256,7 @@ class ExpensePanel(QWidget):
         return grid
 
     def _find_sum_label(self, key: str) -> QLabel:
-        for child in self.findChildren(QLabel):
-            if child.objectName() == f"sum_{key}":
-                return child
-        return QLabel()
+        return self._sum_labels[key]
 
     # ── data ───────────────────────────────────────────────
 

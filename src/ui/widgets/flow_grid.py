@@ -18,6 +18,12 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 DEFAULT_MIN_ITEM_WIDTH = 210
 
 
+def _positive_item_width(width: int) -> int:
+    if width <= 0:
+        raise ValueError("min_item_width must be positive")
+    return width
+
+
 class FlowGrid(QWidget):
     """按行排列子控件，宽度变化时重排（等宽网格 / 自然宽度流式）。"""
 
@@ -25,13 +31,15 @@ class FlowGrid(QWidget):
                  uniform: bool = True, parent=None) -> None:
         super().__init__(parent)
         self._spacing = 12
-        self._min_item_width = min_item_width
+        self._min_item_width = _positive_item_width(min_item_width)
         self._uniform = uniform
         policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         policy.setHeightForWidth(True)      # ⚠ 少了这句，layout 不会问 heightForWidth
         self.setSizePolicy(policy)
 
     def setSpacing(self, s: int) -> None:
+        if s < 0:
+            raise ValueError("spacing must be non-negative")
         self._spacing = s
 
     def _items(self) -> list[QWidget]:

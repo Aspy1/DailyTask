@@ -51,7 +51,7 @@ def empty_state(title: str, body: str, action_text: str = "",
         f"color: {colors['fg_hint']}; font-size: {SIZE_BODY_S}px;")
     layout.addWidget(body_label)
 
-    if action_text:
+    if action_text and on_action is not None:
         action = RoundedButton(action_text)
         mark_accent_button(action)
         size_small_button(action)

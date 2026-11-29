@@ -107,7 +107,7 @@ def test_operator_can_supply_settings_after_registration(sandbox: Path, monkeypa
     ctx = FakeContext({})
     register(ctx)
     ctx.settings["workspace"] = str(sandbox)
-    run = Mock(return_value=_result({"ok": True, "action": "context"}))
+    run = Mock(return_value=_result({"ok": True, "action": "context", "data": {}}))
     monkeypatch.setattr(plugin.subprocess, "run", run)
     assert _call(ctx, "daily_task_query", {})["ok"] is True
     assert run.call_args.kwargs["cwd"] == str(sandbox)
@@ -248,7 +248,7 @@ def test_fixed_process_contract_and_isolated_environment(context: FakeContext, m
 
 
 def test_operator_python_setting_is_supported(sandbox: Path, monkeypatch) -> None:
-    run = Mock(return_value=_result({"ok": True, "action": "context"}))
+    run = Mock(return_value=_result({"ok": True, "action": "context", "data": {}}))
     monkeypatch.setattr(plugin.subprocess, "run", run)
     configured_python = str(sandbox / "operator-python.exe")
     ctx = FakeContext({"workspace": str(sandbox), "python": configured_python})
@@ -347,7 +347,7 @@ def test_calls_are_serialized(context: FakeContext, monkeypatch) -> None:
             assert release_first.wait(3)
         else:
             second_started.set()
-        return _result({"ok": True, "action": "context"})
+        return _result({"ok": True, "action": "context", "data": {}})
 
     monkeypatch.setattr(plugin.subprocess, "run", run)
     with ThreadPoolExecutor(max_workers=2) as executor:

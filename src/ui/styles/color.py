@@ -3,6 +3,9 @@
 `theme.py` 重新导出 `qcolor` / `rgba`，所以既有 import 路径不变。
 """
 
+import math
+import re
+
 from PySide6.QtGui import QColor
 
 
@@ -21,14 +24,31 @@ def _qcolor_from_hash(css: str, alpha: float | None) -> QColor:
     return color
 
 
+def _parse_color_component(value: str | float, maximum: float) -> float:
+    """Parse a finite numeric component; percentage syntax is unsupported."""
+    if isinstance(value, str) and "%" in value:
+        raise ValueError("Percentage color components are not supported")
+    number = float(value)
+    if not math.isfinite(number) or not 0 <= number <= maximum:
+        raise ValueError(f"Color component must be finite and within 0..{maximum}: {value!r}")
+    return number
+
+
 def _qcolor_from_rgb(css: str, alpha: float | None) -> QColor:
-    """`rgba(r,g,b,a)` / `rgb(r,g,b)`。"""
-    parts = [p.strip() for p in css[css.index("(") + 1:css.rindex(")")].split(",")]
-    r, g, b = (int(float(p)) for p in parts[:3])
-    a = float(parts[3]) if len(parts) > 3 else 1.0
+    """Parse numeric comma-separated rgb/rgba; invalid input raises ValueError."""
+    match = re.fullmatch(r"(rgb|rgba)\(([^()]*)\)", css, re.IGNORECASE)
+    if match is None:
+        raise ValueError(f"Invalid rgb/rgba color syntax: {css!r}")
+    parts = [p.strip() for p in match.group(2).split(",")]
+    expected = 4 if match.group(1).lower() == "rgba" else 3
+    if len(parts) != expected:
+        raise ValueError(f"Expected {expected} color components: {css!r}")
+    r, g, b = (int(_parse_color_component(p, 255)) for p in parts[:3])
+    a = _parse_color_component(parts[3], 1.0) if expected == 4 else 1.0
+    color = QColor(r, g, b, int(a * 255))
     if alpha is not None:
-        a = alpha
-    return QColor(r, g, b, int(a * 255))
+        color.setAlphaF(_parse_color_component(alpha, 1.0))
+    return color
 
 
 def qcolor(css: str, alpha: float | None = None) -> QColor:
@@ -36,15 +56,23 @@ def qcolor(css: str, alpha: float | None = None) -> QColor:
 
     自绘控件族（输入/按钮/卡片）都要把令牌值交给 QPainter，`QColor("#rrggbb")`
     能直接吃，但 `rgba(...)` 不行 —— 所以统一在这里解析。
+    alpha（0..1）覆盖所有格式的透明度，包括命名色和透明哨兵；
+    无效颜色及不支持的百分数语法明确抛出 ValueError。
     """
-    css = css.strip()
+    css = css.strip().lower()
     if css.startswith("#"):
-        return _qcolor_from_hash(css, alpha)
-    if css.startswith("rgb"):
-        return _qcolor_from_rgb(css, alpha)
-    if css in ("transparent", "none", ""):
-        return QColor(0, 0, 0, 0)
-    return QColor(css)
+        color = _qcolor_from_hash(css, None)
+    elif css.startswith("rgb"):
+        color = _qcolor_from_rgb(css, None)
+    elif css in ("transparent", "none", ""):
+        color = QColor(0, 0, 0, 0)
+    else:
+        color = QColor(css)
+    if not color.isValid():
+        raise ValueError(f"Invalid color: {css!r}")
+    if alpha is not None:
+        color.setAlphaF(_parse_color_component(alpha, 1.0))
+    return color
 
 
 def rgba(color: str, alpha: float) -> str:

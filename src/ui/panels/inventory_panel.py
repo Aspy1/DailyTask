@@ -718,8 +718,10 @@ class InventoryPanel(QWidget):
         show_at_cursor(menu)
 
     def _quick_update(self, iid, data) -> None:
-        self._dm.inventory.update_item(iid, data)
-        self._dm.inventory.save()
+        if not self._dm.inventory.update_item(iid, data) or not self._dm.inventory.save():
+            QMessageBox.warning(self, tr("panel.inventory.msg_save_failed_title"),
+                                tr("panel.inventory.msg_save_failed"))
+            return
         self._dm.data_changed.emit("inventory")
         self._refresh()
 
@@ -728,10 +730,7 @@ class InventoryPanel(QWidget):
 
         改的是 `location` 字段：id 不变、条数不变，不会出现"删了再建"那种丢件。
         """
-        self._dm.inventory.update_item(iid, {"location": location})
-        self._dm.inventory.save()
-        self._dm.data_changed.emit("inventory")
-        self._refresh()
+        self._quick_update(iid, {"location": location})
 
     def _delete_item(self, iid) -> None:
         name = next((it.get("name", iid) for it in self._dm.inventory.items if it["id"] == iid), iid)

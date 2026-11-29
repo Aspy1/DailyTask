@@ -3,7 +3,7 @@
 from datetime import date
 from pathlib import Path
 
-from src.models.study import StudyModel
+from src.models.study import MAX_MINUTES, StudyModel
 from src.models.study import adopt as adopt_study
 from src.services.ai_verify import MISMATCH, NOOP, UNVERIFIED, VERIFIED, _read
 
@@ -123,12 +123,24 @@ def _observe_study_set_target(args: dict, data_dir: Path) -> dict:
 
 
 def _check_study_set_target(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
+    from scripts.actions_core import ActionError, _integer, _iso_date
+
     model = _study(data_dir)
-    if model.target_date != str(args.get("date") or "")[:10]:
+    try:
+        target = _iso_date(args.get("date"), "date")
+        goal = args.get("daily_goal")
+        if goal is not None:
+            goal = _integer(goal, "daily_goal", 1, MAX_MINUTES)
+            current_goal = _integer(model.data.get("daily_goal_minutes"),
+                                    "daily_goal", 1, MAX_MINUTES)
+    except ActionError:
+        return UNVERIFIED, "未验收（目标日期或每日目标无效）"
+    if model.target_date != target:
         return MISMATCH, f"目标日期还是 {model.target_date}"
-    if (args.get("daily_goal") not in (None, "")
-            and int(model.data.get("daily_goal_minutes") or 0) != int(args["daily_goal"])):
+    if goal is not None and current_goal != goal:
         return MISMATCH, "每日目标没改成功"
+    if before.get("target") == target and (goal is None or before.get("goal") == goal):
+        return NOOP, "目标设置未变化"
     return VERIFIED, f"目标日期已设为 {model.target_date}"
 
 

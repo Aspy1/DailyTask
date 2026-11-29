@@ -1,15 +1,16 @@
-"""Rewrite git history for a one-month development timeline.
+"""Build a synthetic one-month development timeline for local review.
 
-Builds a new git history in a temp directory, then force-pushes to origin.
-Does NOT modify the current working tree until the final fetch+reset.
+Uses current file contents, not historical versions. The manifest must match
+the current tracked source tree. Keeps the temporary repository for review
+or recovery; never publishes it or resets the current working tree.
 
 Usage: python scripts/rewrite_history.py
 """
 
+import filecmp
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -160,21 +161,50 @@ def run(cmd_parts: list[str], cwd: str | None = None, env: dict | None = None,
                           errors="replace", check=check)
 
 
+def _check_manifest_path(path: str) -> None:
+    if (path.startswith(("/", "\\")) or "\\" in path or ":" in path
+            or {"", ".", "..", ".git", "data"} & set(path.split("/"))):
+        raise ValueError(f"Unsafe manifest path: {path}")
+
+
+def _manifest_files() -> set[str]:
+    planned = {path for entry in COMMITS for path in entry["files"]}
+    for path in planned:
+        _check_manifest_path(path)
+    tracked = set(run(["git", "ls-files", "-z"]).stdout.split("\0"))
+    tracked.discard("")
+    if planned != tracked:
+        raise ValueError(f"Timeline manifest differs from tracked files: "
+                         f"missing={sorted(tracked - planned)}, extra={sorted(planned - tracked)}")
+    for path in planned:
+        source = os.path.join(PROJECT_ROOT, path)
+        if os.path.islink(source):
+            raise ValueError(f"Symlink source is not supported: {path}")
+        if not os.path.isfile(source):
+            raise FileNotFoundError(source)
+    return planned
+
+
+def _verify_snapshot(tmp: str, expected: set[str]) -> None:
+    tracked = set(run(["git", "ls-files", "-z"], cwd=tmp).stdout.split("\0"))
+    tracked.discard("")
+    if tracked != expected:
+        raise ValueError("Built snapshot does not match the manifest")
+    for path in expected:
+        if not filecmp.cmp(os.path.join(PROJECT_ROOT, path), os.path.join(tmp, path), shallow=False):
+            raise ValueError(f"Built snapshot content differs: {path}")
+
+
 def main() -> None:
     os.chdir(PROJECT_ROOT)
-
-    # Check that remote exists
-    try:
-        remote = run(["git", "remote", "get-url", "origin"]).stdout.strip()
-    except subprocess.CalledProcessError:
-        print("ERROR: No git remote 'origin' found.")
-        sys.exit(1)
-    print(f"Remote: {remote}")
+    expected = _manifest_files()
+    print("Building synthetic history from current contents; this is not historical recovery.")
 
     # ── Build new history in temp directory ──
     tmp = tempfile.mkdtemp(prefix="git-rewrite-")
     print(f"Temp repo: {tmp}")
 
+    phase = "initialize"
     try:
         run(["git", "init"], cwd=tmp)
         run(["git", "config", "user.name", "Aspy1"], cwd=tmp)
@@ -185,6 +215,7 @@ def main() -> None:
         run(["git", "config", "user.signingkey", ssh_key], cwd=tmp)
         run(["git", "config", "commit.gpgsign", "true"], cwd=tmp)
 
+        phase = "build synthetic commits"
         committed: set[str] = set()
 
         for entry in COMMITS:
@@ -214,6 +245,8 @@ def main() -> None:
                     env={"GIT_AUTHOR_DATE": date_str, "GIT_COMMITTER_DATE": date_str})
 
         # Verify
+        phase = "verify snapshot"
+        _verify_snapshot(tmp, expected)
         result = run(["git", "log", "--oneline"], cwd=tmp)
         commit_count = len(result.stdout.strip().split("\n"))
         print(f"\nTotal commits: {commit_count}")
@@ -221,20 +254,10 @@ def main() -> None:
         file_count = len(run(["git", "ls-files"], cwd=tmp).stdout.strip().split("\n"))
         print(f"Tracked files: {file_count}")
 
-        # ── Push to remote ──
-        run(["git", "remote", "add", "origin", remote], cwd=tmp)
-        print("\nForce pushing to origin...")
-        run(["git", "push", "-f", "origin", "master"], cwd=tmp)
-        print("Push complete!")
+        phase = "verified"
 
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-    # ── Update local repo ──
-    print("\nUpdating local repo...")
-    run(["git", "fetch", "origin"])
-    run(["git", "reset", "--hard", "origin/master"])
-    print("Done! Local repo synced with new history.")
+        print(f"\nBuild phase: {phase}; retained repository: {tmp}")
 
 
 if __name__ == "__main__":

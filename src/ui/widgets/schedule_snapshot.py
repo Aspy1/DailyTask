@@ -10,6 +10,7 @@
 from datetime import date, timedelta
 
 from src.i18n import tr
+from src.models.coerce import as_int
 from src.models.course import PERIOD_TIMES
 
 DAY_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -78,7 +79,11 @@ def day_lines(dm, day, day_name: str, today, period_count: int) -> list[str]:
     courses = dm.courses.get_courses_for_date(day)
     lines += course_lines(courses)
 
-    active = [h for h in dm.habits.habits if habit_active_on(h, day)]
+    habit_logs = getattr(dm.habits, "logs", {}).get(day_str, {})
+    active = [
+        {**h, "done": habit_logs.get(h.get("id"), {}).get("completed", False)}
+        for h in dm.habits.habits if habit_active_on(h, day)
+    ]
     lines += habit_lines(active)
     lines += plan_lines(dm.daily_logs.get_plans(day_str))
 
@@ -87,12 +92,30 @@ def day_lines(dm, day, day_name: str, today, period_count: int) -> list[str]:
     return lines
 
 
+def _snapshot_slots(course: dict) -> list[tuple[int, int]]:
+    """只保留可展示的课程段；复用模型取整规则，隔离非有限值。"""
+    slots = course.get("time_slots")
+    if not isinstance(slots, (list, tuple)):
+        return []
+    valid = []
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
+        try:
+            start, end = as_int(slot.get("start")), as_int(slot.get("end"))
+        except (ValueError, OverflowError):
+            continue  # as_int 对 NaN / Inf 的整型转换会抛错；仅跳过该段。
+        if start is None or end is None or not 1 <= start <= end:
+            continue
+        valid.append((start, end))
+    return valid
+
+
 def course_lines(courses: list[dict]) -> list[str]:
     """单天课程块。"""
     lines = [f"  课程({len(courses)}门):"]
     for c in courses:
-        slot_strs = [f"第{s.get('start', '?')}-{s.get('end', '?')}节"
-                     for s in c.get("time_slots", [])]
+        slot_strs = [f"第{start}-{end}节" for start, end in _snapshot_slots(c)]
         loc = c.get("location", "") or ""
         loc_str = f" @{loc}" if loc else ""
         lines.append(f"    [{','.join(slot_strs)}] {c.get('name', '')}{loc_str}")
@@ -107,7 +130,11 @@ def habit_lines(active: list[dict]) -> list[str]:
     for h in active:
         rt = h.get("reminder_time", "") or ""
         rt_str = f" @{rt}" if rt else ""
-        lines.append(f"    {h.get('name', '')}{rt_str} ({h.get('duration_minutes', 30)}分钟)")
+        duration = h.get("duration_minutes", 30)
+        duration = 30 if duration is None else duration
+        status = tr("panel.task.col_done" if h.get("done") else "panel.task.status_pending")
+        lines.append(f"    {h.get('name') or ''}{rt_str} ({duration}分钟)"
+                     f" [id={h.get('id') or '?'}; {status}]")
     return lines
 
 
@@ -116,8 +143,10 @@ def plan_lines(plans: list[dict]) -> list[str]:
     if not plans:
         return ["  已有安排: (无)"]
     lines = [f"  已有安排({len(plans)}项):"]
-    for p in plans:
-        lines.append(f"    第{p.get('time_slot', '?')}节: {p.get('title', '')}")
+    for index, p in enumerate(plans):
+        status = tr("panel.task.col_done" if p.get("done") else "panel.task.status_pending")
+        lines.append(f"    第{p.get('time_slot') or '?'}节: {p.get('title') or ''}"
+                     f" [index={index}; {status}; type={p.get('type') or 'custom'}]")
     return lines
 
 
@@ -134,8 +163,8 @@ def habit_active_on(habit: dict, day) -> bool:
 def free_slots_text(courses: list[dict], period_count: int) -> str:
     occupied: set[int] = set()
     for c in courses:
-        for s in c.get("time_slots", []):
-            occupied.update(range(s["start"], s["end"] + 1))
+        for start, end in _snapshot_slots(c):
+            occupied.update(range(start, min(end, period_count) + 1))
     times = []
     for p in range(1, period_count + 1):
         if p in occupied:

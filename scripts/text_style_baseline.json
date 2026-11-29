@@ -1,0 +1,17 @@
+{
+ "version": 1,
+ "items": [
+  "DEICTIC|semester.tooltip|点击管理学期（新建 / 切换 / 查看数据问题）",
+  "DEICTIC|window.status.toggle_day_tooltip|点击切换 今日 / 明日预告",
+  "DEICTIC|window.weather.forecast_empty|暂无预报数据，点击「刷新」获取。",
+  "OFFICIALESE|dialog.task.msg_save_failed|数据文件已被外部修改，本次没有写入磁盘；附件一个都没有删除，请稍后重试。",
+  "OFFICIALESE|dialog.task.remove_failed|{n} 个附件文件未能删除（索引已更新，文件留在磁盘上）",
+  "OFFICIALESE|widget.schedule.msg_ai_error|AI未能生成有效的安排方案。",
+  "SYMBOL-WORD|app.sync.synced| — 已同步 ✓",
+  "SYMBOL-WORD|dialog.ai_approval.label_effect|改前 → 改后",
+  "SYMBOL-WORD|panel.settings.hint_email_help|QQ邮箱: 设置 → 账户 → POP3/SMTP服务 → 开启 → 生成授权码",
+  "SYMBOL-WORD|widget.schedule.menu_mark_done|✓ 标记完成",
+  "SYMBOL-WORD|widget.schedule.menu_postpone|→ 推迟到明天",
+  "TOOLTIP-LONG|panel.task.detail_tooltip_both|备注 {chars} 字 · {files} 个附件（{size}）"
+ ]
+}

@@ -18,11 +18,12 @@ from src.ui.widgets.rounded_input import RoundedComboBox, RoundedLineEdit
 def _subject_combo(dm: DataManager, current: str | None = None) -> RoundedComboBox:
     combo = RoundedComboBox()
     for subject in dm.study.subjects:
-        combo.addItem(str(subject.get("name") or subject.get("id")), str(subject.get("id")))
-    if current:
-        index = combo.findData(current)
-        if index >= 0:
-            combo.setCurrentIndex(index)
+        subject_id = subject.get("id")
+        if not isinstance(subject_id, str) or not subject_id.strip():
+            continue
+        combo.addItem(str(subject.get("name") or subject_id), subject_id)
+    if current is not None:
+        combo.setCurrentIndex(combo.findData(current))
     return combo
 
 
@@ -70,6 +71,9 @@ class StudySessionDialog(DialogShell):
                                        on_cancel=self.reject))
 
     def _ok(self) -> None:
+        if not self._subject.currentData():
+            self._subject.setFocus()
+            return
         if not _valid_date(self._date.text()):
             _warn_date(self)
             return
@@ -113,6 +117,9 @@ class MistakeDialog(DialogShell):
                                        on_cancel=self.reject))
 
     def _ok(self) -> None:
+        if not self._subject.currentData():
+            self._subject.setFocus()
+            return
         if not self._topic.text().strip():
             QMessageBox.warning(self, tr("study.dialog.error_title"),
                                 tr("study.dialog.need_topic"))
@@ -159,6 +166,9 @@ class MockDialog(DialogShell):
                                        on_cancel=self.reject))
 
     def _ok(self) -> None:
+        if not self._subject.currentData():
+            self._subject.setFocus()
+            return
         if not _valid_date(self._date.text()):
             _warn_date(self)
             return

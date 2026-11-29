@@ -18,10 +18,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from src.models.coerce import as_int
+from src.models.semester import MAX_PERIOD_COUNT
+
 MARKER = "{{WEEK}}"
 PALETTE_MARKER = "{{PAL}}"
 FONT_MARKER = "{{FONTNAME}}"
 LABELS_MARKER = "{{LABELS}}"
+
+# 所有脚本数据共用边界：根深度为 0；体积计算转义后的 UTF-8 字节。
+MAX_JSON_DEPTH = 32
+MAX_JSON_BYTES = 1_048_576
 
 # 令牌**单一真值**（与 Qt 侧同一份文件；本模块不写死第二套色板/字号）
 _TOKENS_FILE = Path(__file__).resolve().parents[3] / "design" / "tokens.json"
@@ -73,8 +80,41 @@ def build_html(week: dict, tokens: dict | None = None) -> str:
 
 
 def _safe_json(value: object) -> str:
-    """JSON 文本 → 可直接嵌进 `<script>`（中文原样，标签不可能闭合）。"""
-    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+    """纯数据 → 脚本内 JSON，保留中文并中和标签。
+
+    接受字符串键字典、列表/元组和 JSON 标量；只允许有限数值。
+    根深度 0，上限 MAX_JSON_DEPTH；转义后最多 MAX_JSON_BYTES 字节。
+    非纯数据抛 TypeError，非有限数值或超限抛 ValueError。
+    """
+    _validate_json_value(value)
+    chunks = []
+    size = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+    for chunk in encoder.iterencode(value):
+        escaped = chunk.replace("<", "\\u003c")
+        size += len(escaped.encode("utf-8"))
+        if size > MAX_JSON_BYTES:
+            raise ValueError("JSON payload exceeds maximum bytes")
+        chunks.append(escaped)
+    return "".join(chunks)
+
+
+def _validate_json_value(value: object, depth: int = 0) -> None:
+    """检查纯数据与深度；循环引用也在固定深度内终止。"""
+    if depth > MAX_JSON_DEPTH:
+        raise ValueError("JSON payload exceeds maximum depth")
+    if isinstance(value, dict):
+        if any(not isinstance(key, str) for key in value):
+            raise TypeError("JSON object keys must be strings")
+        children = value.values()
+    elif isinstance(value, (list, tuple)):
+        children = value
+    elif value is None or isinstance(value, (str, bool, int, float)):
+        return
+    else:
+        raise TypeError("JSON payload must contain only pure data")
+    for child in children:
+        _validate_json_value(child, depth + 1)
 
 
 def _safe_font(name: str) -> str:
@@ -110,17 +150,40 @@ def week_payload(courses: list[dict], labels: dict | None = None) -> dict:
 
 def _append_course(days: dict[int, list[dict]], course: dict) -> None:
     """把一门课的每个时段加进对应那天（非法星期直接跳过）。"""
-    day = int(course.get("day_of_week") or 0)
-    if day not in days:
+    day = _finite_int(course.get("day_of_week"))
+    slots = course.get("time_slots") or []
+    if day not in days or not isinstance(slots, list):
         return
-    for slot in course.get("time_slots") or []:
+    for slot in slots:
+        bounds = _web_slot_bounds(slot)
+        if bounds is None:
+            continue
+        start, end = bounds
         days[day].append({
-            "start": int(slot.get("start") or 0),
-            "end": int(slot.get("end") or 0),
+            "start": start,
+            "end": end,
             "title": str(course.get("name") or ""),
             "location": str(slot.get("location") or ""),
             "conflict": False,
         })
+
+
+def _finite_int(value: object) -> int | None:
+    """Reuse model coercion while rejecting non-finite JSON numbers."""
+    try:
+        return as_int(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _web_slot_bounds(slot: object) -> tuple[int, int] | None:
+    """Validate a complete slot before adding it to the payload."""
+    if not isinstance(slot, dict):
+        return None
+    start, end = _finite_int(slot.get("start")), _finite_int(slot.get("end"))
+    if start is None or end is None:
+        return None
+    return (start, end) if 1 <= start <= end <= MAX_PERIOD_COUNT else None
 
 
 def _day_name(day: int) -> str:

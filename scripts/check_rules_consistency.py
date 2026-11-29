@@ -14,7 +14,7 @@ REGISTRY = ROOT / "scripts/governance_rules.json"
 MODEL_RULES = ROOT / "MD-files/MODEL_REVIEW_RULES.md"
 LEVELS = frozenset({"block", "ratchet", "report"})
 MODES = frozenset({"auto", "model", "policy"})
-RULE_ID = re.compile(r"[STCXDEP]-\d{2}\Z")
+RULE_ID = re.compile(r"[STCXDEPH]-\d{2}\Z")
 
 
 def load_rules(path: Path) -> list[dict]:

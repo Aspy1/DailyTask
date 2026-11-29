@@ -118,6 +118,14 @@ def format_for_ai(data: dict[str, Any], days: int = 3) -> str:
     return "\n".join(lines)
 
 
+def _validate_ai_response(data: Any) -> None:
+    if not isinstance(data, dict):
+        raise TypeError("Weather response must be an object")
+    for key in ("current_weather", "hourly"):
+        if not isinstance(data.get(key, {}), dict):
+            raise TypeError(f"Weather field {key} must be an object")
+
+
 def fetch_text_for_ai(lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON,
                       days: int = 3) -> str:
     """取「当前 + 未来 N 天」天气文本给 AI 用；**永不抛异常**。"""
@@ -126,12 +134,13 @@ def fetch_text_for_ai(lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON,
     except requests.HTTPError:
         logger.warning("Open-Meteo 返回非 2xx", exc_info=True)
         return "  天气查询失败"
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except (OSError, ValueError, KeyError, TypeError):
         logger.debug("Open-Meteo 请求失败", exc_info=True)
-        return f"  天气信息暂不可用 ({e})"
+        return "  天气信息暂不可用"
     try:
+        _validate_ai_response(data)
         return format_for_ai(data, days=days)
-    except (ValueError, KeyError, TypeError) as e:
+    except (ValueError, KeyError, TypeError, AttributeError):
         # 数据异常（例如 hourly.time 里不是时间）也不能冒到提示词拼装（复盘 1819）
         logger.warning("Open-Meteo 数据无法格式化", exc_info=True)
-        return f"  天气信息暂不可用 ({e})"
+        return "  天气信息暂不可用"

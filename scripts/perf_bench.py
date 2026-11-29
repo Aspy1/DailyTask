@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import platform
 import statistics
 import sys
@@ -25,6 +26,7 @@ from pathlib import Path
 
 # 手册 §1.2 的三档数据量（单文件 5 万条用于压力测试）
 DATA_TIERS = (1_000, 10_000, 50_000)
+_GIT_TIMEOUT_SECONDS = 10
 
 # 原始样本的**归档目录**（手册 §5："保留原始样本"，报告里的每个数字都要能追到文件）
 ARTIFACT_DIR = Path(__file__).resolve().parent.parent / "dev-logs" / "perf-data"
@@ -52,7 +54,7 @@ class Sample:
         if not self.durations_ms:
             return 0.0
         ordered = sorted(self.durations_ms)
-        index = min(len(ordered) - 1, max(0, round(0.95 * (len(ordered) - 1))))
+        index = math.ceil(0.95 * len(ordered)) - 1
         return ordered[index]
 
     @property
@@ -111,14 +113,31 @@ def machine_profile() -> dict:
 
 
 def git_commit() -> str:
-    """当前提交号（基线/候选各记一份，手册 §5 的对照要求）。"""
+    """Repository revision, with a tracked-change fingerprint when dirty."""
+    import hashlib
     import subprocess
 
+    repository = Path(__file__).resolve().parent.parent
     try:
-        # 参数写死，无外部输入（S603/S607 不适用）
         out = subprocess.run(["git", "rev-parse", "--short", "HEAD"],  # noqa: S607
-                             capture_output=True, text=True, timeout=10)
-        return out.stdout.strip() or "unknown"
+                             cwd=repository, capture_output=True, text=True,
+                             timeout=_GIT_TIMEOUT_SECONDS, check=True)
+        commit = out.stdout.strip()
+        if not commit:
+            return "unknown"
+        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"],  # noqa: S607
+                                cwd=repository, capture_output=True, text=True,
+                                timeout=_GIT_TIMEOUT_SECONDS, check=True)
+        if not status.stdout.strip():
+            return commit
+        # Untracked contents are absent from git diff: do not claim reproducibility.
+        if any(line.startswith("?? ") for line in status.stdout.splitlines()):
+            return "unknown"
+        diff = subprocess.run(["git", "diff", "--no-ext-diff", "--no-textconv",  # noqa: S607
+                               "--binary", "HEAD", "--"],
+                              cwd=repository, capture_output=True, timeout=_GIT_TIMEOUT_SECONDS, check=True)
+        fingerprint = hashlib.sha256(status.stdout.encode("utf-8") + diff.stdout).hexdigest()
+        return f"{commit}-dirty-{fingerprint}"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
 

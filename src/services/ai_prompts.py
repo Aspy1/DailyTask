@@ -17,6 +17,7 @@ import hashlib
 import json
 from datetime import date
 
+from src.i18n.loader import tr
 from src.models.inventory import InventoryModel
 
 # ── System prompt ──────────────────────────────────────────────
@@ -405,7 +406,7 @@ def inventory_prompt(inventory) -> str:
 
 
 def expense_prompt(expenses) -> str:
-    """最近 20 条支出（拼给系统提示词）。"""
+    """最近 20 条支出，金额按两位小数显示（拼给系统提示词）。"""
     records = sorted(expenses.records, key=lambda r: r.get("date", ""), reverse=True)[:20]
     if not records:
         return "  （无支出记录）"
@@ -414,7 +415,7 @@ def expense_prompt(expenses) -> str:
     for r in records:
         cat = cat_names.get(r.get("category", ""), r.get("category", ""))
         d = (r.get("date", "") or "")[:10]
-        lines.append(f"  [{r.get('id', '')}] {d} {cat} ¥{r.get('amount', 0):.1f} "
+        lines.append(f"  [{r.get('id', '')}] {d} {cat} ¥{r.get('amount', 0):.2f} "
                      f"{r.get('note', '')}")
     return "\n".join(lines)
 
@@ -542,8 +543,23 @@ def balance_info(settings, ds_balance_cache: dict) -> str:
     return "\n".join(balance_lines)
 
 
+def _habit_frequency(sched: dict) -> str:
+    """非周排程的频率；语义与 HabitModel 和现有 UI 文案一致。"""
+    st = sched.get("type", "daily")
+    if st == "monthly":
+        return tr("panel.habit.freq_monthly", n=sched.get("value", 4))
+    if st == "interval":
+        value = sched.get("value", 1)
+        return (tr("panel.habit.freq_daily") if value == 1
+                else tr("panel.habit.freq_every_n_days", n=value))
+    # HabitModel 对未知类型也按 daily 处理，旧 daily.value 不表示天间隔。
+    times = sched.get("times_per_day", 1)
+    return (tr("panel.habit.freq_daily") if times == 1
+            else tr("panel.habit.freq_daily_n", n=times))
+
+
 def habit_list(dm) -> str:
-    """习惯清单（id 用于修改 / 推迟 / 取消）。"""
+    """习惯清单（id 用于已开放的 log_habit 打卡命令）。"""
     habits = dm.habits.habits
     if not habits:
         return "  （无习惯）"
@@ -552,10 +568,10 @@ def habit_list(dm) -> str:
     for habit in habits:
         sched = habit.get("schedule", {})
         if sched.get("type") == "weekly":
-            days = sched.get("days", [])
+            days = (d for d in sched.get("days", []) if type(d) is int and 1 <= d <= 7)
             spec = "每周" + "".join(day_names[d - 1] for d in sorted(days))
         else:
-            spec = f"每{sched.get('value', 1)}天"
+            spec = _habit_frequency(sched)
         rt = habit.get("reminder_time", "")
         rt_str = f" {rt}" if rt else ""
         pu = habit.get("postpone_until", "")

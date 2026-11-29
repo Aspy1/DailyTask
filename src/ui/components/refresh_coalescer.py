@@ -68,7 +68,7 @@ class RefreshCoalescer(QObject):
         self.flush()
 
     def flush(self) -> None:
-        """执行合并后的刷新（事件按到达顺序交给 `apply`）。"""
+        """按到达顺序刷新；失败批次由 flush_now 或下次 request 重试。"""
         if not self._pending:
             self._scheduled = False
             return
@@ -78,7 +78,9 @@ class RefreshCoalescer(QObject):
         self._token += 1                # 让排队中的 singleShot 作废
         self.apply_count += 1
         try:
-            self._apply(events)
+            self._apply(list(events))
         except Exception:      # 边界捕获：刷新失败不能让事件循环停摆
+            # 保留原批次及刷新期间收到的事件；不另排定时器，避免持续失败时忙重试。
+            self._pending = list(dict.fromkeys([*events, *self._pending]))
             logger.exception("合并刷新失败（事件：%s）", events)
             self.failed_count += 1

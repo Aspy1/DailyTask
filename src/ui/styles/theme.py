@@ -217,16 +217,19 @@ def remap_stylesheets(app: QApplication, from_mode: str, to_mode: str) -> int:
         if not isValid(widget):
             continue
         # 自绘控件的底色**不在 styleSheet() 里**（被摘掉了）→ 让它们自己重算（审查 U1）
-        remap_own = getattr(widget, "remap_theme_colors", None)
-        if remap_own is not None and remap_own(maps):
-            changed += 1
-        qss = widget.styleSheet()
-        if not qss:
-            continue
-        new_qss = _remap_qss(qss, maps)
-        if new_qss != qss:
-            widget.setStyleSheet(new_qss)
-            changed += 1
+        try:
+            remap_own = getattr(widget, "remap_theme_colors", None)
+            if remap_own is not None and remap_own(maps):
+                changed += 1
+            qss = widget.styleSheet()
+            if not qss:
+                continue
+            new_qss = _remap_qss(qss, maps)
+            if new_qss != qss:
+                widget.setStyleSheet(new_qss)
+                changed += 1
+        except Exception:
+            logging.getLogger(__name__).exception("Theme color remap failed for %r", widget)
     return changed
 
 
@@ -417,11 +420,12 @@ def _install_qt_translations(app: QApplication) -> None:
     for path in _translation_dirs():
         tried.append(path)
         if (Path(path) / "qt_zh_CN.qm").exists() and translator.load("qt_zh_CN", path):
-            app.installTranslator(translator)
+            if not app.installTranslator(translator):
+                continue
             # ⚠ 必须留引用：translator 被回收后翻译就失效了（Qt 的经典坑）
             app._qt_translator = translator
             return
-    logging.getLogger(__name__).warning("qt_zh_CN.qm load failed (tried %s)", tried)
+    logging.getLogger(__name__).warning("qt_zh_CN.qm load or install failed (tried %s)", tried)
 
 
 def init_theme(app: QApplication, mode: str = "light") -> str:

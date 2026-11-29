@@ -33,7 +33,7 @@ MAX_COMMANDS_PER_TURN = 8
 # 整个请求的上限（多轮累加）
 MAX_COMMANDS_PER_REQUEST = 24
 
-_FENCE_RE = re.compile(r'```(?:sh|bash|shell|console|zsh)\s*\n?(.*?)(?:```|\Z)', re.DOTALL)
+_FENCE_RE = re.compile(r'```(?:sh|bash|shell|console|zsh)[ \t]*\r?\n(.*?)(?:```|\Z)', re.DOTALL)
 
 
 @dataclass
@@ -82,7 +82,11 @@ class InstructionParser:
 
     @staticmethod
     def parse(text: str) -> list[str]:
-        """只返回**要执行的命令**（上限已生效）。保留旧签名，调用方不必改。"""
+        """兼容旧调用：仅返回单次解析的命令列表，不累计跨轮配额且丢弃报告。
+
+        需要整次请求上限或截断报告时，必须使用 `parse_result(text, already=...)`，
+        由调用方维护本次请求的累计值并保留报告。
+        """
         return InstructionParser.parse_result(text).commands
 
     @staticmethod
@@ -95,6 +99,8 @@ class InstructionParser:
         - 块内只留形态合法的行（`ai_policy.parse_shape`），非法行单独记账
         - 单轮 ≤ `per_turn`、整请求 ≤ `per_request`（`already` = 本次请求此前已执行条数）
         """
+        if type(per_turn) is not int or type(per_request) is not int:
+            raise TypeError("command budgets must be integers")
         result = ParseResult()
         blocks = _FENCE_RE.findall(str(text or ""))
         result.blocks = len(blocks)

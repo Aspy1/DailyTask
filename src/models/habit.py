@@ -55,6 +55,11 @@ class HabitModel(BaseJsonModel):
         return self._data.setdefault("logs", {})
 
     def add_habit(self, habit: dict) -> str:
+        for field, expected_type in (
+            ("schedule", dict), ("attached_tasks", list), ("canceled_on", list),
+        ):
+            if field in habit and not isinstance(habit[field], expected_type):
+                raise TypeError(f"{field} must be a {expected_type.__name__}")
         habits = self._data.setdefault("habits", [])
         hid = habit.get("id") or next_id("h", (h.get("id", "") for h in habits))
         habit["id"] = hid
@@ -115,19 +120,31 @@ class HabitModel(BaseJsonModel):
 
     @staticmethod
     def _check_postponed(habit: dict, today_str: str) -> bool | None:
-        """推迟判定：推迟到今天→True，推到未来→False，已过期→清除推迟并返回 None。"""
+        """推迟到日期当天生效，推迟到时间则在该时刻前暂停。"""
         pu = habit.get("postpone_until")
         if not pu:
             return None
-        pu_date = pu[:10]
-        # Postponed → active on the postponed date
-        if pu_date == today_str:
-            return True
-        # If postponed to a future date, not active today
-        if pu_date > today_str:
-            return False
-        # If postponed date has passed, fall through to normal check
-        # Clear stale postponement
+        if not isinstance(pu, str):
+            raise TypeError("postpone_until must be an ISO date or datetime string")
+
+        today = date.fromisoformat(today_str)
+        if len(pu) == 10:
+            try:
+                postponed_date = date.fromisoformat(pu)
+            except ValueError as exc:
+                raise ValueError("postpone_until must be an ISO date or datetime string") from exc
+            if postponed_date == today:
+                return True
+            if postponed_date > today:
+                return False
+        else:
+            try:
+                postponed_at = datetime.fromisoformat(pu)
+            except ValueError as exc:
+                raise ValueError("postpone_until must be an ISO date or datetime string") from exc
+            if postponed_at > datetime.now(postponed_at.tzinfo):
+                return False
+
         habit["postpone_until"] = None
         return None
 
@@ -154,23 +171,44 @@ class HabitModel(BaseJsonModel):
 
     @staticmethod
     def _is_active_by_interval(schedule: dict, today: date) -> bool:
-        """interval 类型：按 start_date + value 取模判定；无 start_date 视为每天。"""
+        """按正整数天数取模；无 start_date 视为每天，仅支持 day 单位。"""
+        value = schedule.get("value", 1)
+        if type(value) is not int or value <= 0:
+            raise ValueError("interval value must be a positive integer")
+        if schedule.get("unit", "day") != "day":
+            raise ValueError("interval unit must be 'day'")
         if schedule.get("start_date"):
             try:
                 start = date.fromisoformat(schedule["start_date"])
                 delta = (today - start).days
                 if delta < 0:
                     return False
-                return delta % schedule.get("value", 1) == 0
+                return delta % value == 0
             except (ValueError, TypeError):
                 logger.debug("HabitModel.is_active_today 中忽略异常", exc_info=True)
         return True
 
     def get_pending_today(self) -> list[dict]:
         return [h for h in self.habits
-                if self.is_active_today(h["id"]) and not self.is_done_today(h["id"])]
+                if h.get("id") and self.is_active_today(h["id"]) and not self.is_done_today(h["id"])]
+
+    @staticmethod
+    def _validate_template_timing(template: dict) -> None:
+        """Reject invalid timing before changing templates or completion state."""
+        for field, unit in (("delay_hours", "hours"), ("duration_minutes", "minutes")):
+            if field not in template:
+                continue
+            value = template[field]
+            if type(value) not in (int, float):
+                raise TypeError(f"{field} must be a number")
+            if value < 0:
+                raise ValueError(f"{field} must be non-negative")
+            delta = timedelta(**{unit: value})
+            if field == "delay_hours" and delta > datetime.max - datetime.now():
+                raise ValueError("delay_hours exceeds datetime range")
 
     def add_template(self, template: dict) -> str:
+        self._validate_template_timing(template)
         templates = self._data.setdefault("attached_task_templates", [])
         tid = template.get("id") or next_id("at", (t.get("id", "") for t in templates))
         template["id"] = tid
@@ -181,6 +219,20 @@ class HabitModel(BaseJsonModel):
 
     def log(self, habit_id: str, completed: bool, note: str = "") -> list[dict]:
         """Log a habit and return any auto-generated attached tasks."""
+        attached = []
+        if completed:
+            habit = self._habit_by_id.get(habit_id)
+            if habit:
+                for at in habit.get("attached_tasks", []):
+                    self._validate_template_timing(at)
+                    due = datetime.now() + timedelta(hours=at.get("delay_hours", 24))
+                    attached.append({
+                        "title": at.get("name", ""),
+                        "due_date": due.isoformat(),
+                        "description": f"完成「{habit.get('name', '')}」后的附加事项",
+                        "priority": "medium",
+                        "tags": ["附加事项", habit.get("name", "")],
+                    })
         today = date.today().isoformat()
         logs = self._data.setdefault("logs", {})
         day_log = logs.setdefault(today, {})
@@ -191,19 +243,6 @@ class HabitModel(BaseJsonModel):
         }
         if completed:
             self._update_streak(habit_id)
-        attached = []
-        if completed:
-            habit = self._habit_by_id.get(habit_id)
-            if habit:
-                for at in habit.get("attached_tasks", []):
-                    due = datetime.now() + timedelta(hours=at.get("delay_hours", 24))
-                    attached.append({
-                        "title": at.get("name", ""),
-                        "due_date": due.isoformat(),
-                        "description": f"完成「{habit.get('name', '')}」后的附加事项",
-                        "priority": "medium",
-                        "tags": ["附加事项", habit.get("name", "")],
-                    })
         return attached
 
     def _update_streak(self, habit_id: str) -> None:
@@ -223,7 +262,7 @@ class HabitModel(BaseJsonModel):
     def delete_habit(self, habit_id: str) -> bool:
         habits = self._data.get("habits", [])
         for i, h in enumerate(habits):
-            if h["id"] == habit_id:
+            if h.get("id") and h.get("id") == habit_id:
                 habits.pop(i)
                 self._habit_by_id.pop(habit_id, None)
                 return True

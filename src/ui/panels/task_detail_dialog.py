@@ -102,6 +102,14 @@ def format_added_at(added_at: str) -> str:
         return raw[:10]
 
 
+def _attachment_entries(raw: object) -> list[dict]:
+    """只接受列表附件，过滤坏条目并复制为可编辑草稿。"""
+    if not isinstance(raw, list):
+        return []
+    return [dict(entry) for entry in raw
+            if isinstance(entry, dict) and entry.get("stored_name")]
+
+
 class TaskDetailDialog(DialogShell):
     """作业详情：改备注 + 管附件。`exec()` 返回 1 = 已保存。"""
 
@@ -115,8 +123,7 @@ class TaskDetailDialog(DialogShell):
         self._task = task
         self._task_id = str(task.get("id") or "")
         # 内存副本：所有改动先落这里，点「保存」才一次性写进 model
-        self._entries: list[dict] = [dict(e) for e in (task.get("attachments") or [])
-                                     if isinstance(e, dict) and e.get("stored_name")]
+        self._entries: list[dict] = _attachment_entries(task.get("attachments"))
         # 打开时的**索引快照**：清理只针对"最终没人引用"的实体（审计 P1 的差集依据）
         self._original_entries: list[dict] = [dict(e) for e in self._entries]
         self._removed: list[str] = []      # 曾经移出列表（只用于状态提示，不再决定删谁）
@@ -303,7 +310,10 @@ class TaskDetailDialog(DialogShell):
 
     def _entry_meta(self, entry: dict) -> str:
         """大小 · 添加日期（文件不在了 → 追加"已丢失"）。"""
-        size = human_size(int(entry.get("size") or 0))
+        try:
+            size = human_size(int(entry.get("size") or 0))
+        except (TypeError, ValueError, OverflowError):
+            size = human_size(0)
         added = format_added_at(str(entry.get("added_at") or ""))
         text = tr("dialog.task.attachment_meta", size=size, date=added) if added \
             else size

@@ -8,12 +8,17 @@
 但**新建/切换学期**只能走 `DataManager`（它还要把模型重定向到新学期的文件）。
 """
 
+import logging
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from src.models.base import BaseJsonModel, next_id
 from src.models.course_rules import conflicts_by_cell, find_conflicts, is_active_week
 from src.models.semester_registry import SemesterRegistry
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_COURSES = {
     "_version": 1,
@@ -35,11 +40,64 @@ PERIOD_TIMES = [
 # 放在模型层（而非提醒服务）：界面写数据、服务读数据，两边要同一个默认值。
 ATTENDANCE_LEAD_MINUTES = 30
 
+_ISO_WEEKDAYS = {str(day): day for day in range(1, 8)}
+
+
+def _iso_weekday(value: object) -> int:
+    """Accept ISO integers and their canonical legacy text; reject bools/floats."""
+    if type(value) is int and value in _ISO_WEEKDAYS.values():
+        return value
+    if isinstance(value, str) and value in _ISO_WEEKDAYS:
+        return _ISO_WEEKDAYS[value]
+    raise ValueError("day_of_week must be an ISO weekday in 1..7")
+
+
+def _course_weekday(course: dict) -> int | None:
+    """Diagnose invalid stored values without discarding or rewriting the course."""
+    try:
+        return _iso_weekday(course.get("day_of_week"))
+    except ValueError:
+        logger.warning("Invalid day_of_week for course %r: %r",
+                       course.get("id"), course.get("day_of_week"))
+        return None
+
+
+def _holiday_date(value: object) -> str:
+    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+        raise ValueError("holiday date must be YYYY-MM-DD")
+    return value
+
+
+def _validated_holidays(holidays: object) -> dict:
+    """Build an owned candidate without modifying either stored or incoming data."""
+    if not isinstance(holidays, dict):
+        raise ValueError("holidays must be an object")
+    excluded, makeup = holidays.get("excluded", []), holidays.get("makeup", {})
+    if not isinstance(excluded, list) or not isinstance(makeup, dict):
+        raise ValueError("holidays requires an excluded list and a makeup object")
+    candidate = deepcopy(holidays)
+    candidate["excluded"] = list(dict.fromkeys(_holiday_date(day) for day in excluded))
+    candidate["makeup"] = {_holiday_date(day): _iso_weekday(weekday)
+                           for day, weekday in makeup.items()}
+    return candidate
+
 
 class CourseModel(BaseJsonModel):
     def __init__(self, file_path: Path, registry: SemesterRegistry | None = None) -> None:
         super().__init__(file_path, DEFAULT_COURSES)
         self._registry = registry
+
+    def load(self) -> dict[str, Any]:
+        """Normalize legacy weekdays in memory after the disk fingerprint is recorded."""
+        data = super().load()
+        if self._loaded_future:
+            return data
+        for course in data.get("courses", []):
+            if isinstance(course, dict):
+                day = _course_weekday(course)
+                if day is not None:
+                    course["day_of_week"] = day
+        return data
 
     # ── 学期元信息（转发给注册表；`registry` 缺省时退化为"无学期"）──
 
@@ -87,13 +145,16 @@ class CourseModel(BaseJsonModel):
         return self._data.get("courses", [])
 
     def add_course(self, course: dict) -> str:
+        course = deepcopy(course)
+        slots = course.get("time_slots", [])
+        if not isinstance(slots, list) or any(not isinstance(slot, dict) for slot in slots):
+            raise ValueError("time_slots must be a list of objects")
+        course["day_of_week"] = _iso_weekday(course.get("day_of_week", 1))
         courses = self._data.setdefault("courses", [])
         course["id"] = course.get("id") or next_id("c", (c.get("id", "") for c in courses))
         course.setdefault("weeks", {"start": 1, "end": 20})
         course.setdefault("week_parity", "all")
-        course.setdefault("day_of_week", 1)
 
-        slots = course.get("time_slots", [])
         global_location = course.get("location", "")
         for slot in slots:
             slot.setdefault("location", global_location)
@@ -104,18 +165,27 @@ class CourseModel(BaseJsonModel):
     @staticmethod
     def get_teacher(course: dict, week: int | None = None) -> str:
         schedules = course.get("teacher_schedule")
-        if schedules and week is not None:
+        if isinstance(schedules, list) and week is not None:
             for ts in schedules:
+                if not isinstance(ts, dict):
+                    continue
                 weeks = ts.get("weeks", {})
-                w_start = weeks.get("start", 1)
-                w_end = weeks.get("end", 20)
-                if w_start <= week <= w_end:
-                    return ts.get("name", "")
-        return course.get("teacher", "")
+                if not isinstance(weeks, dict):
+                    continue
+                try:
+                    w_start = int(str(weeks.get("start", 1)).strip())
+                    w_end = int(str(weeks.get("end", 20)).strip())
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= w_start <= week <= w_end:
+                    return str(ts.get("name") or "")
+        return str(course.get("teacher") or "")
 
     def update_course(self, course_id: str, changes: dict) -> bool:
         for course in self._data.get("courses", []):
             if course.get("id") == course_id:
+                if "day_of_week" in changes:
+                    changes = {**changes, "day_of_week": _iso_weekday(changes["day_of_week"])}
                 course.update(changes)
                 return True
         return False
@@ -133,9 +203,10 @@ class CourseModel(BaseJsonModel):
         return is_active_week(course, week_number)
 
     def get_courses_for_day(self, day_of_week: int, week_number: int) -> list[dict]:
+        day_of_week = _iso_weekday(day_of_week)
         result = []
         for course in self._data.get("courses", []):
-            if course.get("day_of_week") != day_of_week:
+            if _course_weekday(course) != day_of_week:
                 continue
             if not self._is_active_week(course, week_number):
                 continue
@@ -143,10 +214,12 @@ class CourseModel(BaseJsonModel):
 
         def _first_start(course: dict) -> int:
             """第一节的开始节次（坏数据 → 0，排序仍稳定，不抛 IndexError/KeyError）。"""
-            slots = course.get("time_slots") or [{}]
+            slots = course.get("time_slots")
+            if not isinstance(slots, list) or not slots or not isinstance(slots[0], dict):
+                return 0
             try:
                 return int(slots[0].get("start", 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0
 
         result.sort(key=_first_start)
@@ -186,11 +259,13 @@ class CourseModel(BaseJsonModel):
 
     def add_holiday(self, excluded: list[str], makeup: dict[str, int]) -> None:
         """Record holidays. excluded: [\"2026-06-05\", ...], makeup: {\"2026-06-13\": 5} (date→day_of_week)."""
-        holidays = self._data.setdefault("holidays", {"excluded": [], "makeup": {}})
-        for day in excluded:
-            if day not in holidays["excluded"]:
-                holidays["excluded"].append(day)
-        holidays["makeup"].update(makeup)
+        candidate = _validated_holidays(self._data.get("holidays", {}))
+        incoming = _validated_holidays({"excluded": excluded, "makeup": makeup})
+        candidate["excluded"] = list(dict.fromkeys(candidate["excluded"] + incoming["excluded"]))
+        candidate["makeup"].update(incoming["makeup"])
+        if set(candidate["excluded"]).intersection(candidate["makeup"]):
+            raise ValueError("holiday excluded/makeup dates conflict")
+        self._data["holidays"] = candidate
 
     def clear_holidays(self) -> None:
         self._data["holidays"] = {"excluded": [], "makeup": {}}

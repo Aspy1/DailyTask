@@ -27,6 +27,7 @@ import shutil
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ STORE_DIR_NAME = "attachments"
 # `<>:"/\|?*` 与全部控制字符：Windows 上非法；POSIX 上也会让路径解析歧义
 _ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE = re.compile(r"\s+")
+_STAGING_NAME = re.compile(r"\.attachment-[0-9a-f]{32}\.part")
 # Windows 设备名（不分大小写、带不带扩展名都算）
 _RESERVED_NAMES = frozenset(
     ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
@@ -280,19 +282,22 @@ class AttachmentStore:
         if not self._inside_root(folder) or not folder.is_dir():
             return 0
         return sum(1 for p in folder.iterdir()
-                   if p.is_file() and not p.name.endswith(".part"))
+                   if p.is_file() and not _STAGING_NAME.fullmatch(p.name))
 
     def _copy_atomic(self, src: Path, target: Path, *, replace_missing: bool = False) -> None:
         """先写 `.part` 再 `os.replace` —— 中途失败不会留下半个文件。"""
         if replace_missing and target.is_file():
             return
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".part")
+        tmp = target.with_name(f".attachment-{uuid4().hex}.part")
         try:
             shutil.copyfile(src, tmp)
             os.replace(tmp, target)
         except OSError as e:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                e.add_note(f"Unable to remove staging file {tmp}: {cleanup_error}")
             raise AttachmentSourceRejected(f"复制失败：{src} → {target}") from e
 
     # ── 删除 ────────────────────────────────────────────────
@@ -345,13 +350,19 @@ class AttachmentStore:
         """
         referenced = _referenced_files(tasks)
         report: dict[str, list[str]] = {"task_dirs": [], "files": []}
-        if not self.root.is_dir():
+        try:
+            if not self.root.is_dir():
+                return report
+            folders = sorted(p for p in self.root.iterdir()
+                             if self._inside_root(p) and p.is_dir())
+        except OSError:
+            logger.warning("Unable to inspect attachment root: %s", self.root, exc_info=True)
             return report
-        for folder in sorted(p for p in self.root.iterdir() if p.is_dir()):
+        for folder in folders:
             if folder.name not in referenced:
                 report["task_dirs"].append(folder.name)
                 continue
-            report["files"] += _stray_files(folder, referenced[folder.name])
+            report["files"] += _stray_files(folder, referenced[folder.name], self._inside_root)
         return report
 
 
@@ -368,8 +379,13 @@ def _referenced_files(tasks: Iterable[dict]) -> dict[str, set[str]]:
     return referenced
 
 
-def _stray_files(folder: Path, referenced: set[str]) -> list[str]:
+def _stray_files(folder: Path, referenced: set[str],
+                 inside_root: Callable[[Path], bool]) -> list[str]:
     """已知任务目录里"索引没提过"的文件（相对 root 的 posix 路径）。"""
-    return [f"{folder.name}/{item.name}"
-            for item in sorted(p for p in folder.iterdir() if p.is_file())
-            if item.name not in referenced]
+    try:
+        return [f"{folder.name}/{item.name}"
+                for item in sorted(folder.iterdir())
+                if inside_root(item) and item.is_file() and item.name not in referenced]
+    except OSError:
+        logger.warning("Unable to inspect attachment directory: %s", folder, exc_info=True)
+        return []

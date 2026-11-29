@@ -44,9 +44,9 @@ class RegistryTests(unittest.TestCase):
                     self.assertFalse(any(char in path for char in "*?[]{}"), path)
                     self.assertTrue((ROOT / path).is_file(), path)
 
-    def test_real_registry_and_matrix_share_52_rules(self) -> None:
+    def test_real_registry_and_matrix_share_53_rules(self) -> None:
         rules = gov.load_rules()
-        self.assertEqual(len(rules), 52)
+        self.assertEqual(len(rules), 53)
         self.assertEqual(gov.validate_rules(rules), [])
         original = matrix.MATRIX.read_text(encoding="utf-8")
         self.assertEqual(matrix.update_matrix(original, rules), original)

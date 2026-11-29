@@ -2,11 +2,14 @@
 
 import ctypes
 import json
+import logging
 import os
 from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HOME = Path("D:/Dev/hermes-home")
 _MAX_STATE_BYTES = 65_536
@@ -59,7 +62,11 @@ def gateway_online(home: Path | None = None) -> bool:
     pid, birth = record.get("pid"), record.get("start_time")
     if type(pid) is not int or not 0 < pid < 2**32 or type(birth) is not int:
         return False
-    return _running_process_birth(pid) == birth
+    try:
+        return _running_process_birth(pid) == birth
+    except OSError:
+        logger.warning("Unable to query Hermes gateway process identity", exc_info=True)
+        return False
 
 
 def _start_detached(executable: Path, arguments: list[str], home: Path) -> bool:

@@ -15,7 +15,11 @@
 """
 
 import calendar
+import logging
+import math
 from datetime import date
+
+logger = logging.getLogger(__name__)
 
 BILLING_MONTHLY = "monthly"
 BILLING_INSTALLMENT = "installment"
@@ -41,11 +45,16 @@ def due_day_of(item: dict) -> int | None:
 
 
 def monthly_amount(item: dict) -> float:
-    """每期金额（元）。解析不了按 0 处理 —— 0 元的账单不该真去记账。"""
+    """每期有限非负金额；缺失按 0，坏值告警并按 0，0 元不记账。"""
     try:
-        return float(item.get("amount") or 0)
-    except (TypeError, ValueError):
+        amount = float(item.get("amount") or 0)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Invalid billing amount; treating as zero")
         return 0.0
+    if not math.isfinite(amount) or amount < 0:
+        logger.warning("Invalid billing amount; treating as zero")
+        return 0.0
+    return amount
 
 
 def is_active(item: dict) -> bool:
@@ -54,8 +63,12 @@ def is_active(item: dict) -> bool:
         return False
     if item.get("billing_active") is False:
         return False
+    try:
+        paid = paid_count(item)
+    except ValueError:
+        return False
     total = installments_of(item)
-    return total is None or paid_count(item) < total
+    return total is None or paid < total
 
 
 def installments_of(item: dict) -> int | None:
@@ -68,10 +81,12 @@ def installments_of(item: dict) -> int | None:
 
 
 def paid_count(item: dict) -> int:
-    try:
-        return max(0, int(item.get("paid_count") or 0))
-    except (TypeError, ValueError):
-        return 0
+    """缺失为 0；现有值须为非 bool 的非负整数，损坏则告警并拒绝。"""
+    count = item.get("paid_count", 0)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        logger.warning("Invalid billing paid_count; automatic charge disabled")
+        raise ValueError("paid_count must be a non-negative integer")
+    return count
 
 
 def remaining(item: dict) -> int | None:
@@ -97,12 +112,12 @@ def charged_this_month(item: dict, today: date) -> bool:
 
 
 def due_today(item: dict, today: date) -> bool:
-    """今天该扣吗：在扣、到了日子、这个月还没扣过。
+    """今天该扣吗：在扣、金额有效且大于零、到了日子、这个月还没扣过。
 
     **补扣**：应用那天没开 → 过了扣款日再打开也会扣一次（同月只一次），
     这样不会因为"那天没开机"就漏记一笔钱 ✓。
     """
-    if not is_active(item):
+    if not is_active(item) or monthly_amount(item) <= 0:
         return False
     day = charge_day_this_month(item, today)
     if day is None:
@@ -112,14 +127,18 @@ def due_today(item: dict, today: date) -> bool:
 
 def apply_charge(item: dict, today: date) -> dict:
     """把"扣了这一期"写回条目（**原地改**），返回给支出记录的摘要。纯计算，不存盘。"""
-    item["paid_count"] = paid_count(item) + 1
+    paid = paid_count(item)
+    amount = monthly_amount(item)
+    if amount <= 0:
+        raise ValueError("billing amount must be positive before charging")
+    item["paid_count"] = paid + 1
     item["last_charged_on"] = today.isoformat()
     total = installments_of(item)
     if total is not None and item["paid_count"] >= total:
         item["billing_active"] = False          # 扣完 → 停用并保留（用户口径）
     nth = item["paid_count"]
     return {"title": item.get("name", ""), "nth": nth, "total": total,
-            "amount": monthly_amount(item)}
+            "amount": amount}
 
 
 def charge_note(name: str, nth: int, total: int | None) -> str:

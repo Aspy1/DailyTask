@@ -41,7 +41,8 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 if __package__:
@@ -162,12 +163,17 @@ class Report:
 
 
 def iter_py(roots: tuple[str, ...] = CHECK_ROOTS) -> Iterator[Path]:
+    seen: set[Path] = set()
     for root in roots:
         base = ROOT / root
-        if not base.exists():
-            continue
+        if not base.is_dir():
+            raise ToolUnavailable(f"Required source directory unavailable: {root}")
         for f in sorted(base.rglob("*.py")):
-            if "__pycache__" not in f.parts:
+            if "__pycache__" in f.parts:
+                continue
+            key = f.resolve()
+            if key not in seen:
+                seen.add(key)
                 yield f
 
 
@@ -200,10 +206,7 @@ def check_sizes() -> dict[str, int]:
         lines = len(src.splitlines())
         if lines > LIMITS["file"]:
             over[f"file:{rel(f)}"] = lines
-        try:
-            tree = ast.parse(src)
-        except SyntaxError:
-            continue
+        tree = _parse(f, src)
         over.update(_decl_violations(tree, rel(f)))
     return over
 
@@ -223,10 +226,7 @@ def check_silent_swallow() -> list[str]:
     具名异常（`except (A, B): pass`）会漏，所以这里用 AST 兜住。"""
     hits = []
     for f in iter_py():
-        try:
-            tree = ast.parse(f.read_text(encoding="utf-8"))
-        except SyntaxError:
-            continue
+        tree = _parse(f)
         hits += [f"{rel(f)}:{n.lineno}" for n in ast.walk(tree)
                  if isinstance(n, ast.ExceptHandler) and _is_pass_only(n.body)]
     return hits
@@ -261,11 +261,13 @@ def _child_blocks(node: ast.AST) -> list[list[ast.stmt]]:
     return blocks
 
 
-def _parse(path: Path) -> ast.AST | None:
+def _parse(path: Path, source: str | None = None) -> ast.AST:
     try:
-        return ast.parse(path.read_text(encoding="utf-8"))
-    except SyntaxError:
-        return None
+        return ast.parse(path.read_text(encoding="utf-8") if source is None else source)
+    except SyntaxError as exc:
+        raise ToolUnavailable(f"{rel(path)}:{exc.lineno}: {exc.msg}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ToolUnavailable(f"{rel(path)}: {exc}") from exc
 
 
 def check_log_embedded() -> list[str]:
@@ -307,10 +309,12 @@ def check_log_sole_statement() -> list[str]:
 
 def check_token_names() -> list[str]:
     tokens = json.loads((ROOT / "design" / "tokens.json").read_text(encoding="utf-8"))
+    if not isinstance(tokens, dict) or not isinstance(tokens.get("colors"), dict):
+        raise ToolUnavailable("design/tokens.json: colors must be an object")
     bad = []
-    for mode, group in tokens.get("colors", {}).items():
+    for mode, group in tokens["colors"].items():
         if not isinstance(group, dict):
-            continue
+            raise ToolUnavailable(f"design/tokens.json: colors.{mode} must be an object")
         bad += [f"colors.{mode}.{key}" for key in group
                 if BAD_TOKEN_RE.match(key) or "radius" in key]
     return sorted(bad)
@@ -361,10 +365,7 @@ def _dict_key_ids(tree: ast.AST) -> set[int]:
 
 def _count_cn_in_file(f: Path) -> int:
     """未国际化的中文字面量：排除 docstring、`tr(...)` 实参、日志实参、字典键。"""
-    try:
-        tree = ast.parse(f.read_text(encoding="utf-8"))
-    except SyntaxError:
-        return 0
+    tree = _parse(f)
     skip = (_docstring_ids(tree) | _tr_arg_ids(tree)
             | _log_arg_ids(tree) | _dict_key_ids(tree))
     return sum(1 for n in ast.walk(tree)
@@ -374,8 +375,10 @@ def _count_cn_in_file(f: Path) -> int:
 
 def _ui_py_files() -> Iterator[Path]:
     """度量范围内的界面文件：`src/ui/**` + 应用入口。"""
-    yield from (f for f in UI_DIR.rglob("*.py") if "__pycache__" not in f.parts)
-    yield from (f for f in UI_EXTRA_FILES if f.exists())
+    if not UI_DIR.is_dir() or any(not f.is_file() for f in UI_EXTRA_FILES):
+        raise ToolUnavailable(f"Required UI sources unavailable: {(UI_DIR, *UI_EXTRA_FILES)}")
+    files = (f for f in UI_DIR.rglob("*.py") if "__pycache__" not in f.parts)
+    yield from dict.fromkeys(f.resolve() for f in (*files, *UI_EXTRA_FILES))
 
 
 def count_ui_chinese_literals() -> int:
@@ -602,9 +605,9 @@ def report_baseline_tokens(rep: Report, current: list[str], base: list[str]) -> 
 
 
 def report_i18n(rep: Report, per_file: dict[str, int], base) -> None:
-    """按**文件指纹**比存量 —— 只比总数会放过"这里少一处、那里多一处"（审查的门禁边界）。
-
-    老格式（纯数字）→ 只做总数比较（兼容一次），但会提示"建议重写基线"。
+    """按文件比较未国际化中文字面量的数量，不追踪单条文案的身份。
+    同文件替换且数量未增加时允许；跨文件新增仍会拦截。
+    老格式（纯数字）仅比较总数。
     """
     total = sum(per_file.values())
     if isinstance(base, dict):
@@ -656,6 +659,18 @@ def _report_tool_result(rep: Report, name: str, status: str, output: str) -> Non
         rep.fail(name, output.splitlines()[0] if output else "")
 
 
+def _atomic_write_baseline(path: Path, text: str) -> None:
+    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def write_baseline() -> None:
     sizes = check_sizes()
     tokens_bad = check_token_names()
@@ -667,24 +682,17 @@ def write_baseline() -> None:
         "ui_chinese_literals": ui_cn,
         "log_sole_statement": len(check_log_sole_statement()),
     }
-    BASELINE_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8", newline="")
-
-    try:
-        scan = run_secrets_scan()
-    except ToolUnavailable as exc:
-        scan = None
-        baseline_note = f"detect-secrets 无法执行（{exc}），密钥基线未刷新"
-    if scan is not None:
-        # 丢掉 `generated_at`：否则每次刷新都会产生一行"假改动"，把 diff 弄脏
-        scan.pop("generated_at", None)
-        SECRETS_BASELINE.write_text(
-            json.dumps(scan, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8", newline="")
-        known = sum(len(v) for v in scan.get("results", {}).values())
-        baseline_note = f"密钥基线已刷新（{known} 处已知/误报）"
-
+    scan = run_secrets_scan()
+    # 丢掉 `generated_at`：否则每次刷新都会产生一行"假改动"，把 diff 弄脏
+    scan.pop("generated_at", None)
+    prepared = (
+        (BASELINE_FILE, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
+        (SECRETS_BASELINE, json.dumps(scan, ensure_ascii=False, indent=2) + "\n"),
+    )
+    for path, text in prepared:
+        _atomic_write_baseline(path, text)
+    known = sum(len(v) for v in scan.get("results", {}).values())
+    baseline_note = f"密钥基线已刷新（{known} 处已知/误报）"
     print(f"已写入 {rel(BASELINE_FILE)}：尺寸 {len(sizes)} 项 / "
           f"令牌命名 {len(tokens_bad)} 项 / i18n 中文字面量 {sum(ui_cn.values())} 处 / "
           f"块内唯一日志 {payload['log_sole_statement']} 处；{baseline_note}")
@@ -696,14 +704,21 @@ def report_items(rep: Report, tag: str, ok_text: str, items: list[str]) -> None:
         rep.pass_(tag)
         return
     rep.lines += [f"            {item}" for item in items]
-    rep.failures += [f"{tag} {item}" for item in items]
-    rep.fail(tag, items[0])
+    for item in items:
+        rep.fail(tag, item)
 
 
 def _configure_stdout() -> None:
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, OSError):
             stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _report_check(rep: Report, tag: str, check: Callable[[], None]) -> None:
+    try:
+        check()
+    except ToolUnavailable as exc:
+        rep.unavailable(tag, str(exc))
 
 
 def evaluate(with_tools: bool = True) -> Report:
@@ -721,18 +736,25 @@ def evaluate(with_tools: bool = True) -> Report:
     else:
         rep.add("BASELINE  存量基线文件存在")
         rep.pass_("BASELINE")
-    report_baseline_sizes(rep, check_sizes(), baseline.get("sizes", {}))
-    rep.must_zero("SILENT", "`except: pass`", check_silent_swallow())
-    rep.must_zero("ID-GEN", "`len()+1` 生成 ID", check_id_generation())
+    _report_check(rep, "SIZE", lambda: report_baseline_sizes(
+        rep, check_sizes(), baseline.get("sizes", {})))
+    _report_check(rep, "SILENT", lambda: rep.must_zero(
+        "SILENT", "`except: pass`", check_silent_swallow()))
+    _report_check(rep, "ID-GEN", lambda: rep.must_zero(
+        "ID-GEN", "`len()+1` 生成 ID", check_id_generation()))
     rep.must_zero("DATA-WRITE", "白名单外直接写 data JSON（棘轮）", data_write_violations(ROOT))
     rep.must_zero("REDLINE", "单实例 key 与托盘闪烁 AST", check_redlines(ROOT))
     for finding in magic_report(ROOT):
         rep.add(f"MAGIC      仅报告：{finding}")
-    rep.must_zero("LOG-STRIP", "日志嵌在表达式里", check_log_embedded())
-    report_baseline_count(rep, "LOG-ONLY", "日志是块内唯一语句",
-                          len(check_log_sole_statement()), baseline.get("log_sole_statement"))
-    report_baseline_tokens(rep, check_token_names(), baseline.get("token_names", []))
-    report_i18n(rep, count_ui_chinese_literals_by_file(), baseline.get("ui_chinese_literals"))
+    _report_check(rep, "LOG-STRIP", lambda: rep.must_zero(
+        "LOG-STRIP", "日志嵌在表达式里", check_log_embedded()))
+    _report_check(rep, "LOG-ONLY", lambda: report_baseline_count(
+        rep, "LOG-ONLY", "日志是块内唯一语句",
+        len(check_log_sole_statement()), baseline.get("log_sole_statement")))
+    _report_check(rep, "TOKEN-NAME", lambda: report_baseline_tokens(
+        rep, check_token_names(), baseline.get("token_names", [])))
+    _report_check(rep, "I18N", lambda: report_i18n(
+        rep, count_ui_chinese_literals_by_file(), baseline.get("ui_chinese_literals")))
     report_git_checks(rep)
     if not with_tools:
         rep.add("（外部工具已跳过：由 CI 的 check_quality 步骤负责）")
@@ -746,11 +768,17 @@ def main(argv: list[str] | None = None) -> int:
     _configure_stdout()
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--strict", action="store_true", help="有违规时退出 1（CI）")
-    ap.add_argument("--write-baseline", action="store_true", help="按当前状态重写存量台账")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--strict", action="store_true", help="有违规时退出 1（CI）")
+    modes.add_argument("--write-baseline", action="store_true", help="按当前状态重写存量台账")
     args = ap.parse_args(argv)
     if args.write_baseline:
-        write_baseline()
+        try:
+            write_baseline()
+        except (ToolUnavailable, OSError) as exc:
+            print(f"基线刷新失败（{BASELINE_FILE} / {SECRETS_BASELINE} 可能已部分发布）：{exc}",
+                  file=sys.stderr)
+            return 1
         return 0
 
     rep = evaluate()

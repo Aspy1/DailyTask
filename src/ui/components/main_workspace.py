@@ -314,6 +314,17 @@ class MainWorkspace(QWidget):
             refresh()
 
     @staticmethod
+    def _call_panel_hook(key: str, panel: object, hook_name: str, *args: object, **kwargs: object) -> None:
+        """逐页调用钩子；失败带页面键记录，后续页面仍可刷新。"""
+        try:
+            hook = getattr(panel, hook_name, None)
+            if callable(hook):
+                hook(*args, **kwargs)
+        except Exception:
+            logger.exception("MainWorkspace %s failed for %s", hook_name, key)
+            return
+
+    @staticmethod
     def _fade_target(panel: QWidget) -> QWidget:
         """淡入的目标控件：面板可指定 `fade_target()`（内容区），默认整个面板。"""
         target = getattr(panel, "fade_target", None)
@@ -355,7 +366,7 @@ class MainWorkspace(QWidget):
         逐事件分派会让同一面板被刷多次（`task` + `task_status` 都要刷作业面板）——
         合并的意义就在这里：同一批数据只重画一遍。
         """
-        self._schedule_view._refresh()
+        self._call_panel_hook("schedule", self._schedule_view, "_refresh")
         domains: set[str] = set()
         include_unknown = False
         for event in events:
@@ -371,32 +382,24 @@ class MainWorkspace(QWidget):
             if domain is None:
                 continue
             # 判断在这里做完，槽只负责"刷 or 攒着"（不再重复分派）
-            slot.notify(events[-1] if events else "", decided=domain in domains)
+            self._call_panel_hook(key, slot, "notify", events[-1] if events else "",
+                                  decided=domain in domains)
         for key, panel in self._built.items():
             if key not in self._slots and KEY_TO_DOMAIN.get(key) in domains:
-                self._refresh_panel(panel)
+                self._call_panel_hook(key, panel, "_refresh")
 
     def refresh_theme(self) -> None:
         # 自身底色也是构造时写死的，换主题必须重刷（否则内容区留着旧主题色）
         self.setStyleSheet(
             f"#workspace {{ background-color: {surface_color('transition')}; }}")
         # 已构造的延迟面板（没构造的建出来就是新主题，不必唤起来）
-        for slot in self._slots.values():
-            slot.refresh_theme()
+        for key, slot in self._slots.items():
+            self._call_panel_hook(key, slot, "refresh_theme")
         for key, panel in self._built.items():
             if key not in self._slots:
-                hook = getattr(panel, "refresh_theme", None)
-                if callable(hook):
-                    hook()
+                self._call_panel_hook(key, panel, "refresh_theme")
         for attr in ("_schedule_view", "_meal_panel", "_settings_panel"):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            if hasattr(w, "refresh_theme") and callable(w.refresh_theme):
-                try:
-                    w.refresh_theme()
-                except Exception:
-                    logger.debug("MainWorkspace.refresh_theme 中忽略异常", exc_info=True)
+            self._call_panel_hook(attr, getattr(self, attr, None), "refresh_theme")
 
     @property
     def course_panel(self) -> CoursePanel:

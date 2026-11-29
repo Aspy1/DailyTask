@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.i18n.loader import tr
+from src.models.coerce import as_int
 from src.models.course import PERIOD_TIMES, schedule_date
 from src.services.data_manager import DataManager
 from src.services.settings_manager import SettingsManager
@@ -37,6 +38,19 @@ from src.ui.widgets.semester_dialog import SemesterDialog
 from src.ui.widgets.weather_dialog import WeatherDetailDialog
 
 logger = logging.getLogger(__name__)
+
+
+def _status_slot_bounds(slot: object) -> tuple[int, int] | None:
+    """Reuse model coercion and validate both bounds before indexing."""
+    if not isinstance(slot, dict):
+        return None
+    try:
+        start, end = as_int(slot.get("start")), as_int(slot.get("end"))
+    except (ValueError, OverflowError):
+        return None
+    if start is None or end is None:
+        return None
+    return (start, end) if 1 <= start <= end <= len(PERIOD_TIMES) else None
 
 
 def _statusbar_sep(c: dict) -> QLabel:
@@ -299,11 +313,16 @@ class MainWindow(QMainWindow):
 
 
     def _refresh_status(self) -> None:
-        self._update_date()
-        self._update_next_course()
-        self._update_expense()
-        self._update_habit_count()
-        self._update_exam_alert()
+        failures = []
+        for name in ("_update_date", "_update_next_course", "_update_expense",
+                     "_update_habit_count", "_update_exam_alert"):
+            try:
+                getattr(self, name)()
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"{name}: {exc}")
+        if failures:
+            detail = "; ".join(failures)
+            logger.warning("Status refresh failed: %s", detail)
 
     def _on_data_changed(self, _action: str = "") -> None:
         """数据变更时刷新状态栏（`data_changed` 带一个字符串参数，故用带参槽）。"""
@@ -330,7 +349,7 @@ class MainWindow(QMainWindow):
                                      "day.thursday", "day.friday", "day.saturday",
                                      "day.sunday")]
         self._date_label.setText(
-            f"{day_names[now.weekday()]} {now.strftime('%H:%M')}  |  {date.today().isoformat()}")
+            f"{day_names[now.weekday()]} {now.strftime('%H:%M')}  |  {now.date().isoformat()}")
 
     def _render_semester(self) -> None:
         """状态栏的学期片段（**唯一口径**见 `models/semester.py`）。
@@ -374,15 +393,19 @@ class MainWindow(QMainWindow):
         """把课程列表解析为 (开始时间, 结束时间, 课程) 并按开始时间排序。"""
         entries = []
         for c in courses:
-            slots = c.get("time_slots", [])
+            slots = []
+            for slot in c.get("time_slots", []) or []:
+                bounds = _status_slot_bounds(slot)
+                if bounds is None:
+                    logger.warning("Skipping invalid course time slot: %r", slot)
+                    continue
+                slots.append(bounds)
             if not slots:
                 continue
-            first = min(s["start"] for s in slots) - 1
-            last = max(s["end"] for s in slots) - 1
-            if first < 0 or first >= len(PERIOD_TIMES):
-                continue
+            first = min(s[0] for s in slots) - 1
+            last = max(s[1] for s in slots) - 1
             start_str, _ = PERIOD_TIMES[first]
-            _, end_str = PERIOD_TIMES[min(last, len(PERIOD_TIMES) - 1)]
+            _, end_str = PERIOD_TIMES[last]
             entries.append(
                 (time.fromisoformat(start_str), time.fromisoformat(end_str), c))
         entries.sort(key=lambda e: e[0])
