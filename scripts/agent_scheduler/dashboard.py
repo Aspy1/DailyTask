@@ -66,12 +66,16 @@ def _last_progress(job_dir: Path) -> str:
 def _elapsed(started: str) -> str:
     if not started:
         return ""
+    now = datetime.now()
     try:
-        start = datetime.strptime(started, "%m-%d %H:%M:%S")
+        # 带上年份再解析：不带年份的格式在 3.14 会报 DeprecationWarning
+        start = datetime.strptime(f"{now.year}-{started}", "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return ""
-    start = start.replace(year=datetime.now().year)
-    minutes = int((datetime.now() - start).total_seconds() // 60)
+    if start > now:
+        # 跨年：日志是 12-31，当前已是 1 月
+        start = start.replace(year=now.year - 1)
+    minutes = int((now - start).total_seconds() // 60)
     return f"{minutes} 分钟" if minutes < 60 else f"{minutes // 60} 小时 {minutes % 60} 分"
 
 
