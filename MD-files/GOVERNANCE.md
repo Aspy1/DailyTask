@@ -44,7 +44,7 @@
 | 顶层目录与根文件受控 | 白名单外的新目录/文件数 | `check_quality.py` TOP-DIR | 阻断 |
 | 分层依赖方向 `ui → services → models`，禁止反向 | 违约 import 数 | `check_quality.py` IMPORT-LINTER（契约在 `.importlinter`） | 阻断 |
 | 模块之间无循环依赖 | 新增环内边 / 基线过期条数 | `check_import_cycles.py --strict --baseline` | 棘轮 |
-| 模块通过公开入口互相调用 | 跨边界调用是否符合设计 | 流程复核；S-04 尚未自动检查 | 报告 |
+| 模块通过公开入口互相调用 | 新增私有符号 / facade 旁路 / 方向例外数 | `check_public_api.py --strict --policy --baseline` | 棘轮 |
 
 ### 2.2 令牌化与参数化（T）
 
@@ -181,7 +181,7 @@ w51 容器实测：登记 49 条，其中 auto 31 条、model 14 条、policy 4 
 也不证明外部工具已成功运行。C-07 尚缺真实 Ruff 存量报告；P-01 默认可选；
 T-06 仅报告；D-05 只做静态路径与 argparse 参数预检，不验证运行时依赖。
 
-policy 的 S-04（公开边界）、C-08（重复率）尚缺自动检查；S-03 已接入棘轮，
+policy 的 C-08（重复率）尚缺自动检查；S-03/S-04 已接入棘轮，
 P-02 由运行环境约束。未覆盖的 auto 集合按 `governance_baseline.json` 棘轮比较，
 不会把 model/policy 算成自动覆盖。
 
@@ -189,7 +189,7 @@ P-02 由运行环境约束。未覆盖的 auto 集合按 `governance_baseline.js
 
 1. **S-03 循环依赖**：已接入 `check_import_cycles.py --strict --baseline`（新增环或基线过期失败）；后续拆环时同步缩小基线，清空后再评估 block。
 2. **C-07 分支/参数/语句限制**：现有 30 文件逐规则豁免依据 HEAD 与工作区一致的 43 函数 AST 计数（见 w51 改动清单）；宿主须取得启用/停用豁免的真实 Ruff 诊断，比对清单、删除多余豁免并修复遗漏，不能整目录豁免。
-3. **S-04 公开边界 / C-08 重复率**：确定检查工具与范围，加入正反例测试后才能改成 auto。
+3. **C-08 重复率**：确定报告器与基线口径，加入正反例测试后再决定 ratchet。
 4. **T-06 魔法数字**：先复核候选、确认集中化范围；没有稳定规则前保持报告。
 
 宿主验收与后续项的完成条件集中在 `PLAN.md` 的 w51 节。容器无项目 venv，
