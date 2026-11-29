@@ -5,10 +5,15 @@
 """
 
 
+import logging
+
+import pytest
+
 from src.services.data_manager import DataManager
 from src.services.settings_manager import SettingsManager
-from src.ui.components.main_workspace import MainWorkspace
+from src.ui.components.main_workspace import EVENT_PANELS, KEY_TO_DOMAIN, MainWorkspace
 from src.ui.components.refresh_coalescer import RefreshCoalescer
+from src.ui.panels.task_cells import TITLE_COL
 
 
 class _Plugins:
@@ -43,6 +48,8 @@ def test_coalescer_batches_same_round_events(qapp) -> None:
 
     for event in ("task", "task_status", "task"):
         coalescer.request(event)
+    assert seen == [], "事件队列推进前不得同步派发"
+    assert coalescer.apply_count == 0
     _drain(qapp)
 
     assert len(seen) == 1, seen
@@ -80,6 +87,55 @@ def test_coalescer_survives_a_failing_apply(qapp, caplog) -> None:
     coalescer.request("expense")
     _drain(qapp)
     assert coalescer.apply_count == 3
+    assert calls == [["task"], ["task"], ["task", "expense"]]
+    assert coalescer.failed_count == 3
+    errors = [record for record in caplog.records
+              if record.name == RefreshCoalescer.__module__]
+    assert len(errors) == 3
+    assert all(record.levelno == logging.ERROR and record.exc_info for record in errors)
+
+
+def test_coalescer_retries_failed_batch_then_recovers(qapp, caplog) -> None:
+    """失败批次随下一次请求重试，成功后不再污染后续批次。"""
+    calls: list[list[str]] = []
+    applied: list[list[str]] = []
+    failure = RuntimeError("first apply failed")
+
+    def flaky(events: list[str]) -> None:
+        calls.append(events)
+        if len(calls) == 1:
+            raise failure
+        applied.append(events)
+
+    coalescer = RefreshCoalescer(flaky)
+    coalescer.request("task")
+    assert calls == []
+    _drain(qapp)
+    assert calls == [["task"]]
+    assert applied == []
+    assert coalescer.pending == ["task"]
+
+    coalescer.request("expense")
+    assert calls == [["task"]]
+    _drain(qapp)
+    assert calls == [["task"], ["task", "expense"]]
+    assert applied == [["task", "expense"]]
+    assert coalescer.pending == []
+
+    coalescer.request("inventory")
+    _drain(qapp)
+    assert calls == [["task"], ["task", "expense"], ["inventory"]]
+    assert applied == [["task", "expense"], ["inventory"]]
+    assert coalescer.pending == []
+    assert coalescer.apply_count == 3
+    assert coalescer.failed_count == 1
+    errors = [record for record in caplog.records
+              if record.name == RefreshCoalescer.__module__]
+    assert len(errors) == 1
+    assert errors[0].levelno == logging.ERROR
+    assert errors[0].exc_info is not None
+    assert errors[0].exc_info[1] is failure
+    assert errors[0].args == (["task"],)
 
 
 # ── 接到工作区上：行为不变、次数下降 ────────────────────────
@@ -105,6 +161,8 @@ def test_burst_of_events_refreshes_the_panel_once(tmp_path, qapp, monkeypatch) -
     ws._dm.data_changed.emit("ai_action")
     ws._dm.data_changed.emit("ai_action")
     ws._dm.data_changed.emit("ai_undo")
+    assert refreshes["n"] == 0, "批量广播不得在队列推进前重建面板"
+    assert ws._coalescer.apply_count == 0
     _drain(qapp)
 
     assert refreshes["n"] == 1, f"同一轮被刷了 {refreshes['n']} 次"
@@ -168,3 +226,96 @@ def test_blanket_event_still_refreshes_everything(tmp_path, qapp, monkeypatch) -
     _drain(qapp)
 
     assert sorted(hits) == ["exams", "expenses", "inventory", "tasks"], hits
+
+
+def test_coalesced_burst_reads_latest_data(sandbox, qapp, monkeypatch) -> None:
+    """批量信号之间更新同一条记录，只重建一次并显示最终标题。"""
+    ws = _workspace(sandbox)
+    task_id = ws._dm.tasks.add({"title": "before batch"})
+    assert ws._dm.tasks.save()
+    ws.switch_to("tasks")
+    panel = ws._built["tasks"]
+    table = panel._table
+    assert table.rowCount() == 1
+    assert table.item(0, TITLE_COL).text() == "before batch"
+    refreshes: list[int] = []
+    original = panel._rebuild_rows
+
+    def counting() -> None:
+        refreshes.append(1)
+        original()
+
+    monkeypatch.setattr(panel, "_rebuild_rows", counting)
+    ws._dm.data_changed.emit("ai_action")
+    assert refreshes == []
+    assert ws._dm.tasks.update(task_id, {"title": "between requests"})
+    assert ws._dm.tasks.save()
+    ws._dm.data_changed.emit("ai_action")
+    assert ws._dm.tasks.update(task_id, {"title": "latest batch"})
+    assert ws._dm.tasks.save()
+    ws._dm.data_changed.emit("ai_undo")
+
+    assert refreshes == []
+    assert table.item(0, TITLE_COL).text() == "before batch"
+    assert ws._coalescer.pending == ["ai_action", "ai_undo"]
+    _drain(qapp)
+
+    assert refreshes == [1]
+    assert ws._coalescer.apply_count == 1
+    assert table.rowCount() == 1
+    assert table.item(0, TITLE_COL).text() == "latest batch"
+    _drain(qapp)
+    assert refreshes == [1], "队列清空后不得再次重建"
+
+
+def test_coalescer_merges_domains_without_refreshing_unrelated_panels(
+    sandbox, qapp, monkeypatch,
+) -> None:
+    """直接走工作区合并器，既保留所有域，也不多刷无关域。"""
+    ws = _workspace(sandbox)
+    hits: list[str] = []
+    for key in ("tasks", "expenses", "exams"):
+        ws.switch_to(key)
+    for key in ("tasks", "expenses", "exams"):
+        monkeypatch.setattr(ws._built[key], "_refresh",
+                            lambda *a, _key=key, **k: hits.append(_key))
+
+    for event in ("task", "expense", "task_status", "expense"):
+        ws._coalescer.request(event)
+    assert hits == []
+    assert ws._coalescer.apply_count == 0
+    assert ws._coalescer.pending == ["task", "expense", "task_status"]
+    _drain(qapp)
+
+    assert sorted(hits) == ["expenses", "tasks"], hits
+    assert ws._coalescer.apply_count == 1
+    assert ws._coalescer.pending == []
+    _drain(qapp)
+    assert sorted(hits) == ["expenses", "tasks"], hits
+
+
+@pytest.mark.parametrize("event", ("external", "unregistered_refresh_event"))
+def test_blanket_events_refresh_all_mapped_domains(sandbox, qapp, monkeypatch, event) -> None:
+    """登记的全刷事件及未知事件都覆盖全部业务域和日程。"""
+    assert "unregistered_refresh_event" not in EVENT_PANELS
+    assert set(KEY_TO_DOMAIN.values()) == {
+        "task", "exam", "habit", "routine", "study", "expense", "inventory",
+    }
+    ws = _workspace(sandbox)
+    for key in KEY_TO_DOMAIN:
+        ws.switch_to(key)
+    hits: list[str] = []
+    for key, domain in KEY_TO_DOMAIN.items():
+        monkeypatch.setattr(ws._built[key], "_refresh",
+                            lambda *a, _domain=domain, **k: hits.append(_domain))
+    schedule_hits: list[int] = []
+    monkeypatch.setattr(ws._schedule_view, "_refresh",
+                        lambda *a, **k: schedule_hits.append(1))
+
+    ws._dm.data_changed.emit(event)
+
+    assert sorted(hits) == sorted(KEY_TO_DOMAIN.values()), hits
+    assert schedule_hits == [1]
+    _drain(qapp)
+    assert sorted(hits) == sorted(KEY_TO_DOMAIN.values()), hits
+    assert schedule_hits == [1]

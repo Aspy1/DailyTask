@@ -87,7 +87,7 @@ class HintBar(FlowGrid):
     def _blink_qss(c: dict) -> str:
         """闪烁的"亮"半周：换成强调色底，和普通提示区分开。"""
         return (f"QPushButton {{ background-color: {c['accent_bg']};"
-                f" color: {c['accent_text']}; border: 1px solid {c['accent']};"
+                f" color: {c['accent_text']}; border: none;"
                 f" border-radius: 8px; padding: 4px 10px; font-size: {SIZE_BODY_S}px; }}")
 
     @staticmethod
@@ -142,9 +142,11 @@ class HintBar(FlowGrid):
     def _toggle_blink(self, active: bool) -> None:
         """有会闪的提示才开定时器；没有就停掉（省电、也免打扰）。"""
         if active:
-            self._blink_timer.start()
+            if not self._blink_timer.isActive():
+                self._blink_timer.start()
             return
-        self._blink_timer.stop()
+        if self._blink_timer.isActive():
+            self._blink_timer.stop()
         self._blink_on = False
 
     def _blink_tick(self) -> None:
@@ -156,6 +158,9 @@ class HintBar(FlowGrid):
                                else self._chip_qss(level, c))
 
     def _dismiss(self, key: str) -> None:
+        today = date.today().isoformat()
+        if self._dismissed_on != today:
+            self._dismissed.clear()
+        self._dismissed_on = today
         self._dismissed.add(key)
-        self._dismissed_on = date.today().isoformat()
         self.show_hints(self._hints)

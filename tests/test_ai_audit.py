@@ -393,3 +393,10 @@ def test_write_failure_does_not_raise(tmp_path) -> None:
     """审计写失败不能把主流程带崩（日志是旁路证据）。"""
     log = ai_audit.AuditLog(tmp_path / "nope" / "deep" / "a.jsonl")
     assert log.append("misc", value=1)["value"] == 1
+
+
+def test_opaque_ids_are_not_redacted_as_phone_numbers() -> None:
+    from src.services import ai_audit
+
+    payload = {"gesture_id": "c19945454302be4d", "request_id": "r19945454302be4d"}
+    assert ai_audit.redact(payload) == payload

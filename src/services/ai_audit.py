@@ -43,6 +43,7 @@ _PII_KEYS = frozenset({
     "phone", "mobile", "tel", "telephone", "phone_number",
     "username", "user_name", "account", "email",
 })
+_SAFE_KEYS = frozenset({"gesture_id", "request_id", "snapshot_id"})
 _SECRET_KEYS = frozenset({
     "api_key", "apikey", "key", "secret", "token", "access_token",
     "password", "passwd", "authorization", "cookie", "auth",
@@ -120,6 +121,8 @@ def user_summary(text: str) -> dict[str, Any]:
 def _redact_pair(key: object, item: Any, depth: int) -> Any:
     """单个字段的脱敏规则（键名 → 值）。"""
     name = str(key).lower()
+    if name in _SAFE_KEYS:
+        return item
     if name in _PII_KEYS or name in _SECRET_KEYS:
         return REDACTED
     if name == "command" and isinstance(item, str):
