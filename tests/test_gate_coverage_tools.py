@@ -108,3 +108,9 @@ def test_diff_changed_lines_parses_hunks(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_module_imports_are_side_effect_free() -> None:
     assert cov.__name__ == "scripts.check_diff_coverage"
     assert touch.__name__ == "scripts.check_touch_it_fix"
+
+
+def test_relevant_skips_agent_scheduler_and_non_python() -> None:
+    assert cov._relevant("src/a.py")
+    assert not cov._relevant("scripts/agent_scheduler/scheduler.py")
+    assert not cov._relevant("docs/a.md")

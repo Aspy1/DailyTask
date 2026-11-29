@@ -89,8 +89,9 @@ class ToolUnavailable(RuntimeError):
 TOOLS = (("VULTURE", ["vulture", "src", "scripts", "plugins", "--min-confidence", "80"]),
          ("RADON", ["radon", "cc", "-n", "C", "-s",
                     # 验收脚本是**线性清单**（80 个断言按顺序走一遍），复杂度天然很高，
-                    # 与 tests/ 同性质（不是产品代码）→ 显式排除，不隐藏
-                    "--exclude", "scripts/acceptance_check.py",
+                    # 与 tests/ 同性质（不是产品代码）→ 显式排除，不隐藏。
+                    # agent_scheduler 是本机跑批/看板工具，不是产品代码，同样显式排除。
+                    "--exclude", "scripts/acceptance_check.py,scripts/agent_scheduler/*",
                     "src", "scripts", "plugins"]))
 # 控制台脚本类工具（不能 `-m` 运行）：(名称, 可执行名, 参数)
 CONSOLE_TOOLS = (

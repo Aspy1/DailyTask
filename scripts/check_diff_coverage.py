@@ -29,6 +29,12 @@ ROOT = Path(__file__).resolve().parent.parent
 HUNK = re.compile(r"^\+\+\+ b/(.+)$")
 RANGE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 CHECK_PREFIXES = ("src/", "scripts/")
+# 本机调度/看板工具，不是产品代码：与 quality 的 radon 排除保持一致
+EXCLUDE_PREFIXES = ("scripts/agent_scheduler/",)
+
+
+def _relevant(path: str) -> bool:
+    return path.endswith(".py") and not path.startswith(EXCLUDE_PREFIXES)
 
 
 def git(args: list[str]) -> str:
@@ -50,14 +56,14 @@ def changed_lines(base: str) -> dict[str, set[int]]:
             path = match.group(1)
             continue
         range_match = RANGE.match(line)
-        if range_match and path.endswith(".py"):
+        if range_match and _relevant(path):
             start = int(range_match.group(1))
             count = int(range_match.group(2) or "1")
             if count:
                 result.setdefault(path, set()).update(range(start, start + count))
     for line in git(["ls-files", "--others", "--exclude-standard"]).splitlines():
         path = line.strip()
-        if not path.endswith(".py"):
+        if not _relevant(path):
             continue
         full = ROOT / path
         if full.exists():

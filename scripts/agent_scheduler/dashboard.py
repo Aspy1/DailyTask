@@ -1,0 +1,217 @@
+# ruff: noqa: ANN002, ANN202
+"""并发调度看板：只读 state / 结果.csv / 决策台账 / 波次报告，起一个本地网页。
+
+单独运行：
+    python dashboard.py --state state-wave3.json --port 8765
+
+调度器加 `--dashboard-port 8765` 会自动在后台线程拉起同一块看板。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import json
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+WORKSPACE = Path(r"D:\ClaudeCoding\星驰docker\workspace\日程规划")
+STATE_DIR = WORKSPACE / "复盘记录" / "调度"
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _result_counts(job_dir: Path) -> dict[str, int]:
+    counts = {"fixed": 0, "blocked": 0, "skip": 0, "other": 0}
+    path = WORKSPACE / job_dir / "结果.csv"
+    if not path.exists():
+        return counts
+    try:
+        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return counts
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        status = line.split(",", 1)[1].strip().split(",", 1)[0] if "," in line else ""
+        counts[status if status in counts else "other"] += 1
+    return counts
+
+
+def _last_progress(job_dir: Path) -> str:
+    path = WORKSPACE / job_dir / "接力" / "交接.md"
+    if not path.exists():
+        return ""
+    try:
+        lines = [line.strip() for line in path.read_text(
+            encoding="utf-8", errors="replace").splitlines() if line.strip()]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if line not in {"DONE", "# 交接文档"}:
+            return line[:120]
+    return ""
+
+
+def _elapsed(started: str) -> str:
+    if not started:
+        return ""
+    try:
+        start = datetime.strptime(started, "%m-%d %H:%M:%S")
+    except ValueError:
+        return ""
+    start = start.replace(year=datetime.now().year)
+    minutes = int((datetime.now() - start).total_seconds() // 60)
+    return f"{minutes} 分钟" if minutes < 60 else f"{minutes // 60} 小时 {minutes % 60} 分"
+
+
+def collect(state_path: Path) -> dict:
+    jobs = (_read_json(state_path, {}) or {}).get("jobs", {})
+    counts = {"pending": 0, "running": 0, "done": 0, "failed": 0}
+    totals = {"fixed": 0, "blocked": 0, "skip": 0}
+    running, pending = [], []
+    for job_id, job in jobs.items():
+        status = job.get("status", "pending")
+        counts[status] = counts.get(status, 0) + 1
+        if status == "running":
+            row = _result_counts(Path(job["dir"]))
+            running.append({
+                "id": job_id,
+                "files": job.get("files", []),
+                "started": job.get("started", ""),
+                "elapsed": _elapsed(job.get("started", "")),
+                "fixed": row["fixed"],
+                "blocked": row["blocked"],
+                "progress": _last_progress(Path(job["dir"])),
+            })
+        elif status == "pending":
+            pending.append(job_id)
+        for key in totals:
+            totals[key] += _result_counts(Path(job["dir"]))[key]
+    ledger = []
+    ledger_path = state_path.parent / "决策台账.csv"
+    if ledger_path.exists():
+        for row in csv.DictReader(ledger_path.open(encoding="utf-8-sig")):
+            if row.get("status") == "pending":
+                ledger.append({"id": row["id"], "kind": row["kind"],
+                               "question": row["question"][:120]})
+    waves = []
+    for path in sorted(state_path.parent.glob("wave-*-report.json")):
+        data = _read_json(path, {})
+        if data:
+            waves.append({"wave": data.get("wave"), "fixed": data.get("fixed", 0),
+                          "blocked": data.get("blocked", 0),
+                          "gate": (data.get("gate") or {}).get("exit")})
+    return {"time": datetime.now().strftime("%m-%d %H:%M:%S"),
+            "state": state_path.name, "counts": counts, "totals": totals,
+            "running": sorted(running, key=lambda item: item["id"]),
+            "pending": sorted(pending)[:12], "pending_total": len(pending),
+            "ledger": ledger, "waves": waves}
+
+
+def _html(data: dict) -> str:
+    running_rows = "".join(
+        f"<tr><td>{r['id']}</td><td>{r['elapsed']}</td>"
+        f"<td>{len(r['files'])}</td><td>{r['fixed']}/{r['blocked']}</td>"
+        f"<td class='muted'>{''.join('<div>' + f + '</div>' for f in r['files'][:4])}</td>"
+        f"<td class='muted'>{r['progress']}</td></tr>" for r in data["running"])
+    ledger_rows = "".join(
+        f"<tr><td>{row['id']}</td><td>{row['kind']}</td><td>{row['question']}</td></tr>"
+        for row in data["ledger"]) or "<tr><td colspan=3 class='muted'>没有待决策项</td></tr>"
+    wave_rows = "".join(
+        f"<tr><td>{w['wave']}</td><td>{w['fixed']}</td><td>{w['blocked']}</td>"
+        f"<td>{'—' if w['gate'] is None else w['gate']}</td></tr>" for w in data["waves"])
+    pending_text = "、".join(data["pending"]) or "—"
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="10">
+<title>调度看板</title><style>
+:root{{color-scheme:dark}}
+body{{margin:0;background:#101318;color:#e6e9ef;font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}}
+.wrap{{max-width:1100px;margin:0 auto;padding:24px}}
+h1{{font-size:18px;margin:0 0 4px}} .sub{{color:#8b93a1;font-size:12px}}
+.cards{{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:18px 0}}
+.card{{background:#181d25;border:1px solid #232a35;border-radius:10px;padding:12px 14px}}
+.card .n{{font-size:26px;font-weight:650}} .card .k{{color:#8b93a1;font-size:12px}}
+table{{width:100%;border-collapse:collapse;background:#181d25;border:1px solid #232a35;border-radius:10px;overflow:hidden}}
+th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #232a35;vertical-align:top}}
+th{{color:#8b93a1;font-weight:500;font-size:12px}}
+h2{{font-size:14px;margin:22px 0 8px;color:#c8cfdb}} .muted{{color:#8b93a1;font-size:12px}}
+.pill{{display:inline-block;padding:1px 8px;border-radius:999px;background:#1f2a3a;color:#9db8e8;font-size:12px}}
+</style></head><body><div class="wrap">
+<h1>调度看板 <span class="pill">{data['state']}</span></h1>
+<div class="sub">更新于 {data['time']} · 每 10 秒刷新 · 只读</div>
+<div class="cards">
+<div class="card"><div class="n">{data['counts']['running']}</div><div class="k">并行中</div></div>
+<div class="card"><div class="n">{data['counts']['pending']}</div><div class="k">排队</div></div>
+<div class="card"><div class="n">{data['counts']['done']}</div><div class="k">已完成 job</div></div>
+<div class="card"><div class="n">{data['totals']['fixed']}</div><div class="k">fixed</div></div>
+<div class="card"><div class="n">{data['totals']['blocked']}</div><div class="k">blocked</div></div>
+</div>
+<h2>并行任务（{len(data['running'])}）</h2>
+<table><tr><th>job</th><th>已运行</th><th>文件</th><th>fixed/blocked</th><th>文件清单</th><th>最后进度</th></tr>
+{running_rows or "<tr><td colspan=6 class='muted'>当前没有运行中的 job</td></tr>"}</table>
+<h2>排队（{data['pending_total']}）</h2>
+<div class="muted">{pending_text}</div>
+<h2>待决策（{len(data['ledger'])}）</h2>
+<table><tr><th>id</th><th>类型</th><th>问题</th></tr>{ledger_rows}</table>
+<h2>波次记录</h2>
+<table><tr><th>波次</th><th>fixed</th><th>blocked</th><th>门禁</th></tr>{wave_rows}</table>
+</div></body></html>"""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    state_path = STATE_DIR / "state.json"
+
+    def do_GET(self) -> None:
+        data = collect(self.state_path)
+        if self.path.startswith("/api.json"):
+            body = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+            kind = "application/json; charset=utf-8"
+        else:
+            body = _html(data).encode("utf-8")
+            kind = "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args) -> None:
+        return
+
+
+def serve(port: int = 8765, state_path: Path | None = None) -> ThreadingHTTPServer:
+    _Handler.state_path = state_path or (STATE_DIR / "state.json")
+    server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, OSError):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state", type=Path, default=STATE_DIR / "state.json")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    serve(args.port, args.state)
+    print(f"看板：http://127.0.0.1:{args.port}/  （Ctrl+C 停止）")
+    with contextlib.suppress(KeyboardInterrupt):
+        while True:
+            time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main()
