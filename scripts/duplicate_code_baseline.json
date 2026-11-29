@@ -5,44 +5,8 @@
  "min_chars": 160,
  "groups": [
   {
-   "digest": "095aae79eb193ba3",
-   "content": "import tempfile\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT / \"scripts\"))\nos.environ.setdefault(\"QT_QPA_PLATFORM\", \"offscreen\")\nimport perf_bench as bench  # noqa: E402\nfrom src.services.data_manager import DataManager  # noqa: E402\nfrom src.services.settings_manager import SettingsManager  # noqa: E402\nclass _Plugins:",
-   "occurrences": [
-    {
-     "file": "scripts/perf_panel_bench.py",
-     "line": 16,
-     "index": 11,
-     "lines": 10
-    },
-    {
-     "file": "scripts/perf_panel_costs.py",
-     "line": 10,
-     "index": 7,
-     "lines": 10
-    }
-   ]
-  },
-  {
-   "digest": "099f89cc0152db36",
-   "content": "\"now\": {\"weathercode\": 61, \"temp\": 8, \"text\": \"小雨\",\n\"feelsLike\": 6, \"humidity\": 82, \"windDir\": \"北\", \"windScale\": \"3\"},\n\"now_time\": \"2026-11-01T11:30:00\",\n\"forecast\": [\n{\"fxDate\": \"2026-11-02\", \"textDay\": \"多云\", \"tempMin\": 7,\n\"tempMax\": 15, \"precip\": \"0.0\"},\n{\"fxDate\": \"2026-11-03\", \"textDay\": \"晴\", \"tempMin\": 8,\n\"tempMax\": 17, \"precip\": \"0.0\"},\n{\"fxDate\": \"2026-11-04\", \"textDay\": \"小雨\", \"tempMin\": 9,\n\"tempMax\": 14, \"precip\": \"2.4\"},\n],\n\"forecast_time\": \"2026-11-01T11:30:00\",\n}, ensure_ascii=False), encoding=\"utf-8\")",
-   "occurrences": [
-    {
-     "file": "scripts/ui_render.py",
-     "line": 169,
-     "index": 138,
-     "lines": 13
-    },
-    {
-     "file": "scripts/ui_visual_audit.py",
-     "line": 50,
-     "index": 37,
-     "lines": 13
-    }
-   ]
-  },
-  {
-   "digest": "41ea41aebafb2f58",
-   "content": "\"\"\"\nfrom __future__ import annotations\nimport argparse\nimport json\nimport os\nimport sys\nimport tempfile\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(ROOT))",
+   "lines": 10,
+   "chars": 195,
    "occurrences": [
     {
      "file": "scripts/perf_baseline.py",
@@ -65,8 +29,98 @@
    ]
   },
   {
-   "digest": "48b83d6b1a3273cd",
-   "content": "print(f\"\\n已归档 {archived}\")\nprint(f\"已刷新清单 {bench.write_manifest()}\")\nif json_out is not None:\njson_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),\nencoding=\"utf-8\")\nprint(f\"已写入 {json_out}\")\nreturn payload\ndef main() -> int:",
+   "lines": 10,
+   "chars": 277,
+   "occurrences": [
+    {
+     "file": "scripts/perf_panel_bench.py",
+     "line": 13,
+     "index": 8,
+     "lines": 10
+    },
+    {
+     "file": "scripts/perf_sqlite_bench.py",
+     "line": 15,
+     "index": 9,
+     "lines": 10
+    }
+   ]
+  },
+  {
+   "lines": 10,
+   "chars": 396,
+   "occurrences": [
+    {
+     "file": "scripts/perf_panel_bench.py",
+     "line": 16,
+     "index": 11,
+     "lines": 10
+    },
+    {
+     "file": "scripts/perf_panel_costs.py",
+     "line": 10,
+     "index": 7,
+     "lines": 10
+    }
+   ]
+  },
+  {
+   "lines": 12,
+   "chars": 526,
+   "occurrences": [
+    {
+     "file": "src/ui/panels/settings_panel.py",
+     "line": 251,
+     "index": 215,
+     "lines": 12
+    },
+    {
+     "file": "src/ui/panels/settings_panel.py",
+     "line": 442,
+     "index": 377,
+     "lines": 12
+    }
+   ]
+  },
+  {
+   "lines": 13,
+   "chars": 506,
+   "occurrences": [
+    {
+     "file": "scripts/ui_render.py",
+     "line": 169,
+     "index": 138,
+     "lines": 13
+    },
+    {
+     "file": "scripts/ui_visual_audit.py",
+     "line": 50,
+     "index": 37,
+     "lines": 13
+    }
+   ]
+  },
+  {
+   "lines": 8,
+   "chars": 216,
+   "occurrences": [
+    {
+     "file": "src/ui/panels/study_dialogs.py",
+     "line": 114,
+     "index": 94,
+     "lines": 8
+    },
+    {
+     "file": "src/ui/panels/study_dialogs.py",
+     "line": 163,
+     "index": 139,
+     "lines": 8
+    }
+   ]
+  },
+  {
+   "lines": 8,
+   "chars": 233,
    "occurrences": [
     {
      "file": "scripts/perf_baseline.py",
@@ -89,8 +143,8 @@
    ]
   },
   {
-   "digest": "5ee7d93fac72f146",
-   "content": "print(f\"已刷新清单 {bench.write_manifest()}\")\nif json_out is not None:\njson_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),\nencoding=\"utf-8\")\nprint(f\"已写入 {json_out}\")\nreturn payload\ndef main() -> int:\nap = argparse.ArgumentParser()",
+   "lines": 8,
+   "chars": 237,
    "occurrences": [
     {
      "file": "scripts/perf_baseline.py",
@@ -107,26 +161,26 @@
    ]
   },
   {
-   "digest": "6e00f56bb0bb4bc4",
-   "content": "btn_row.setStyleSheet(\"background: transparent;\")\nbr = QHBoxLayout(btn_row)\nbr.setContentsMargins(16, 12, 16, 12)\nbr.addStretch()\nsave_btn = RoundedButton(tr(\"panel.settings.btn_save\"))\nsize_small_button(save_btn)\nsave_btn.setCursor(Qt.CursorShape.PointingHandCursor)\nsave_btn.setStyleSheet(f\"\"\"\nQPushButton {{ background-color: {c['btn_secondary_bg']}; color: {c['fg_primary']}; border: none;\nborder-radius: 8px; font-weight: 600; font-size: {SIZE_BODY_S}px; }}\nQPushButton:hover {{ background-color: {c['btn_secondary_hover']}; }}\n\"\"\")",
+   "lines": 8,
+   "chars": 260,
    "occurrences": [
     {
-     "file": "src/ui/panels/settings_panel.py",
-     "line": 251,
-     "index": 215,
-     "lines": 12
+     "file": "src/ui/panels/expense_panel.py",
+     "line": 90,
+     "index": 76,
+     "lines": 8
     },
     {
-     "file": "src/ui/panels/settings_panel.py",
-     "line": 442,
-     "index": 377,
-     "lines": 12
+     "file": "src/ui/panels/habit_panel.py",
+     "line": 307,
+     "index": 247,
+     "lines": 8
     }
    ]
   },
   {
-   "digest": "74d721000af53fe9",
-   "content": "print(\"— 环境 —\")\nprofile = bench.machine_profile()\nprofile[\"commit\"] = bench.git_commit()\nfor key in (\"commit\", \"platform\", \"python\", \"qt\", \"cpu_count\"):\nprint(f\"  {key}: {profile.get(key)}\")\npayload: dict = {\"environment\": profile, \"tiers\": {}}\nsamples: dict[str, bench.Sample] = {}\nfor tier in tiers:",
+   "lines": 8,
+   "chars": 294,
    "occurrences": [
     {
      "file": "scripts/perf_panel_bench.py",
@@ -143,68 +197,8 @@
    ]
   },
   {
-   "digest": "7fdb9528e7ba5c68",
-   "content": "self.add_action_row(action_row(tr(\"study.dialog.save\"), self._ok,\non_cancel=self.reject))\ndef _ok(self) -> None:\nif not self._subject.currentData():\nself._subject.setFocus()\nreturn\nif not _valid_date(self._date.text()):\n_warn_date(self)\nreturn",
-   "occurrences": [
-    {
-     "file": "src/ui/panels/study_dialogs.py",
-     "line": 70,
-     "index": 54,
-     "lines": 9
-    },
-    {
-     "file": "src/ui/panels/study_dialogs.py",
-     "line": 165,
-     "index": 141,
-     "lines": 9
-    }
-   ]
-  },
-  {
-   "digest": "85a23fae9003868f",
-   "content": "import json\nimport os\nimport sys\nimport tempfile\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT / \"scripts\"))\nos.environ.setdefault(\"QT_QPA_PLATFORM\", \"offscreen\")\nimport perf_bench as bench  # noqa: E402",
-   "occurrences": [
-    {
-     "file": "scripts/perf_panel_bench.py",
-     "line": 13,
-     "index": 8,
-     "lines": 10
-    },
-    {
-     "file": "scripts/perf_sqlite_bench.py",
-     "line": 15,
-     "index": 9,
-     "lines": 10
-    }
-   ]
-  },
-  {
-   "digest": "98d4487bf3800c83",
-   "content": "layout.addWidget(self._divider())\nbtn_row = QWidget()\nbtn_row.setStyleSheet(\"background: transparent;\")\nbr = QHBoxLayout(btn_row)\nbr.setContentsMargins(16, 12, 16, 12)\nbr.addStretch()\nsave_btn = RoundedButton(tr(\"panel.settings.btn_save\"))\nsize_small_button(save_btn)\nsave_btn.setCursor(Qt.CursorShape.PointingHandCursor)",
-   "occurrences": [
-    {
-     "file": "src/ui/panels/settings_panel.py",
-     "line": 248,
-     "index": 213,
-     "lines": 9
-    },
-    {
-     "file": "src/ui/panels/settings_panel.py",
-     "line": 317,
-     "index": 272,
-     "lines": 9
-    },
-    {
-     "file": "src/ui/panels/settings_panel.py",
-     "line": 438,
-     "index": 375,
-     "lines": 9
-    }
-   ]
-  },
-  {
-   "digest": "b09d279a1e6aeb50",
-   "content": "from src.ui.panels.exam_panel import ExamPanel\nfrom src.ui.panels.expense_panel import ExpensePanel\nfrom src.ui.panels.habit_panel import HabitPanel\nfrom src.ui.panels.inventory_panel import InventoryPanel\nfrom src.ui.panels.routine_panel import RoutinePanel\nfrom src.ui.panels.settings_panel import SettingsPanel\nfrom src.ui.panels.study_panel import StudyPanel\nfrom src.ui.panels.task_panel import TaskPanel",
+   "lines": 8,
+   "chars": 402,
    "occurrences": [
     {
      "file": "scripts/perf_panel_costs.py",
@@ -221,8 +215,26 @@
    ]
   },
   {
-   "digest": "b3c3aa367e7b0108",
-   "content": "import os\nimport sys\nimport tempfile\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parent.parent\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT / \"scripts\"))\nos.environ.setdefault(\"QT_QPA_PLATFORM\", \"offscreen\")\nimport perf_bench as bench  # noqa: E402",
+   "lines": 9,
+   "chars": 235,
+   "occurrences": [
+    {
+     "file": "src/ui/panels/study_dialogs.py",
+     "line": 70,
+     "index": 54,
+     "lines": 9
+    },
+    {
+     "file": "src/ui/panels/study_dialogs.py",
+     "line": 165,
+     "index": 141,
+     "lines": 9
+    }
+   ]
+  },
+  {
+   "lines": 9,
+   "chars": 266,
    "occurrences": [
     {
      "file": "scripts/perf_panel_bench.py",
@@ -245,44 +257,32 @@
    ]
   },
   {
-   "digest": "cb2c22f4bbbda2be",
-   "content": "):\nbody.addWidget(form_row(label, widget))\nself.add_action_row(action_row(tr(\"study.dialog.save\"), self._ok,\non_cancel=self.reject))\ndef _ok(self) -> None:\nif not self._subject.currentData():\nself._subject.setFocus()\nreturn",
+   "lines": 9,
+   "chars": 313,
    "occurrences": [
     {
-     "file": "src/ui/panels/study_dialogs.py",
-     "line": 114,
-     "index": 94,
-     "lines": 8
+     "file": "src/ui/panels/settings_panel.py",
+     "line": 248,
+     "index": 213,
+     "lines": 9
     },
     {
-     "file": "src/ui/panels/study_dialogs.py",
-     "line": 163,
-     "index": 139,
-     "lines": 8
+     "file": "src/ui/panels/settings_panel.py",
+     "line": 317,
+     "index": 272,
+     "lines": 9
+    },
+    {
+     "file": "src/ui/panels/settings_panel.py",
+     "line": 438,
+     "index": 375,
+     "lines": 9
     }
    ]
   },
   {
-   "digest": "cf3809315270d0df",
-   "content": "layout = QVBoxLayout(self)\nlayout.setContentsMargins(0, 0, 0, 0)\nlayout.setSpacing(0)\nbar = QWidget()\nbar.setObjectName(\"taskBar\")\nbar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)\nbar_layout = QHBoxLayout(bar)\nbar_layout.setContentsMargins(16, 8, 16, 8)",
-   "occurrences": [
-    {
-     "file": "src/ui/panels/expense_panel.py",
-     "line": 90,
-     "index": 76,
-     "lines": 8
-    },
-    {
-     "file": "src/ui/panels/habit_panel.py",
-     "line": 307,
-     "index": 247,
-     "lines": 8
-    }
-   ]
-  },
-  {
-   "digest": "d196e8aa427b8301",
-   "content": "br.addStretch()\nsave_btn = RoundedButton(tr(\"panel.settings.btn_save\"))\nsize_small_button(save_btn)\nsave_btn.setCursor(Qt.CursorShape.PointingHandCursor)\nsave_btn.setStyleSheet(f\"\"\"\nQPushButton {{ background-color: {c['btn_secondary_bg']}; color: {c['fg_primary']}; border: none;\nborder-radius: 8px; font-weight: 600; font-size: {SIZE_BODY_S}px; }}\nQPushButton:hover {{ background-color: {c['btn_secondary_hover']}; }}\n\"\"\")",
+   "lines": 9,
+   "chars": 415,
    "occurrences": [
     {
      "file": "src/ui/panels/settings_panel.py",

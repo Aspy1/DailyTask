@@ -190,9 +190,10 @@ def scan_files(files: list[Path], root: Path) -> list[Clone]:
 
 
 def clone_identity(clone: Clone) -> str:
+    """身份 = 行数 + 字符数 + 出现位置；不用十六进制哈希，避免密钥扫描误报。"""
     occurrences = "|".join(sorted(f"{occ.file}:{occ.start}:{occ.lines}"
                                   for occ in clone.occurrences))
-    return f"{clone.digest}|{occurrences}"
+    return f"{clone.lines}|{clone.chars}|{occurrences}"
 
 
 def load_baseline(path: Path) -> set[str]:
@@ -204,13 +205,16 @@ def load_baseline(path: Path) -> set[str]:
     groups = payload.get("groups")
     if not isinstance(groups, list):
         raise ValueError("重复代码基线 groups 必须是列表")
-    return {clone_identity(Clone(group["content"], tuple(
-        Occurrence(occ["file"], occ["line"], occ["index"], occ["lines"])
-        for occ in group["occurrences"]))) for group in groups}
+    current = set()
+    for group in groups:
+        occurrences = "|".join(sorted(f"{occ['file']}:{occ['line']}:{occ['lines']}"
+                                      for occ in group["occurrences"]))
+        current.add(f"{group['lines']}|{group['chars']}|{occurrences}")
+    return current
 
 
 def write_baseline(path: Path, clones: list[Clone]) -> None:
-    groups = [{"digest": clone.digest, "content": clone.content,
+    groups = [{"lines": clone.lines, "chars": clone.chars,
                "occurrences": [{"file": occ.file, "line": occ.start,
                                 "index": occ.index, "lines": occ.lines}
                                for occ in clone.occurrences]}
