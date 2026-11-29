@@ -79,6 +79,8 @@ def test_job_stats_and_eta() -> None:
     stats = rm.job_stats(jobs, now, window_min=60)
     assert stats["avg_job_minutes"] == 60.0
     assert stats["done_in_window"] == 4
+    assert stats["done_in_3h"] == 4
+    assert stats["rate_per_hour"] == 1.33
 
 
 def test_write_snapshot_appends_and_updates_latest(tmp_path) -> None:

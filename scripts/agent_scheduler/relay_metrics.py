@@ -193,8 +193,15 @@ def job_stats(jobs: dict[str, dict], now: datetime, window_min: int) -> dict:
     avg_min = sum(recent) / len(recent) if recent else None
     done_window = sum(1 for finished, _minutes in completed
                       if finished >= now - timedelta(minutes=window_min))
+    # 完成率用 3 小时窗口：单小时太抖，重试也会让单次时长失真
+    rate_minutes = max(window_min, 180)
+    done_rate = sum(1 for finished, _minutes in completed
+                    if finished >= now - timedelta(minutes=rate_minutes))
+    rate = done_rate / (rate_minutes / 60)
     return {"avg_job_minutes": round(avg_min, 1) if avg_min else None,
-            "done_in_window": done_window}
+            "done_in_window": done_window,
+            "done_in_3h": done_rate,
+            "rate_per_hour": round(rate, 2)}
 
 
 def advice(metrics: dict, stats: dict, counts: dict, window_min: int) -> dict:
@@ -221,11 +228,13 @@ def advice(metrics: dict, stats: dict, counts: dict, window_min: int) -> dict:
         reasons.append(f"窗口内零重连，维持 {running}")
 
     avg_min = stats.get("avg_job_minutes")
+    rate = stats.get("rate_per_hour")
     eta_min = None
-    if avg_min and running:
+    if rate and stats.get("done_in_3h", 0) >= 2:
+        # 完成速率比“最后一次尝试耗时”可靠：重试会让单次时长严重偏低
+        eta_min = round(pending / rate * 60)
+    elif avg_min and running:
         eta_min = round(pending * avg_min / running)
-    elif stats.get("done_in_window") and window_min:
-        eta_min = round(pending / (stats["done_in_window"] / window_min))
     hours = None
     if eta_min is not None:
         hours = round(eta_min / 60 * 2) / 2          # 最近 0.5 小时
