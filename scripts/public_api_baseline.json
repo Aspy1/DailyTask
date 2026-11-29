@@ -1,0 +1,635 @@
+{
+ "version": 1,
+ "entries": [
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_backup",
+   "symbol": "_backup_dir"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_backup",
+   "symbol": "_backup_file"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_backup",
+   "symbol": "_max_backups"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_core",
+   "symbol": "_path"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_core",
+   "symbol": "_schema_version"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_core",
+   "symbol": "_text"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backups_cli",
+   "target": "scripts.actions_core",
+   "symbol": "_validate_payload"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_backup",
+   "target": "scripts.actions_core",
+   "symbol": "_schema_version"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_cmds_finance",
+   "target": "scripts.actions_core",
+   "symbol": "_money"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_cmds_study",
+   "target": "scripts.actions_core",
+   "symbol": "_integer"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_cmds_study",
+   "target": "scripts.actions_core",
+   "symbol": "_iso_date"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_cmds_study",
+   "target": "scripts.actions_core",
+   "symbol": "_record_id"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_cmds_study",
+   "target": "scripts.actions_core",
+   "symbol": "_text"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_core",
+   "target": "scripts.actions_backup",
+   "symbol": "_backup_dir"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_core",
+   "target": "scripts.actions_backup",
+   "symbol": "_backup_file"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions_core",
+   "target": "scripts.actions_backup",
+   "symbol": "_max_backups"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_backup_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_expense_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_finance_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_item_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_routine_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_study_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_cli",
+   "symbol": "_add_task_parsers"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_backup_dir"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_backup_file"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_choice"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_fname"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_integer"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_iso_date"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_max_backups"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_money"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_month"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_normalize_due"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_path"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_record_id"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_resolve_category"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_slots_range"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_text"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_validate_args"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_validate_payload"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.actions",
+   "target": "scripts.actions_core",
+   "symbol": "_weeks_range"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.ai_eval",
+   "target": "src.services.ai_loop_guards",
+   "symbol": "_claims_done"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.hermes_actions",
+   "target": "scripts.actions_core",
+   "symbol": "_validate_args"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.hermes_actions",
+   "target": "scripts.actions",
+   "symbol": "_build_action_namespace"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.ui_button_smoke",
+   "target": "scripts.ui_render",
+   "symbol": "_seed"
+  },
+  {
+   "rule": "R1",
+   "caller": "scripts.ui_visual_audit",
+   "target": "scripts.ui_render",
+   "symbol": "_seed"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_service",
+   "target": "src.services.ai_loop_guards",
+   "symbol": "_claims_done"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_service",
+   "target": "src.services.ai_loop_guards",
+   "symbol": "_continuation_nudge"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_service",
+   "target": "src.services.ai_loop_guards",
+   "symbol": "_has_write_cmd"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_coverage",
+   "target": "src.services.ai_verify",
+   "symbol": "_CHECKS"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_inventory",
+   "target": "src.services.ai_verify",
+   "symbol": "_item"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_inventory",
+   "target": "src.services.ai_verify",
+   "symbol": "_read"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_plans",
+   "target": "src.services.ai_verify",
+   "symbol": "_courses"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_plans",
+   "target": "src.services.ai_verify",
+   "symbol": "_field_problem"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_plans",
+   "target": "src.services.ai_verify",
+   "symbol": "_read"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_plans",
+   "target": "src.services.ai_verify",
+   "symbol": "_read_semester"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_study",
+   "target": "scripts.actions_core",
+   "symbol": "_integer"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_study",
+   "target": "scripts.actions_core",
+   "symbol": "_iso_date"
+  },
+  {
+   "rule": "R1",
+   "caller": "src.services.ai_verify_study",
+   "target": "src.services.ai_verify",
+   "symbol": "_read"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.app",
+   "target": "src.i18n.loader",
+   "symbol": "t"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.app",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.services.ai_prompts",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.components.ai_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.components.main_workspace",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.components.semester_text",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.components.sidebar",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.main_window",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.course_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.exam_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.expense_cards",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.expense_inputs",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.expense_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.habit_dialogs",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.habit_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.inventory_cards",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.inventory_dialogs",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.inventory_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.inventory_text",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.plugins_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.provider_catalog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.routine_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.routine_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.settings_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.study_dialogs",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.study_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.task_cells",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.task_detail_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.panels.task_panel",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.ai_approval_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.api_test_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.course_detail_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.course_table",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.dialog_shell",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.email_test_worker",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.schedule_actions",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.schedule_filter",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.schedule_focus",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.schedule_view",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.semester_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.toggle_switch",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.weather_dialog",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R2",
+   "caller": "src.ui.widgets.week_web_prototype",
+   "target": "src.i18n.loader",
+   "symbol": "tr"
+  },
+  {
+   "rule": "R3",
+   "caller": "src.services.ai_verify_study",
+   "target": "scripts.actions_core",
+   "symbol": "ActionError"
+  },
+  {
+   "rule": "R3",
+   "caller": "src.services.ai_verify_study",
+   "target": "scripts.actions_core",
+   "symbol": "_integer"
+  },
+  {
+   "rule": "R3",
+   "caller": "src.services.ai_verify_study",
+   "target": "scripts.actions_core",
+   "symbol": "_iso_date"
+  }
+ ]
+}

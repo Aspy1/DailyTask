@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "facades": [
+    {
+      "package": "src.i18n",
+      "implementation": "src.i18n.loader"
+    }
+  ],
+  "direction_rules": [
+    {
+      "id": "R3",
+      "caller_packages": [
+        "src.services"
+      ],
+      "target_module": "scripts.actions_core",
+      "allowed": [
+        {
+          "caller": "src.services.ai_guard",
+          "symbols": [
+            "last_commit"
+          ]
+        },
+        {
+          "caller": "src.services.ai_verify",
+          "symbols": [
+            "parse_date"
+          ]
+        },
+        {
+          "caller": "src.services.ai_verify_plans",
+          "symbols": [
+            "parse_date",
+            "match_course_from"
+          ]
+        }
+      ]
+    }
+  ]
+}

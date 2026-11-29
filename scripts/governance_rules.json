@@ -44,10 +44,10 @@
       "title": "模块只能通过公开入口互相调用",
       "category": "A. 结构与分层",
       "mode": "policy",
-      "checker": "MD-files/GOVERNANCE.md",
+      "checker": "scripts/check_public_api.py::main",
       "level": "report",
       "enforced_by": [],
-      "notes": "尚未接入自动门禁，暂按流程复核；**待实现**"
+      "notes": "P1 报告器已实现：R1 59 / R2 44 / R3 3，基线 105 条；P2 接 ci_local 转 ratchet"
     },
     {
       "id": "S-05",
@@ -252,10 +252,10 @@
       "title": "重复代码率",
       "category": "C. 可维护性",
       "mode": "policy",
-      "checker": "MD-files/GOVERNANCE.md",
+      "checker": "scripts/check_public_api.py::main",
       "level": "report",
       "enforced_by": [],
-      "notes": "尚未接入自动门禁，暂按流程复核；**待实现**"
+      "notes": "P1 报告器已实现：R1 59 / R2 44 / R3 3，基线 105 条；P2 接 ci_local 转 ratchet"
     },
     {
       "id": "C-09",

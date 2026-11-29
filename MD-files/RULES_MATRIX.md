@@ -32,7 +32,7 @@
 | S-01 | 顶层目录与根文件白名单 | scripts/check_quality.py::check_top_level | auto | block | git 跟踪项 |
 | S-02 | 分层 ui → services → models，禁反向 | scripts/check_quality.py::run_console_tool | auto | block | 契约在 `.importlinter` |
 | S-03 | 模块间无循环依赖 | scripts/check_import_cycles.py::main；scripts/ci_local.py::_steps | auto | ratchet | 全 src 环组登记在 scripts/import_cycles_baseline.json；新增环或基线过期失败；--allow-stale 仅过渡期用 |
-| S-04 | 模块只能通过公开入口互相调用 | — | policy | report | 尚未接入自动门禁，暂按流程复核；**待实现** |
+| S-04 | 模块只能通过公开入口互相调用 | — | policy | report | P1 报告器已实现：R1 59 / R2 44 / R3 3，基线 105 条；P2 接 ci_local 转 ratchet |
 | S-05 | 目录/文件命名与职责一致（__init__ 仅导出；禁杂物文件名） | MD-files/MODEL_REVIEW_RULES.md::S-05 | model | report | 命名语义无法静态判定 |
 | S-06 | 无临时/调试文件入库 | scripts/check_quality.py::check_top_level | auto | block | 仅顶层白名单与 ruff；目录内临时文件语义需复核 |
 
@@ -60,7 +60,7 @@
 | C-05 | ID 禁 len()+1 | scripts/quality_ast.py::id_generation_lines | auto | block |  |
 | C-06 | 日志可静态剥离 | scripts/check_quality.py::check_log_embedded | auto | block |  |
 | C-07 | 嵌套深度/参数个数受控 | scripts/ci_local.py::_steps | auto | block | 启用 PLR0912/13/15；ruff 缺失，现状清单与精确 per-file ignore 待宿主，不添加猜测豁免 |
-| C-08 | 重复代码率 | — | policy | report | 尚未接入自动门禁，暂按流程复核；**待实现** |
+| C-08 | 重复代码率 | — | policy | report | P1 报告器已实现：R1 59 / R2 44 / R3 3，基线 105 条；P2 接 ci_local 转 ratchet |
 | C-09 | 抽象层次合理（避免过早/过度抽象） | MD-files/MODEL_REVIEW_RULES.md::C-09 | model | report | 人工判断 |
 | C-10 | 注释解释"为什么"而非"做什么" | MD-files/MODEL_REVIEW_RULES.md::C-10 | model | report | 人工判断 |
 | C-11 | 命名表意（不用 data/obj/tmp 之类） | MD-files/MODEL_REVIEW_RULES.md::C-11 | model | report | 人工判断 |
