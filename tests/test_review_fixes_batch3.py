@@ -491,8 +491,13 @@ def test_build_slot_data_uses_period_count(qapp) -> None:
 
 # ── 628: build_theme("dark") 里混进浅色 surface ──────────────────────────
 
-def test_build_theme_uses_argument_mode_for_surfaces() -> None:
+def test_build_theme_uses_argument_mode_for_surfaces(monkeypatch) -> None:
     from src.ui.styles import theme
+
+    monkeypatch.setattr(theme, "_current_mode", "light")
+    monkeypatch.setattr(theme, "_color_cache", None)
+    assert theme.get_mode() == "light"
+    assert theme.get_colors() is theme.TOKENS["light"]
 
     dark_page = theme.TOKENS["dark"][theme.SURFACES["page"]]
     light_page = theme.TOKENS["light"][theme.SURFACES["page"]]
@@ -501,6 +506,15 @@ def test_build_theme_uses_argument_mode_for_surfaces() -> None:
     qss = theme.build_theme("dark")          # 全局 mode 仍是默认 light
     assert f"QMainWindow {{ background-color: {dark_page}; }}" in qss
     assert f"QMainWindow {{ background-color: {light_page}; }}" not in qss
+    assert theme.get_mode() == "light"
+
+    monkeypatch.setattr(theme, "_current_mode", "dark")
+    monkeypatch.setattr(theme, "_color_cache", None)
+    assert theme.get_colors() is theme.TOKENS["dark"]
+    light_qss = theme.build_theme("light")
+    assert f"QMainWindow {{ background-color: {light_page}; }}" in light_qss
+    assert f"QMainWindow {{ background-color: {dark_page}; }}" not in light_qss
+    assert theme.get_mode() == "dark"
 
 
 # ── 370: 开关几何写死 44/24，令牌改了会错位 ─────────────────────────────
@@ -735,37 +749,68 @@ def test_input_appearance_has_single_source() -> None:
 
 # ── 日期口径：任务临期按日程日算 ─────────────────────────────────────────
 
+def _freeze_calendar_date(monkeypatch, calendar_day: date, *modules) -> None:
+    import datetime
+
+    class CalendarDate(date):
+        @classmethod
+        def today(cls) -> date:
+            return calendar_day
+
+    monkeypatch.setattr(datetime, "date", CalendarDate)
+    for module in modules:
+        monkeypatch.setattr(module, "date", CalendarDate, raising=False)
+    assert datetime.date.today() == calendar_day
+
+
 def test_near_ddl_uses_schedule_date(monkeypatch) -> None:
     from datetime import date, timedelta
 
     from src.ui.panels import task_cells
 
     fixed = date(2026, 11, 26)
+    calendar_day = fixed + timedelta(days=1)
+    _freeze_calendar_date(monkeypatch, calendar_day, task_cells)
+    assert calendar_day != fixed
     monkeypatch.setattr(task_cells, "schedule_date", lambda: fixed)
     assert task_cells.is_near_ddl(fixed + timedelta(days=2), True)
     assert not task_cells.is_near_ddl(fixed + timedelta(days=5), True)
     assert not task_cells.is_near_ddl(fixed + timedelta(days=2), False)
+    assert task_cells.is_near_ddl(fixed + timedelta(days=3), True)
+    assert not task_cells.is_near_ddl(fixed + timedelta(days=4), True)
+    assert task_cells.is_near_ddl(fixed - timedelta(days=1), True)
+    assert not task_cells.is_near_ddl(fixed + timedelta(days=3), False)
+    assert not task_cells.is_near_ddl(None, True)
 
 
 # ── 244: 截止列“还有几天”用自然日而非日程日 ─────────────────────────────
 
-def test_due_cell_uses_schedule_date(qapp, monkeypatch) -> None:
+@pytest.mark.parametrize("row", [0, 3])
+def test_due_cell_uses_schedule_date(qapp, monkeypatch, row: int) -> None:
     from datetime import date, timedelta
 
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QLabel
 
     from src.ui.panels import task_cells, task_panel
 
     fixed = date(2026, 11, 26)
+    _freeze_calendar_date(monkeypatch, fixed + timedelta(days=1), task_cells, task_panel)
     monkeypatch.setattr(task_cells, "schedule_date", lambda: fixed)
+    monkeypatch.setattr(task_panel, "schedule_date", lambda: fixed)
     got: dict[str, tuple] = {}
+    item_calls: list[tuple] = []
+    widget_calls: list[tuple] = []
 
     class FakeTable:
         def setItem(self, *args) -> None:
             got["item"] = args
+            item_calls.append(args)
 
         def setCellWidget(self, *args) -> None:
             got["widget"] = args
+            widget_calls.append(args)
 
         def columnWidth(self, _col: int) -> int:
             return 120
@@ -776,28 +821,62 @@ def test_due_cell_uses_schedule_date(qapp, monkeypatch) -> None:
     panel = task_panel.TaskPanel.__new__(task_panel.TaskPanel)
     panel._table = FakeTable()
     panel._highlight_ddl = True
+    colors = task_panel.get_colors()
     task_panel.TaskPanel._fill_due_cell(
-        panel, 0, {"due_date": (fixed + timedelta(days=2)).isoformat()},
-        task_panel.get_colors())
+        panel, row, {"due_date": (fixed + timedelta(days=2)).isoformat()},
+        colors)
     assert "widget" in got, got            # 临期 → 富文本单元格
     assert got["item"][2].text() == ""     # 原 item 被清空
+    assert len(item_calls) == 1
+    assert len(widget_calls) == 1
+    assert item_calls[0][:2] == (row, task_cells.DUE_COL)
+    assert widget_calls[0][:2] == (row, task_cells.DUE_COL)
+    label = widget_calls[0][2]
+    assert isinstance(label, QLabel)
+    assert label.textFormat() == Qt.TextFormat.RichText
+    due_display = (fixed + timedelta(days=2)).isoformat()
+    assert label.text() == (
+        f'<span style="color:{colors["red"]};font-size: {task_cells.SIZE_BODY_S}px;">'
+        f'{due_display}</span>'
+        f' <span style="color:{colors["fg_secondary"]};font-size: {task_cells.SIZE_BODY_S}px;">'
+        f'{task_cells.tr("panel.task.days_left", days=2)}</span>'
+    )
 
 
 # ── 414: 课程详情用自然日，凌晨 0–1 点会错位 ─────────────────────────────
 
 def test_course_detail_uses_schedule_date(qapp, monkeypatch) -> None:
-    from datetime import date
+    from datetime import date, timedelta
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor
 
     from src.ui.widgets import course_detail_dialog as cdd
 
+    fixed = date(2026, 11, 26)
+    calendar_day = fixed + timedelta(days=1)
+    _freeze_calendar_date(monkeypatch, calendar_day, cdd)
+    assert calendar_day != fixed
     monkeypatch.setattr(cdd, "schedule_date", lambda: date(2026, 11, 26))
+    plan_cases = [("2026-11-25", "past"), ("2026-11-26", "schedule-day"),
+                  ("2026-11-27", "calendar-day")]
+    plans = {day: [{"course_name": "高数", "time_slot": "AM", "title": title}]
+             for day, title in reversed(plan_cases)}
 
     class FakeDM:
-        daily_logs = type("D", (), {"_data": {}})()
+        daily_logs = type("D", (), {"_data": {"plans": plans}})()
         tasks = type("T", (), {"active": []})()
 
     dlg = cdd.CourseDetailDialog(FakeDM(), "高数")
     assert dlg._today == "2026-11-26"
+    assert dlg._sched_list.count() == len(plan_cases)
+    items = [dlg._sched_list.item(index) for index in range(dlg._sched_list.count())]
+    assert [item.text() for item in items] == [
+        cdd.tr("dialog.course.plan_item", day=day, slot="AM", title=title)
+        for day, title in plan_cases
+    ]
+    assert items[0].foreground().color() == QColor(Qt.GlobalColor.gray)
+    assert all(item.foreground().style() == Qt.BrushStyle.NoBrush for item in items[1:])
 
 
 # ── 305: 换肤时整页重建库存卡片 ──────────────────────────────────────────
@@ -1203,12 +1282,47 @@ def test_exam_refresh_keeps_single_empty_widget(qapp) -> None:
     assert getattr(panel, "_empty_widget", None) is None
 
 
-def test_exam_refresh_puts_past_exams_last(qapp) -> None:
+def test_exam_refresh_puts_past_exams_last(qapp, monkeypatch) -> None:
+    from src.ui.panels import exam_panel as ep
+
+    _freeze_calendar_date(monkeypatch, date(2026, 11, 26), ep)
     exams = [{"id": "old", "course_name": "旧考试", "exam_date": "2025-06-01"},
              {"id": "new", "course_name": "新考试", "exam_date": "2026-12-01"}]
     ExamPanel, panel = _fake_exam_panel(exams)
     ExamPanel._refresh(panel)
     assert list(panel._exam_cards) == ["new", "old"], "未来考试应排在过期考试之前"
+    cards = [panel._exam_cards[eid][0] for eid in ("new", "old")]
+    assert [panel._card_layout.itemAt(index).widget() for index in range(2)] == cards
+    assert cards[0]._days_left == 5
+    assert cards[1]._days_left < 0
+
+
+def test_exam_refresh_orders_clock_relative_groups_in_layout(qapp, monkeypatch) -> None:
+    from datetime import timedelta
+
+    from src.ui.panels import exam_panel as ep
+
+    fixed = date(2026, 11, 26)
+    _freeze_calendar_date(monkeypatch, fixed, ep)
+    cases = [("old", (fixed - timedelta(days=5)).isoformat()),
+             ("far", (fixed + timedelta(days=5)).isoformat()),
+             ("dirty", "invalid-date"),
+             ("near", (fixed + timedelta(days=1)).isoformat()),
+             ("recent", (fixed - timedelta(days=1)).isoformat()),
+             ("today", fixed.isoformat()), ("missing", ""), ("null", None)]
+    exams = [{"id": eid, "course_name": eid, "exam_date": exam_date}
+             for eid, exam_date in cases]
+    ExamPanel, panel = _fake_exam_panel(exams)
+    ExamPanel._refresh(panel)
+
+    expected = ["today", "near", "far", "recent", "old", "dirty", "missing", "null"]
+    assert list(panel._exam_cards) == expected
+    assert panel._card_layout.count() == len(expected) + 1
+    cards = [panel._card_layout.itemAt(index).widget() for index in range(len(expected))]
+    assert cards == [panel._exam_cards[eid][0] for eid in expected]
+    assert [card._exam["id"] for card in cards] == expected
+    assert [card._days_left for card in cards] == [0, 1, 5, -1, -5, 999, 999, 999]
+    assert panel._card_layout.itemAt(len(expected)).spacerItem() is not None
 
 
 # ── 331: 空标题先关窗再校验，用户看不到提示 ─────────────────────────────

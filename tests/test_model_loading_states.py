@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from src.models.base import DataCorrupted, Unreadable
+from src.models.base import READ_ATTEMPTS, DataCorrupted, Unreadable
 from src.models.task import DEFAULT_TASKS, TaskModel
 
 
@@ -133,6 +133,7 @@ def test_invalid_utf8_is_treated_as_corrupt(tmp_path, sandbox) -> None:
 
 
 @pytest.mark.parametrize(("payload", "reason"), [
+    (b'{', "无法解析"),
     (b'{"_version": [1], "tasks": []}', "_version.*list"),
     (b'{"_version": 2, "tasks": [], "archived": [], "x": "\xff\xfe"}', "UTF-8"),
 ])
@@ -141,9 +142,11 @@ def test_corrupt_load_reports_reason_and_keeps_original_bytes(sandbox, payload: 
     model = TaskModel(target)
     _write(target, payload)
 
-    with pytest.raises(DataCorrupted, match=reason):
+    with pytest.raises(DataCorrupted, match=reason) as failure:
         model.load()
 
+    assert type(failure.value) is DataCorrupted
+    assert not isinstance(failure.value, Unreadable)
     assert model.recovered_from is not None
     assert model.recovered_from != target
     assert model.recovered_from.parent == sandbox
@@ -208,43 +211,109 @@ def test_transiently_unreadable_is_retried_not_quarantined(tmp_path, monkeypatch
     assert calls["n"] >= 3, "应当重试"
 
 
-def test_unreadable_forever_keeps_the_site_intact(tmp_path, monkeypatch) -> None:
+def test_unreadable_forever_keeps_the_site_intact(tmp_path, monkeypatch, sandbox) -> None:
     """一直读不出来 → 用默认值继续，但**必须禁止写入**（不许毁现场）。"""
     target = tmp_path / "tasks.json"
     _write(target, json.dumps({"_version": 2, "tasks": [], "archived": []}).encode())
     before = target.read_bytes()
 
+    unrelated = sandbox / "unrelated.txt"
+    _write(unrelated, b"unrelated content")
+    real_read = type(target).read_text
+    calls: list[Path] = []
+
     def always_busy(self, *args: object, **kwargs: object) -> str:
-        raise PermissionError("一直被占用")
+        if self == target:
+            calls.append(self)
+            assert len(calls) <= READ_ATTEMPTS, "读取重试必须有界"
+            raise PermissionError("一直被占用")
+        return real_read(self, *args, **kwargs)
 
     monkeypatch.setattr(type(target), "read_text", always_busy, raising=False)
 
+    assert unrelated.read_text(encoding="utf-8") == "unrelated content"
     model = TaskModel(target)
 
+    assert calls == [target] * READ_ATTEMPTS
     assert model.recovered_from is None
     assert model._write_blocked is True, "读到坏现场前不许写"
     assert target.read_bytes() == before, "现场一个字节都不许动"
+    assert model.data == DEFAULT_TASKS
+    assert model.save() is False
+    assert target.read_bytes() == before
+    assert calls == [target] * READ_ATTEMPTS
+    assert list(sandbox.glob("tasks.corrupt-*")) == []
+    assert unrelated.read_text(encoding="utf-8") == "unrelated content"
 
 
-def test_unreadable_classifies_apart_from_corrupt() -> None:
+def test_unreadable_classifies_apart_from_corrupt(sandbox, monkeypatch) -> None:
     """`Unreadable` 与 `DataCorrupted` 是**不同**结论：前者重试，后者留档。"""
     assert issubclass(Unreadable, RuntimeError)
     assert not issubclass(Unreadable, DataCorrupted)
 
+    target = sandbox / "tasks.json"
+    payload = {"_version": 2, "tasks": [], "archived": [], "marker": "keep"}
+    _write(target, json.dumps(payload).encode("utf-8"))
+    model = TaskModel(target)
+    before = target.read_bytes()
+    read_error = PermissionError("busy")
+    real_read = type(target).read_text
+    calls: list[Path] = []
 
-@pytest.mark.parametrize("payload", [
-    b'[]',
-    b'{}',
-    b'null',
-    b'{"_version": "x"}',
-    b'{"_version": 2, "tasks": 5}',
+    def busy(self, *args: object, **kwargs: object) -> str:
+        if self == target:
+            calls.append(self)
+            assert len(calls) <= READ_ATTEMPTS
+            raise read_error
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(target), "read_text", busy)
+
+    with pytest.raises(Unreadable, match="busy") as failure:
+        model.load()
+
+    assert type(failure.value) is Unreadable
+    assert failure.value.__cause__ is read_error
+    assert calls == [target] * READ_ATTEMPTS
+    assert model.data == payload
+    assert model.recovered_from is None
+    assert target.read_bytes() == before
+    assert list(sandbox.glob("tasks.corrupt-*")) == []
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    (b'[]', "顶层必须是 JSON 对象，收到 list"),
+    (b'{}', None),
+    (b'null', "顶层必须是 JSON 对象，收到 NoneType"),
+    (b'{"_version": "x"}', "_version 必须是整数，收到 str"),
+    (b'{"_version": 2, "tasks": 5}', "tasks 必须是 list，收到 int"),
 ])
-def test_every_bad_shape_lands_in_the_same_bucket(tmp_path, payload: bytes) -> None:
-    """五种坏形状都必须走同一条"留档 + 默认值"路径（不许从别处炸开）。"""
-    target = tmp_path / "tasks.json"
+def test_every_bad_shape_lands_in_the_same_bucket(sandbox, payload: bytes, reason: str | None) -> None:
+    """四种坏形状走留档 + 默认值；空对象按合法旧数据载入。"""
+    target = sandbox / "tasks.json"
     _write(target, payload)
 
     model = TaskModel(target)
 
     assert isinstance(model.data, dict)
     assert isinstance(model.version, int)
+    if reason is None:
+        assert model.data == {"_version": 1, "tasks": []}
+        assert model.tasks == []
+        assert model.archived == []
+        assert type(model.version) is int
+        assert model.version == 1
+        assert model.recovered_from is None
+        assert model._write_blocked is False
+        assert target.read_bytes() == payload
+        assert list(sandbox.glob("tasks.corrupt-*")) == []
+        return
+
+    _assert_recovered_defaults(model, target, payload)
+    _write(target, payload)
+    with pytest.raises(DataCorrupted, match=reason) as failure:
+        model.load()
+    assert type(failure.value) is DataCorrupted
+    assert model.recovered_from is not None
+    assert model.recovered_from.read_bytes() == payload
+    assert not target.exists()

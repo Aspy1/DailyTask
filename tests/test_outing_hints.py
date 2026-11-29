@@ -12,6 +12,7 @@
 import datetime
 import json
 
+from src.models.course import schedule_date
 from src.services.hints import outing_hints, today_hints
 
 # 2026-10-19 是周一（isoweekday == 1）
@@ -29,12 +30,11 @@ def test_real_course_today_triggers_outing_hints(tmp_path) -> None:
     （星期在 `course.day_of_week`）—— 于是真实有课也永远不触发，旧测试还专门造了
     带 `day` 的假 slot 来配合实现 ✗。
     """
-    from datetime import date as _date
 
     from src.services.data_manager import DataManager
 
     dm = DataManager(tmp_path)
-    dm.courses.add_course({"name": "高等数学", "day_of_week": _date.today().isoweekday(),
+    dm.courses.add_course({"name": "高等数学", "day_of_week": schedule_date().isoweekday(),
                            "weeks": {"start": 1, "end": 16},
                            "time_slots": [{"start": 1, "end": 2, "location": "教三 201"}]})
     dm.courses.save()
@@ -46,11 +46,10 @@ def test_real_course_today_triggers_outing_hints(tmp_path) -> None:
 
 def test_real_course_on_another_weekday_does_not_trigger(tmp_path) -> None:
     """⭐ 反例：课不在今天 → 不该提醒出门（同样是**真实模型**建的课）。"""
-    from datetime import date as _date
 
     from src.services.data_manager import DataManager
 
-    other_day = _date.today().isoweekday() % 7 + 1      # 明天那个星期几
+    other_day = schedule_date().isoweekday() % 7 + 1      # 明天那个星期几
     dm = DataManager(tmp_path)
     dm.courses.add_course({"name": "大学英语", "day_of_week": other_day,
                            "weeks": {"start": 1, "end": 16},
@@ -62,12 +61,11 @@ def test_real_course_on_another_weekday_does_not_trigger(tmp_path) -> None:
 
 def test_courses_outside_the_semester_weeks_do_not_trigger(tmp_path) -> None:
     """⭐ 教学周之外的课不算"今天有课" —— 这条规则由 `get_courses_for_date` 统一给 ✓。"""
-    from datetime import date as _date
 
     from src.services.data_manager import DataManager
 
     dm = DataManager(tmp_path)
-    dm.courses.add_course({"name": "体育", "day_of_week": _date.today().isoweekday(),
+    dm.courses.add_course({"name": "体育", "day_of_week": schedule_date().isoweekday(),
                            "weeks": {"start": 15, "end": 16},        # 只在前 16 周的后两周
                            "time_slots": [{"start": 5, "end": 5, "location": "东操场"}]})
     dm.courses.save()
@@ -94,7 +92,7 @@ def test_hints_cover_the_three_items() -> None:
 
 def test_today_hints_merges_outing_rules(tmp_path) -> None:
     """接进 `today_hints()`：今天有计划 → 出门提示出现（天气没有也不影响）。"""
-    today = datetime.date.today().isoformat()
+    today = schedule_date().isoformat()
     (tmp_path / "daily_logs.json").write_text(
         json.dumps({"plans": {today: [{"title": "去实验室"}]}}), encoding="utf-8")
     keys = [h.key for h in today_hints(tmp_path)]

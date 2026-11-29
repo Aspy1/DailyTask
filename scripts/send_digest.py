@@ -70,12 +70,29 @@ def load_json(path: Path) -> dict:
 
 
 def _find_current_semester(courses_data: dict) -> dict | None:
-    """按 current_semester id 查找学期记录；未找到返回 None。"""
+    """校验注册表后按 id 查找；非法注册表告警并返回 None。"""
     current_id = courses_data.get("current_semester", "")
-    for s in courses_data.get("semesters", []):
-        if s.get("id") == current_id:
-            return s
-    return None
+    semesters = courses_data.get("semesters", [])
+    if not isinstance(current_id, str) or not current_id.strip():
+        logger.warning("Invalid current_semester: expected a nonempty id")
+        return None
+    if not isinstance(semesters, list):
+        logger.warning("Invalid semesters: expected a list")
+        return None
+    seen = set()
+    current = None
+    for semester in semesters:
+        if not isinstance(semester, dict):
+            logger.warning("Invalid semester: expected an object")
+            return None
+        semester_id = semester.get("id")
+        if not isinstance(semester_id, str) or not semester_id.strip() or semester_id in seen:
+            logger.warning("Invalid semester id: expected a unique nonempty string")
+            return None
+        seen.add(semester_id)
+        if semester_id == current_id:
+            current = semester
+    return current
 
 
 def _week_number_for(courses_data: dict, target: date) -> int | None:
@@ -87,16 +104,70 @@ def _week_number_for(courses_data: dict, target: date) -> int | None:
     return week_number_for(_find_current_semester(courses_data), target)
 
 
-def _is_off_day(courses_data: dict, target: date) -> bool:
-    """目标日期是否落在假期（holidays.excluded）。"""
+def _digest_holidays(courses_data: dict) -> dict:
+    """坏日历显式告警，按普通日期继续生成日报。"""
     holidays = courses_data.get("holidays", {})
-    return target.isoformat() in holidays.get("excluded", [])
+    if not isinstance(holidays, dict):
+        logger.warning("Invalid holidays: ignoring calendar overrides")
+        return {}
+    return holidays
+
+
+def _is_off_day(courses_data: dict, target: date) -> bool:
+    """只使用规范日期列表，坏条目告警后独立跳过。"""
+    excluded = _digest_holidays(courses_data).get("excluded", [])
+    if not isinstance(excluded, list):
+        logger.warning("Invalid holidays.excluded: ignoring exclusions")
+        return False
+    valid_days = set()
+    for day in excluded:
+        parsed = _digest_date(day)
+        if parsed is None or day != parsed.isoformat():
+            logger.warning("Invalid holidays.excluded date: ignoring entry")
+            continue
+        valid_days.add(day)
+    return target.isoformat() in valid_days
 
 
 def _effective_day_of_week(courses_data: dict, target: date) -> int:
-    """调休覆盖后的星期几（1=周一 … 7=周日）。"""
-    makeup = courses_data.get("holidays", {}).get("makeup", {})
-    return makeup.get(target.isoformat(), target.isoweekday())
+    """调休星期规范为 1..7 整数；坏值告警后使用自然星期。"""
+    makeup = _digest_holidays(courses_data).get("makeup", {})
+    if not isinstance(makeup, dict):
+        logger.warning("Invalid holidays.makeup: ignoring makeup days")
+        return target.isoweekday()
+    value = makeup.get(target.isoformat(), target.isoweekday())
+    try:
+        value = int(value) if isinstance(value, str) else value
+    except ValueError:
+        value = None
+    if type(value) is not int or not 1 <= value <= len(WEEKDAY_NAMES):
+        logger.warning("Invalid makeup weekday: using the calendar weekday")
+        return target.isoweekday()
+    return value
+
+
+def _digest_course_slots(course: dict) -> list[dict]:
+    """保留起点有效的时段并排序；坏时段不会影响其它课程。"""
+    slots = course.get("time_slots", [])
+    if not isinstance(slots, list):
+        logger.warning("Invalid time_slots: ignoring course times")
+        return []
+    valid = []
+    for slot in slots:
+        if not isinstance(slot, dict):
+            logger.warning("Invalid time slot: ignoring entry")
+            continue
+        raw = slot.get("start")
+        try:
+            start = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("Invalid time slot start: ignoring entry")
+            continue
+        if type(raw) not in (int, str) or start < 1:
+            logger.warning("Invalid time slot start: expected a positive integer")
+            continue
+        valid.append((start, slot))
+    return [slot for _, slot in sorted(valid, key=lambda pair: pair[0])]
 
 
 def get_courses_for_date(courses_data: dict, target: date) -> list[dict]:
@@ -111,12 +182,9 @@ def get_courses_for_date(courses_data: dict, target: date) -> list[dict]:
         if c.get("day_of_week") == day_of_week and is_active_week(c, week_number)
     ]
 
-    def _start(course: dict) -> int:
-        slots = course.get("time_slots") or [{}]
-        try:
-            return int(slots[0].get("start", 0))
-        except (TypeError, ValueError):
-            return 0
+    def _start(course: dict) -> int | float:
+        slots = _digest_course_slots(course)
+        return int(slots[0]["start"]) if slots else math.inf
 
     result.sort(key=_start)
     return result
@@ -152,9 +220,26 @@ def is_habit_active_today(habit: dict, today: date) -> bool:
 
 
 def is_habit_done_today(habit: dict, logs: dict, today: date) -> bool:
+    habit_id = habit.get("id")
+    if not isinstance(habit_id, str) or not habit_id.strip():
+        logger.warning("Invalid habit id: treating completion as unknown")
+        return False
+    if not isinstance(logs, dict):
+        logger.warning("Invalid habit logs: treating completion as unknown")
+        return False
     day_log = logs.get(today.isoformat(), {})
-    entry = day_log.get(habit["id"], {})
-    return entry.get("completed", False)
+    if not isinstance(day_log, dict):
+        logger.warning("Invalid habit day log: treating completion as unknown")
+        return False
+    entry = day_log.get(habit_id, {})
+    if not isinstance(entry, dict):
+        logger.warning("Invalid habit log entry: treating completion as unknown")
+        return False
+    completed = entry.get("completed", False)
+    if type(completed) is not bool:
+        logger.warning("Invalid habit completed flag: expected a boolean")
+        return False
+    return completed
 
 
 def beijing_today() -> date:
@@ -264,7 +349,7 @@ def _course_time_range(slots: list[dict]) -> str:
     try:
         start = int(slots[0].get("start", 0)) - 1
         end = min(max(int(s.get("end", 0)) for s in slots) - 1, len(PERIOD_TIMES) - 1)
-    except (TypeError, ValueError, KeyError):
+    except (TypeError, ValueError, KeyError, OverflowError):
         return ""
     if 0 <= start < len(PERIOD_TIMES) and 0 <= end < len(PERIOD_TIMES):
         return f" {PERIOD_TIMES[start][0]}-{PERIOD_TIMES[end][1]}"
@@ -273,7 +358,7 @@ def _course_time_range(slots: list[dict]) -> str:
 
 def _course_line(course: dict) -> str:
     """一节课在摘要里的一行：时间 + 地点 +（会点名标记）。"""
-    slots = course.get("time_slots", [])
+    slots = _digest_course_slots(course)
     time_str = _course_time_range(slots)
     # 教室在 time_slots[].location（与桌面端同一份数据）；course["location"] 只是旧字段
     location = (slots[0].get("location", "") if slots else "") or course.get("location", "")
