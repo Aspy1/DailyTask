@@ -26,7 +26,7 @@ def monthly_totals(records: list) -> dict[str, float]:
         month = str(record.get("date") or "")[:7]
         if len(month) != 7:
             continue
-        amount = _finite_number(record.get("amount"))
+        amount = finite_number(record.get("amount"))
         if amount is None:
             logger.warning("Skipping expense record with invalid amount")
             continue
@@ -35,14 +35,20 @@ def monthly_totals(records: list) -> dict[str, float]:
 
 
 def median(values: list) -> float:
-    """中位数（偶数个取中间两个的平均）；空 → 0。"""
-    data = sorted(float(v) for v in values)
+    """有限数的中位数，保留两位小数；空 → 0，非法样本抛 ValueError。"""
+    data: list[float] = []
+    for value in values:
+        number = finite_number(value)
+        if number is None:
+            raise ValueError("Median samples must be finite numbers")
+        data.append(number)
+    data.sort()
     if not data:
         return 0.0
     mid = len(data) // 2
     if len(data) % 2:
         return round(data[mid], 2)
-    return round((data[mid - 1] + data[mid]) / 2, 2)
+    return round(data[mid - 1] / 2 + data[mid] / 2, 2)
 
 
 def basis_months(today: date, months: int = BASIS_MONTHS) -> list[str]:
@@ -62,7 +68,7 @@ def summary(records: list, finance: dict | None = None,
     """一张汇总表：已花 / 预计本月支出 / 收入 / 固定支出 / 本月结余 / 余额 + 依据。"""
     today = today or date.today()
     finance = finance or {}
-    totals = monthly_totals(records)
+    totals = monthly_totals([record for record in records or [] if _recorded_by(record, today)])
     keys = basis_months(today, months)
     used = [totals[key] for key in keys if key in totals]
     spent = totals.get(today.strftime("%Y-%m"), 0.0)
@@ -81,7 +87,15 @@ def summary(records: list, finance: dict | None = None,
     }
 
 
-def _finite_number(value) -> float | None:
+def _recorded_by(record: dict, today: date) -> bool:
+    """Only valid expense dates through today count as actual spending."""
+    try:
+        return date.fromisoformat(str(record.get("date") or "")[:10]) <= today
+    except ValueError:
+        return False
+
+
+def finite_number(value) -> float | None:
     """非法值返回 None，使调用方能区分无效金额与显式零。"""
     if isinstance(value, bool):
         return None
@@ -96,7 +110,7 @@ def _number(value) -> float:
     """缺省显示为零；非法值有诊断再回退，维持现有数值展示接口。"""
     if value is None:
         return 0.0
-    number = _finite_number(value)
+    number = finite_number(value)
     if number is None:
         logger.warning("Invalid finance value; using display default 0")
         return 0.0

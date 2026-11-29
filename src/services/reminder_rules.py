@@ -5,13 +5,17 @@
 拆开后服务层只剩接线 —— **读数据 → 调这里 → 发提醒** —— 而"什么算命中"
 成了可单测的纯函数（给定数据 + 已发送集合 → 该提醒哪些）。
 
-约束：本模块**无 Qt、无 I/O**（`balance_alerts` 只读设置），import 它不会拉起界面依赖。
+约束：本模块**无 Qt、无业务文件读写**（`balance_alerts` 只读设置并诊断无效金额），import 它不会拉起界面依赖。
 """
 
-from datetime import date, datetime, timedelta
+import logging
+from datetime import UTC, date, datetime, timedelta
 
 from src.models.course import ATTENDANCE_LEAD_MINUTES, PERIOD_TIMES
 from src.models.inventory import InventoryModel, membership_days_left, renewal_due
+from src.services.finance import finite_number
+
+logger = logging.getLogger(__name__)
 
 DDL_REMIND_DAYS = 3          # 作业截止前多少天提醒
 DDL_NOTIFY_COOLDOWN_MINUTES = 30   # 同一任务的**通知**冷却（用户 2026-10-30：原来每分钟一条 ✗）
@@ -20,8 +24,21 @@ EXAM_DAYS = (14, 7, 3)
 
 
 def _is_exam_task(task: dict) -> bool:
-    text = (task.get("title") or "") + " " + " ".join(task.get("tags") or [])
+    title = task.get("title")
+    tags = task.get("tags")
+    values = [title] + (list(tags) if isinstance(tags, (list, tuple)) else [])
+    text = " ".join(value for value in values if isinstance(value, str))
     return "考试" in text or "exam" in text.lower()
+
+
+def _exam_date(value: object) -> date | None:
+    """Parse a source exam date; invalid or non-string values return None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
 
 
 def collect_exam_items(exams: list[dict], pending: list[dict]) -> list[dict]:
@@ -30,19 +47,21 @@ def collect_exam_items(exams: list[dict], pending: list[dict]) -> list[dict]:
     rows.extend((task.get("title"), task.get("due_date")) for task in pending if _is_exam_task(task))
     items = {}
     for raw_name, raw_day in rows:
-        name = (raw_name or "").strip()
-        day = (raw_day or "")[:10]
-        if name and day:
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        parsed_day = _exam_date(raw_day)
+        if name and parsed_day is not None:
+            day = parsed_day.isoformat()
             key = f"{name}@{day}"
             items.setdefault(key, {"key": key, "name": name, "date": day})
     return list(items.values())
 
 
-def exam_reminder_due(item: dict, today: date, sent: set[int]) -> tuple[int, list[int]]:
-    try:
-        days_left = (date.fromisoformat(item["date"]) - today).days
-    except ValueError:
-        return -1, []
+def exam_reminder_due(item: dict, today: date, sent: set[int]) -> tuple[int | None, list[int]]:
+    """Return None for invalid dates; negative days indicate a valid past exam."""
+    exam_day = _exam_date(item.get("date"))
+    if exam_day is None:
+        return None, []
+    days_left = (exam_day - today).days
     hits = [day for day in EXAM_DAYS if 0 <= days_left <= day and day not in sent]
     return days_left, hits
 
@@ -163,6 +182,7 @@ def ddl_reminder_body(matched: list[tuple[dict, int]]) -> str:
 
 def ddl_email_due(pending: list[dict], now: datetime, sent: set[str]) -> list[dict]:
     """6 小时内截止、尚未发过邮件的作业 → [task]。"""
+    now = now.astimezone(UTC)
     threshold = now + timedelta(hours=DDL_EMAIL_HOURS)
     out: list[dict] = []
     for t in pending:
@@ -170,9 +190,8 @@ def ddl_email_due(pending: list[dict], now: datetime, sent: set[str]) -> list[di
         due_str = t.get("due_date", "")
         if not due_str or tid in sent:
             continue
-        try:
-            due_dt = datetime.fromisoformat(due_str)
-        except ValueError:
+        due_dt = parse_notify_time(due_str)
+        if due_dt is None:
             continue
         if now <= due_dt <= threshold:
             out.append(t)
@@ -193,7 +212,7 @@ def ddl_email_body(matched: list[dict]) -> str:
 # ── 余额 ────────────────────────────────────────────────────
 
 def balance_alerts(settings) -> list[str]:
-    """低于阈值的余额提示（每项需在设置里启用）。"""
+    """有限余额不高于阈值时提示（含相等边界；每项需在设置里启用）。"""
     labels = {"campus_card": "校园卡", "water_card": "水卡", "electricity": "电费"}
     alerts: list[str] = []
     for key, label in labels.items():
@@ -203,13 +222,13 @@ def balance_alerts(settings) -> list[str]:
         thr_str = settings.get("Balance", f"{key}_threshold")
         if not bal_str or not thr_str:
             continue
-        try:
-            balance = float(bal_str)
-            threshold = float(thr_str)
-        except ValueError:
+        balance = finite_number(bal_str)
+        threshold = finite_number(thr_str)
+        if balance is None or threshold is None:
+            logger.warning("Skipping balance alert for %s: invalid amount or threshold", key)
             continue
         if balance <= threshold:
-            alerts.append(f"{label}余额 ¥{balance:.1f}，已低于阈值 ¥{threshold:.0f}")
+            alerts.append(f"{label}余额 ¥{balance:.2f}，已不高于阈值 ¥{threshold:.2f}")
     return alerts
 
 
@@ -302,12 +321,12 @@ def _purchase_line(item: dict, today: date) -> str:
 # ── 自定义提醒（用户在日程里定的）────────────────────────────
 
 def parse_notify_time(value: str) -> datetime | None:
-    """解析提醒时间；缺失或非法返回 None。"""
-    if not value:
+    """Return UTC time; naive values mean local time, invalid values return None."""
+    if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value)
-    except ValueError:
+        return datetime.fromisoformat(value).astimezone(UTC)
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -317,6 +336,8 @@ def pending_custom_reminders(reminders: list[dict], now: datetime,
 
     失效（时间无法解析）与过期（超过 `stale_cutoff`）只进删除列表、不触发。
     """
+    now = now.astimezone(UTC)
+    stale_cutoff = stale_cutoff.astimezone(UTC)
     to_fire: list[dict] = []
     to_delete: list[str] = []
     for r in reminders:
@@ -332,13 +353,15 @@ def pending_custom_reminders(reminders: list[dict], now: datetime,
 
 def expired_custom_reminder_ids(reminders: list[dict], now: datetime,
                                 to_delete: list[str]) -> None:
-    """把超过 1 天的提醒 id 追加进待删除列表（原地改 to_delete）。"""
-    cutoff = (now - timedelta(days=1)).isoformat()
+    """保序追加无效或超过 1 天的提醒 id，不重复添加已有待删除项。"""
+    cutoff = now.astimezone(UTC) - timedelta(days=1)
+    seen = set(to_delete)
     for r in reminders:
         rid = r.get("id", "")
-        notify_time = r.get("notify_time", "")
-        if rid not in to_delete and notify_time and notify_time < cutoff:
+        notify_dt = parse_notify_time(r.get("notify_time", ""))
+        if rid not in seen and (notify_dt is None or notify_dt < cutoff):
             to_delete.append(rid)
+            seen.add(rid)
 
 
 # ── 吃饭提醒（纯函数）────────────────────────────────────────

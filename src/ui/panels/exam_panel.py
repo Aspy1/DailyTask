@@ -318,14 +318,19 @@ class ExamPanel(QWidget):
         _sync_exams(self)
 
     def _add_exam(self, exam: dict | None = None) -> None:
+        model = self._dm.exams
+        eid = exam["id"] if exam else None
         dlg = ExamDialog(exam, self)
         if dlg.exec():
+            if self._dm.exams is not model:
+                return
             data = dlg.result_data
-            if exam:
-                self._dm.exams.update_exam(exam["id"], data)
+            if eid is not None:
+                if not model.update_exam(eid, data):
+                    return
             else:
-                self._dm.exams.add_exam(data)
-            if not self._dm.exams.save():
+                model.add_exam(data)
+            if not model.save():
                 # 保存被拒（磁盘被外部改过）：不能装作成功（同族 P1，复盘 270）
                 QMessageBox.warning(self, tr("common.save_failed_title"),
                                     tr("common.msg_save_failed"))
@@ -340,8 +345,9 @@ class ExamPanel(QWidget):
         show_at(menu, anchor or self, pos)
 
     def _delete_exam(self, eid: str) -> None:
+        model = self._dm.exams
         name = eid
-        for e in self._dm.exams.exams:
+        for e in model.exams:
             if e["id"] == eid:
                 name = e.get("course_name", eid)
                 break
@@ -354,10 +360,13 @@ class ExamPanel(QWidget):
         box.setDefaultButton(QMessageBox.StandardButton.No)
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
-        before = list(self._dm.exams.exams)
-        self._dm.exams.delete_exam(eid)
-        if not self._dm.exams.save():
-            self._dm.exams.data["exams"] = before      # 回滚：内存与磁盘保持一致
+        if self._dm.exams is not model:
+            return
+        before = list(model.exams)
+        if not model.delete_exam(eid):
+            return
+        if not model.save():
+            model.data["exams"] = before      # 回滚：内存与磁盘保持一致
             QMessageBox.warning(self, tr("common.save_failed_title"),
                                 tr("common.msg_save_failed"))
             return
@@ -432,7 +441,7 @@ class ExamDialog(QDialog):
                                 tr("panel.exam.msg_need_date"))
             return
         try:
-            date.fromisoformat(date_text)
+            exam_date = date.fromisoformat(date_text)
         except ValueError:
             # 以前随便写什么都存：倒计时算不出来就显示 999 天（静默错数据）
             QMessageBox.warning(self, tr("panel.exam.msg_title_error"),
@@ -440,7 +449,7 @@ class ExamDialog(QDialog):
             return
         self.result_data = {
             "course_name": self._course.text().strip(),
-            "exam_date": self._date.text().strip(),
+            "exam_date": exam_date.isoformat(),
             "scope": self._scope.text().strip(),
             "location": self._location.text().strip(),
             "notes": self._notes.text().strip(),

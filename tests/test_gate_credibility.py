@@ -1,3 +1,4 @@
+# ruff: noqa: ANN003, ANN202
 """P1：门禁必须能**证明**结论（审计 2026-11-21）。
 
 复现：把外部检查工具模拟为缺失，严格工程门禁仍然得到**零项失败**；
@@ -26,6 +27,37 @@ def test_report_distinguishes_unavailable_from_pass() -> None:
     assert rep.unavailable_items == ["VULTURE 未安装"]
 
 
+def test_evaluate_registers_all_required_checks(monkeypatch, tmp_path) -> None:
+    """未登记的 outcome 默认值不能充当已执行证据。"""
+    def unavailable_check():
+        raise cq.ToolUnavailable("synthetic unavailable check")
+
+    monkeypatch.setattr(cq, "BASELINE_FILE", tmp_path / "missing-baseline.json")
+    for name in (
+        "check_sizes", "check_silent_swallow", "check_id_generation",
+        "check_log_embedded", "check_log_sole_statement", "check_token_names",
+        "count_ui_chinese_literals_by_file",
+    ):
+        monkeypatch.setattr(cq, name, unavailable_check)
+    monkeypatch.setattr(cq, "data_write_violations", lambda _root: [])
+    monkeypatch.setattr(cq, "check_redlines", lambda _root: [])
+    monkeypatch.setattr(cq, "magic_report", lambda _root: [])
+    monkeypatch.setattr(cq, "_git_lines", lambda *_args: None)
+    monkeypatch.setattr(cq, "_console_script", lambda _name: None)
+    monkeypatch.setattr(cq, "run_tool", lambda _args: ("skip", "synthetic missing tool"))
+
+    rep = cq.evaluate(with_tools=True)
+
+    required_checks = {
+        "BASELINE", "SIZE", "SILENT", "ID-GEN", "DATA-WRITE", "REDLINE",
+        "LOG-STRIP", "LOG-ONLY", "TOKEN-NAME", "I18N", "TOP-DIR", "SECRET",
+        "SECRETS", "VULTURE", "RADON", "IMPORT-LINTER",
+    }
+    assert required_checks <= rep._states.keys()
+    unavailable_checks = required_checks - {"BASELINE", "DATA-WRITE", "REDLINE"}
+    assert all(rep.outcome(tag) == cq.UNAVAILABLE for tag in unavailable_checks)
+
+
 def test_report_unavailable_is_not_a_violation() -> None:
     """非严格模式：缺工具只提示，不红（本地开发不该被环境卡住）。"""
     rep = cq.Report()
@@ -34,12 +66,40 @@ def test_report_unavailable_is_not_a_violation() -> None:
     assert rep.has_violations is False
 
 
+@pytest.mark.parametrize(("argv", "expected_exit"), [([], 0), (["--strict"], 1)])
+def test_main_reports_unavailable_tools(monkeypatch, capsys, argv, expected_exit) -> None:
+    rep = cq.Report()
+    rep.unavailable("VULTURE", "synthetic missing tool")
+    monkeypatch.setattr(cq, "evaluate", lambda: rep)
+    monkeypatch.setattr(cq, "_configure_stdout", lambda: None)
+
+    assert cq.main(argv) == expected_exit
+
+    output = capsys.readouterr().out
+    assert "VULTURE" in output
+    assert "synthetic missing tool" in output
+    assert "无法执行" in output
+    assert "全部通过" not in output
+
+
 def test_report_violation_is_a_violation() -> None:
     rep = cq.Report()
     rep.fail("SILENT", "x")
 
     assert rep.outcome("SILENT") == cq.VIOLATION
     assert rep.has_violations is True
+
+    rep.fail("SILENT", "second diagnostic")
+    rep.pass_("RADON")
+    rep.unavailable("VULTURE", "synthetic missing tool")
+
+    assert rep.outcome("SILENT") == cq.VIOLATION
+    assert rep.has_violations is True
+    assert len(rep.failures) == 2
+    assert all(line.split(maxsplit=1)[0] == "SILENT" for line in rep.failures)
+    assert {line.split(maxsplit=1)[1] for line in rep.failures} == {"x", "second diagnostic"}
+    assert rep.outcome("RADON") == cq.STATE_OK
+    assert rep.outcome("VULTURE") == cq.UNAVAILABLE
 
 
 # ── 反例：工具缺失 / 失败且无输出 / 输出无法解析 ─────────────
@@ -68,6 +128,10 @@ def test_failing_tool_without_output_is_a_violation(monkeypatch) -> None:
 
     assert rep.outcome("IMPORT-LINTER") == cq.VIOLATION
     assert any("退出码 3" in line for line in rep.lines)
+    assert any(
+        line.split(maxsplit=1)[0] == "IMPORT-LINTER" and "退出码 3" in line
+        for line in rep.failures
+    )
 
 
 def test_secrets_scan_cannot_parse_output(monkeypatch) -> None:
@@ -82,6 +146,61 @@ def test_secrets_scan_cannot_parse_output(monkeypatch) -> None:
 
     with pytest.raises(cq.ToolUnavailable):
         cq.run_secrets_scan()
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        pytest.param(b"not json at all", "输出无法解析", id="invalid-json"),
+        pytest.param(b"[]", "缺少有效 results 对象", id="not-an-object"),
+        pytest.param(b"{}", "缺少有效 results 对象", id="missing-results"),
+        pytest.param(b'{"results": null}', "缺少有效 results 对象", id="null-results"),
+        pytest.param(b'{"results": []}', "缺少有效 results 对象", id="list-results"),
+        pytest.param(
+            b'{"results": {"sample.py": {}}}',
+            "results 文件记录格式错误", id="hits-not-a-list",
+        ),
+        pytest.param(
+            b'{"results": {"sample.py": ["invalid"]}}',
+            "results 密钥记录格式错误", id="hit-not-an-object",
+        ),
+        pytest.param(
+            b'{"results": {"sample.py": [{}]}}',
+            "results 密钥记录格式错误", id="missing-hash",
+        ),
+        pytest.param(
+            b'{"results": {"sample.py": [{"hashed_secret": null}]}}',
+            "results 密钥记录格式错误", id="non-string-hash",
+        ),
+    ],
+)
+def test_secrets_scan_rejects_invalid_output_with_reason(monkeypatch, payload, reason) -> None:
+    class _Proc:
+        returncode = 0
+        stdout = payload
+        stderr = b""
+
+    monkeypatch.setattr(cq.subprocess, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(cq, "_console_script", lambda _name: Path("detect-secrets"))
+
+    with pytest.raises(cq.ToolUnavailable, match=reason):
+        cq.run_secrets_scan()
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_results"),
+    [(b'{"results": {}}', {}), (b'{"results": {"sample.py": []}}', {"sample.py": []})],
+)
+def test_secrets_scan_accepts_valid_empty_results(monkeypatch, payload, expected_results) -> None:
+    class _Proc:
+        returncode = 0
+        stdout = payload
+        stderr = b""
+
+    monkeypatch.setattr(cq.subprocess, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(cq, "_console_script", lambda _name: Path("detect-secrets"))
+
+    assert cq.run_secrets_scan() == {"results": expected_results}
 
 
 def test_secrets_check_reports_unparseable_as_violation(monkeypatch) -> None:
@@ -118,6 +237,40 @@ def test_git_failure_is_not_treated_as_clean(monkeypatch) -> None:
 
     with pytest.raises(cq.ToolUnavailable):
         cq._tracked_entries()
+
+
+def test_git_failure_reports_reason_and_uses_repository_cwd(monkeypatch, tmp_path, caplog) -> None:
+    class _Proc:
+        returncode = 128
+        stdout = b""
+        stderr = b"fatal: not a git repository"
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return _Proc()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cq.subprocess, "run", fake_run)
+    caplog.set_level("DEBUG", logger=cq.__name__)
+
+    with pytest.raises(cq.ToolUnavailable, match="git 不可用"):
+        cq._tracked_entries()
+
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv == ["git", "-c", "core.quotepath=false", "ls-files"]
+    assert kwargs["cwd"] == Path(cq.__file__).resolve().parent.parent
+    assert kwargs["capture_output"] is True
+    assert any(
+        record.name == cq.__name__
+        and "git" in record.getMessage()
+        and "ls-files" in record.getMessage()
+        and "退出码 128" in record.getMessage()
+        and "fatal: not a git repository" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 # ── 严格模式端到端 ────────────────────────────────────────
