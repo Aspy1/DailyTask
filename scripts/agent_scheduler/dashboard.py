@@ -116,11 +116,41 @@ def collect(state_path: Path) -> dict:
             waves.append({"wave": data.get("wave"), "fixed": data.get("fixed", 0),
                           "blocked": data.get("blocked", 0),
                           "gate": (data.get("gate") or {}).get("exit")})
+    metrics = _read_json(state_path.parent / "metrics" / "status-latest.json", None)
     return {"time": datetime.now().strftime("%m-%d %H:%M:%S"),
             "state": state_path.name, "counts": counts, "totals": totals,
             "running": sorted(running, key=lambda item: item["id"]),
             "pending": sorted(pending)[:12], "pending_total": len(pending),
-            "ledger": ledger, "waves": waves}
+            "ledger": ledger, "waves": waves, "metrics": metrics}
+
+
+def _metric_html(metrics: dict | None) -> str:
+    if not metrics:
+        return ("<h2>运行指标</h2><div class='muted'>还没有采样"
+                "（先运行 <code>relay_metrics.py --watch</code>）</div>")
+    speed = metrics.get("speed") or {}
+    ttft = metrics.get("ttft") or {}
+    reconnects = metrics.get("reconnects") or {}
+    advice = metrics.get("advice") or {}
+    p50 = ttft.get("p50")
+    p90 = ttft.get("p90")
+    eta = advice.get("eta_minutes")
+    reasons = "".join(f"<div class='muted'>· {item}</div>" for item in advice.get("reasons", []))
+    top = "".join(
+        f"<tr><td>{item['reason']}</td><td>{item['count']}</td></tr>"
+        for item in (reconnects.get("top") or [])[:5])
+    return f"""<h2>运行指标 <span class="pill">窗口 {metrics.get('window_min', '?')} 分钟</span></h2>
+<div class="cards">
+<div class="card"><div class="n">{speed.get('decode_tps') if speed.get('decode_tps') is not None else '—'}</div><div class="k">输出 tok/s（模型）</div></div>
+<div class="card"><div class="n">{speed.get('wall_tps') if speed.get('wall_tps') is not None else '—'}</div><div class="k">输出 tok/s（含工具）</div></div>
+<div class="card"><div class="n">{f'{p50 / 1000:.1f}s' if p50 is not None else '—'}</div><div class="k">首字 P50 · P90 {f'{p90 / 1000:.1f}s' if p90 is not None else '—'}</div></div>
+<div class="card"><div class="n">{reconnects.get('count', 0)}</div><div class="k">重连 · 每百 turn {reconnects.get('per_100_turns', '—')}</div></div>
+<div class="card"><div class="n">{eta if eta is not None else '—'}</div><div class="k">预计剩余（分钟）</div></div>
+</div>
+<div class="card" style="margin-bottom:14px"><b>建议并发 {advice.get('concurrency', '—')}</b>
+· 挂机 {advice.get('unattended_hours', '—')} 小时 · 每 {advice.get('checkpoint_minutes', '—')} 分钟检查点
+{reasons}</div>
+<table><tr><th>重连原因</th><th>次数</th></tr>{top or "<tr><td colspan=2 class='muted'>窗口内没有重连</td></tr>"}</table>"""
 
 
 def _html(data: dict) -> str:
@@ -161,6 +191,7 @@ h2{{font-size:14px;margin:22px 0 8px;color:#c8cfdb}} .muted{{color:#8b93a1;font-
 <div class="card"><div class="n">{data['totals']['fixed']}</div><div class="k">fixed</div></div>
 <div class="card"><div class="n">{data['totals']['blocked']}</div><div class="k">blocked</div></div>
 </div>
+{_metric_html(data['metrics'])}
 <h2>并行任务（{len(data['running'])}）</h2>
 <table><tr><th>job</th><th>已运行</th><th>文件</th><th>fixed/blocked</th><th>文件清单</th><th>最后进度</th></tr>
 {running_rows or "<tr><td colspan=6 class='muted'>当前没有运行中的 job</td></tr>"}</table>
