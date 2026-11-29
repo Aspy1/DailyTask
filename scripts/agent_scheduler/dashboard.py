@@ -144,7 +144,7 @@ def _metric_html(metrics: dict | None) -> str:
 <div class="card"><div class="n">{speed.get('decode_tps') if speed.get('decode_tps') is not None else '—'}</div><div class="k">输出 tok/s（模型）</div></div>
 <div class="card"><div class="n">{speed.get('wall_tps') if speed.get('wall_tps') is not None else '—'}</div><div class="k">输出 tok/s（含工具）</div></div>
 <div class="card"><div class="n">{f'{p50 / 1000:.1f}s' if p50 is not None else '—'}</div><div class="k">首字 P50 · P90 {f'{p90 / 1000:.1f}s' if p90 is not None else '—'}</div></div>
-<div class="card"><div class="n">{reconnects.get('count', 0)}</div><div class="k">重连 · 每百 turn {reconnects.get('per_100_turns', '—')}</div></div>
+<div class="card"><div class="n">{reconnects.get('count', 0)}</div><div class="k">重连 · {reconnects.get('per_hour', '—')}/小时</div></div>
 <div class="card"><div class="n">{eta if eta is not None else '—'}</div><div class="k">预计剩余（分钟）</div></div>
 </div>
 <div class="card" style="margin-bottom:14px"><b>建议并发 {advice.get('concurrency', '—')}</b>
