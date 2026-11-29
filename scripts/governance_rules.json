@@ -258,7 +258,7 @@
       "checker": "scripts/check_duplicate_code.py::main",
       "level": "report",
       "enforced_by": [],
-      "notes": "P1 报告器：≥8 行且 ≥160 字符，当前 16 组 / 37 处；未接 CI；P2 再定基线"
+      "notes": "P2：正金额校验已合并；当前 15 组 / 35 处，基线 15 组；--strict 可对照但未接 CI"
     },
     {
       "id": "C-09",

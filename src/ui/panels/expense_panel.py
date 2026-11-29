@@ -308,18 +308,27 @@ class ExpensePanel(QWidget):
         self._total_label.setText(tr("panel.expense.footer_summary", n=len(records), cat=cat_info,
                                      date=date_info, total=f"{total:.2f}"))
 
-    def _add_expense(self) -> None:
-        text = self._amount_input.text().strip()
+    def _read_positive_amount(self, text: str) -> float | None:
+        """非空、可解析、正数；失败弹一次提示并返回 None。"""
+        text = text.strip()
         if not text:
-            return
+            return None
         try:
             amount = float(text)
         except ValueError:
-            QMessageBox.warning(self, tr("panel.expense.error_title"), tr("panel.expense.msg_invalid_amount"))
-            return
+            QMessageBox.warning(self, tr("panel.expense.error_title"),
+                                tr("panel.expense.msg_invalid_amount"))
+            return None
         if amount <= 0:
             # 负金额 / 0 会让"本月支出"倒着走；CLI 已校验，界面也必须一致
-            QMessageBox.warning(self, tr("panel.expense.error_title"), tr("panel.expense.msg_invalid_amount"))
+            QMessageBox.warning(self, tr("panel.expense.error_title"),
+                                tr("panel.expense.msg_invalid_amount"))
+            return None
+        return amount
+
+    def _add_expense(self) -> None:
+        amount = self._read_positive_amount(self._amount_input.text())
+        if amount is None:
             return
         category = self._cat_combo.currentData()
         note = self._note_input.text().strip()
@@ -334,16 +343,8 @@ class ExpensePanel(QWidget):
         self._refresh()
 
     def _add_saving(self) -> None:
-        text = self._sav_amount.text().strip()
-        if not text:
-            return
-        try:
-            amount = float(text)
-        except ValueError:
-            QMessageBox.warning(self, tr("panel.expense.error_title"), tr("panel.expense.msg_invalid_amount"))
-            return
-        if amount <= 0:
-            QMessageBox.warning(self, tr("panel.expense.error_title"), tr("panel.expense.msg_invalid_amount"))
+        amount = self._read_positive_amount(self._sav_amount.text())
+        if amount is None:
             return
         note = self._sav_note.text().strip()
         self._dm.daily_logs.add_saving(amount, note)

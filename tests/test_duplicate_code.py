@@ -65,3 +65,18 @@ def test_cli_writes_json_report(tmp_path) -> None:
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["files"] == 2
     assert len(payload["groups"]) == 1
+
+
+def test_baseline_roundtrip_and_new_group(tmp_path) -> None:
+    a = _write(tmp_path / "a.py", BLOCK)
+    b = _write(tmp_path / "b.py", BLOCK)
+    clones = dup.scan_files([a, b], tmp_path)
+    path = tmp_path / "baseline.json"
+    dup.write_baseline(path, clones)
+    assert dup.load_baseline(path) == {dup.clone_identity(clone) for clone in clones}
+    other = "\n".join(f"other_{index} = 'qrstuvwxyzabcdef'" for index in range(8)) + "\n"
+    c = _write(tmp_path / "c.py", other)
+    d = _write(tmp_path / "d.py", other)
+    current = dup.scan_files([a, b, c, d], tmp_path)
+    assert len(current) == 2
+    assert len({dup.clone_identity(clone) for clone in current} - dup.load_baseline(path)) == 1
