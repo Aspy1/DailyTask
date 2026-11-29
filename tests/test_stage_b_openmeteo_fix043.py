@@ -26,7 +26,7 @@ def test_fetch_text_rejects_malformed_response_without_raising(monkeypatch, payl
     OSError, ValueError, KeyError, TypeError, openmeteo.requests.HTTPError,
 ])
 def test_fetch_text_does_not_expose_request_exception_details(monkeypatch, error) -> None:
-    secret = "fake-private-path/example.invalid?token=fake-secret"
+    secret = "fake-private-path/example.invalid?token=fake-secret"  # pragma: allowlist secret
 
     def fail(*args) -> Never:
         raise error(secret)
@@ -40,7 +40,7 @@ def test_fetch_text_does_not_expose_request_exception_details(monkeypatch, error
 
 @pytest.mark.parametrize("error", [ValueError, KeyError, TypeError, AttributeError])
 def test_fetch_text_does_not_expose_formatting_exception_details(monkeypatch, error) -> None:
-    secret = "fake-private-path/example.invalid?token=fake-secret"
+    secret = "fake-private-path/example.invalid?token=fake-secret"  # pragma: allowlist secret
 
     def fail(*args, **kwargs) -> Never:
         raise error(secret)

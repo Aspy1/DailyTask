@@ -18,10 +18,10 @@ def test_snapshot_reads_only_approved_business_files(sandbox, monkeypatch) -> No
     contents = {
         "inventory.json": {"items": []},
         "semesters/term/tasks.json": {"tasks": []},
-        "private/memberships.json": {"secret": "private"},
-        "backup/inventory.json": {"secret": "backup"},
-        "other.json": {"secret": "unknown"},
-        "semesters/term/private.json": {"secret": "nested"},
+        "private/memberships.json": {"secret": "private"},  # pragma: allowlist secret
+        "backup/inventory.json": {"secret": "backup"},  # pragma: allowlist secret
+        "other.json": {"secret": "unknown"},  # pragma: allowlist secret
+        "semesters/term/private.json": {"secret": "nested"},  # pragma: allowlist secret
     }
     for name, content in contents.items():
         path = sandbox / name
@@ -44,7 +44,7 @@ def test_snapshot_reads_only_approved_business_files(sandbox, monkeypatch) -> No
 
 
 def test_snapshot_redacts_large_values_and_detects_changes(sandbox) -> None:
-    secret = "private-value-" * 100_000
+    secret = "private-value-" * 100_000  # pragma: allowlist secret
     path = sandbox / "inventory.json"
     path.write_text(json.dumps({"payload": secret}), encoding="utf-8")
     before = probe._snapshot(sandbox)
