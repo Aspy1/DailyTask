@@ -125,14 +125,20 @@ def aggregate(records: list[dict], window_seconds: int) -> dict:
     cached_tokens = sum(int(r.get("cached_input_tokens", 0) or 0) for r in turns)
     timed = [r for r in turns
              if r.get("duration_ms") is not None and int(r["duration_ms"]) > 0]
-    durations = [int(r["duration_ms"]) / 1000 for r in timed]
+    model_seconds = 0.0
+    model_tokens = 0
+    for item in timed:
+        model_ms = int(item["duration_ms"]) - int(item.get("tool_ms") or 0)
+        if model_ms > 0:
+            model_seconds += model_ms / 1000
+            model_tokens += int(item.get("output_tokens", 0) or 0)
     firsts = [r for r in records if r.get("type") == "first_token"]
     ttfts = [r["ttft_ms"] for r in firsts
              if r.get("ttft_ms") is not None and r["ttft_ms"] >= 0]
     if not ttfts:
         ttfts = [r["ttft_ms"] for r in turns
                  if r.get("ttft_ms") is not None and r["ttft_ms"] >= 0]
-    decode_seconds = sum(durations)
+    decode_seconds = model_seconds
     reasons = Counter()
     for item in reconnects:
         reason = str(item.get("reason") or "未知")
@@ -145,11 +151,11 @@ def aggregate(records: list[dict], window_seconds: int) -> dict:
         "output_tokens": output_tokens,
         "input_tokens": input_tokens,
         "cached_input_tokens": cached_tokens,
-        "decode_tps": round(sum(int(r.get("output_tokens", 0) or 0) for r in timed)
-                            / decode_seconds, 1) if decode_seconds else None,
+        "decode_tps": round(model_tokens / decode_seconds, 1) if decode_seconds else None,
         "wall_tps": round(output_tokens / window_seconds, 2) if window_seconds else None,
         "ttft_ms": {"p50": _percentile(ttfts, 0.5), "p90": _percentile(ttfts, 0.9),
                     "count": len(ttfts)},
+        "model_seconds": round(model_seconds, 1),
         "reconnects": {
             "count": len(reconnects),
             "per_100_turns": round(len(reconnects) / len(turns) * 100, 1) if turns else None,
@@ -229,6 +235,25 @@ def advice(metrics: dict, stats: dict, counts: dict, window_min: int) -> dict:
             "checkpoint_minutes": 30 if (eta_min or 0) > 90 else 60}
 
 
+def run_totals(jobs: dict[str, dict]) -> dict:
+    """本次跑批累计（只统计已接入 relay-metrics 的轮次，不扫旧 JSONL）。"""
+    records: list[dict] = []
+    for job in jobs.values():
+        records.extend(read_metrics(log_dir_for(job.get("dir", ""))))
+    turns = [r for r in records if r.get("type") == "turn"]
+    reconnects = [r for r in records if r.get("type") == "reconnect"]
+    stamps = [int(r["ts"]) for r in records if r.get("ts")]
+    return {
+        "turns": len(turns),
+        "output_tokens": sum(int(r.get("output_tokens", 0) or 0) for r in turns),
+        "input_tokens": sum(int(r.get("input_tokens", 0) or 0) for r in turns),
+        "reconnects": len(reconnects),
+        "concurrency_limit": sum(1 for r in reconnects
+                                 if CONCURRENCY_LIMIT in str(r.get("reason", ""))),
+        "since": datetime.fromtimestamp(min(stamps) / 1000).strftime("%m-%d %H:%M") if stamps else None,
+    }
+
+
 def collect(state_path: Path, window_min: int = 60, now: datetime | None = None) -> dict:
     now = now or datetime.now()
     state = _read_json(state_path, {}) or {}
@@ -259,9 +284,10 @@ def collect(state_path: Path, window_min: int = 60, now: datetime | None = None)
                   "output": metrics["output_tokens"], "input": metrics["input_tokens"],
                   "cached_input": metrics["cached_input_tokens"]},
               "speed": {"decode_tps": metrics["decode_tps"], "wall_tps": metrics["wall_tps"]},
-              "ttft": metrics["ttft_ms"], "reconnects": metrics["reconnects"],
+              "ttft": metrics["ttft_ms"], "model_seconds": metrics["model_seconds"],
+              "reconnects": metrics["reconnects"],
               "turns": metrics["turns"], "turn_starts": metrics["turn_starts"],
-              "approx": metrics["approx"],
+              "approx": metrics["approx"], "run": run_totals(jobs),
               "jobs": stats}
     result["advice"] = advice(metrics, stats, counts, window_min)
     return result

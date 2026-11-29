@@ -98,3 +98,10 @@ def test_decode_tps_only_counts_turns_with_duration() -> None:
     data = rm.aggregate(records, window_seconds=60)
     assert data["decode_tps"] == 5.0
     assert data["wall_tps"] == 0.58
+
+
+def test_decode_tps_subtracts_tool_time() -> None:
+    records = [{"type": "turn", "output_tokens": 10, "duration_ms": 2_000, "tool_ms": 1_500}]
+    data = rm.aggregate(records, window_seconds=60)
+    assert data["decode_tps"] == 20.0
+    assert data["model_seconds"] == 0.5

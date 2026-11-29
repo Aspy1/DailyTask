@@ -150,6 +150,7 @@ def _metric_html(metrics: dict | None) -> str:
 <div class="card" style="margin-bottom:14px"><b>建议并发 {advice.get('concurrency', '—')}</b>
 · 挂机 {advice.get('unattended_hours', '—')} 小时 · 每 {advice.get('checkpoint_minutes', '—')} 分钟检查点
 {reasons}</div>
+<div class="sub" style="margin-bottom:10px">本次累计：{(metrics.get('run') or {}).get('turns', 0)} turn · {(metrics.get('run') or {}).get('output_tokens', 0)} 输出 token · 重连 {(metrics.get('run') or {}).get('reconnects', 0)}（并发上限 {(metrics.get('run') or {}).get('concurrency_limit', 0)}）</div>
 <table><tr><th>重连原因</th><th>次数</th></tr>{top or "<tr><td colspan=2 class='muted'>窗口内没有重连</td></tr>"}</table>"""
 
 
