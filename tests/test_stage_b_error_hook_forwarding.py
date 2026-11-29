@@ -67,3 +67,23 @@ def test_successful_logging_forwards_once(previous_calls, caplog) -> None:
         sys.excepthook(ValueError, exc, None)
     assert previous_calls == [(ValueError, exc, None)]
     assert any("original" in record.getMessage() for record in caplog.records)
+
+
+def test_redacted_exception_hides_phone_and_token() -> None:
+    try:
+        raise ValueError("phone 13812345678 token sk-abcdefgh12345678")  # pragma: allowlist secret
+    except ValueError:
+        exc_type, exc, tb = sys.exc_info()
+        text = error_hook._redacted_exception(exc_type, exc, tb)
+    assert "13812345678" not in text  # pragma: allowlist secret
+    assert "sk-abcdefgh12345678" not in text
+
+
+def test_thread_hook_logs_and_redacts_thread_name(previous_calls, caplog) -> None:
+    thread = threading.Thread(target=lambda: None, name="phone 13812345678")
+    args = threading.ExceptHookArgs((ValueError, ValueError("boom"), None, thread))
+    with caplog.at_level(logging.ERROR, logger=error_hook.LOGGER_NAME):
+        threading.excepthook(args)
+    text = "".join(record.getMessage() for record in caplog.records)
+    assert "未捕获异常" in text
+    assert "13812345678" not in text  # pragma: allowlist secret

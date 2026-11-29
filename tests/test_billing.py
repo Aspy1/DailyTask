@@ -8,6 +8,8 @@
 
 from datetime import date
 
+import pytest
+
 from src.models.billing import (
     BILLING_CATEGORY_ID,
     apply_charge,
@@ -38,34 +40,89 @@ def _installment(total: int = 6, paid: int = 0, due_day: int = 10) -> dict:
 
 def test_due_exactly_on_the_day() -> None:
     item = _monthly(due_day=5)
+    before = dict(item)
     assert due_today(item, date(2026, 11, 5)) is True
+    assert item == before
     assert due_today(item, date(2026, 11, 4)) is False
+    assert item == before
+
+    for last_charged_on, today, expected in (
+        ("2026-11-05", date(2026, 12, 4), False),
+        ("2026-11-05", date(2026, 12, 5), True),
+        ("2026-12-05", date(2027, 1, 4), False),
+        ("2026-12-05", date(2027, 1, 5), True),
+        ("2026-01-05", date(2027, 1, 4), False),
+        ("2026-01-05", date(2027, 1, 5), True),
+    ):
+        boundary_item = _monthly(last_charged_on=last_charged_on)
+        boundary_before = dict(boundary_item)
+        assert due_today(boundary_item, today) is expected
+        assert boundary_item == boundary_before
 
 
 def test_catch_up_if_missed_the_day() -> None:
     """那天没开机 → 之后打开补扣一次（同月只一次），不然就漏记一笔钱。"""
     item = _monthly(due_day=5)
     assert due_today(item, date(2026, 11, 20)) is True
+    apply_charge(item, date(2026, 11, 20))
+    assert item["paid_count"] == 1
+    assert item["last_charged_on"] == "2026-11-20"
+    assert due_today(item, date(2026, 11, 20)) is False
+    assert due_today(item, date(2026, 11, 30)) is False
+    assert due_today(item, date(2026, 12, 4)) is False
+    assert due_today(item, date(2026, 12, 5)) is True
 
 
 def test_only_once_per_month() -> None:
     item = _monthly(due_day=5)
     apply_charge(item, date(2026, 11, 5))
+    assert item["paid_count"] == 1
+    assert item["last_charged_on"] == "2026-11-05"
+    assert item["billing_active"] is True
+    assert due_today(item, date(2026, 11, 5)) is False
     assert due_today(item, date(2026, 11, 6)) is False
+    assert due_today(item, date(2026, 11, 30)) is False
+    assert due_today(item, date(2026, 12, 4)) is False
     assert due_today(item, date(2026, 12, 5)) is True
+
+    apply_charge(item, date(2026, 12, 5))
+    assert item["paid_count"] == 2
+    assert item["last_charged_on"] == "2026-12-05"
+    assert due_today(item, date(2026, 12, 5)) is False
+    assert due_today(item, date(2026, 12, 31)) is False
+    assert due_today(item, date(2027, 1, 4)) is False
+    assert due_today(item, date(2027, 1, 5)) is True
+    apply_charge(item, date(2027, 1, 5))
+    assert item["paid_count"] == 3
+    assert item["last_charged_on"] == "2027-01-05"
+    assert due_today(item, date(2027, 1, 5)) is False
 
 
 def test_due_day_31_is_clamped_to_month_end() -> None:
     """31 号填的账单在 2 月要落到月末，否则那些月份永远不扣。"""
     item = _monthly(due_day=31, last_charged_on="2026-01-31")
+    assert due_today(item, date(2026, 2, 27)) is False
     assert due_today(item, date(2026, 2, 28)) is True
+
+    for year, month, last_day, last_charged_on in (
+        (2028, 2, 29, "2028-01-31"),
+        (2026, 4, 30, "2026-03-31"),
+        (2026, 1, 31, "2025-12-31"),
+    ):
+        boundary_item = _monthly(due_day=31, last_charged_on=last_charged_on)
+        assert due_today(boundary_item, date(year, month, last_day - 1)) is False
+        assert due_today(boundary_item, date(year, month, last_day)) is True
 
 
 def test_installment_stops_after_last_charge() -> None:
     item = _installment(total=6, paid=5, due_day=10)
     assert is_active(item) is True
     apply_charge(item, date(2026, 11, 10))
+    assert item["paid_count"] == 6
+    assert item["last_charged_on"] == "2026-11-10"
     assert item["billing_active"] is False, "扣完 6 期要自动停用"
+    assert is_active(item) is False
+    assert due_today(item, date(2026, 11, 10)) is False
     assert due_today(item, date(2026, 12, 10)) is False
     assert remaining(item) == 0
     assert item["id"] == "i_002", "停用但**保留**，还能回查"
@@ -77,6 +134,29 @@ def test_monthly_has_no_end() -> None:
     assert remaining(item) is None
     apply_charge(item, date(2026, 11, 5))
     assert is_active(item) is True
+    assert item["paid_count"] == 1
+    assert item["last_charged_on"] == "2026-11-05"
+    assert installments_of(item) is None
+    assert remaining(item) is None
+    assert due_today(item, date(2026, 12, 5)) is True
+
+    for count in (6, 120, 10_000):
+        long_running = _monthly(paid_count=count, last_charged_on="2026-12-05")
+        assert is_active(long_running) is True
+        assert installments_of(long_running) is None
+        assert remaining(long_running) is None
+        assert due_today(long_running, date(2027, 1, 4)) is False
+        assert due_today(long_running, date(2027, 1, 5)) is True
+        apply_charge(long_running, date(2027, 1, 5))
+        assert long_running["paid_count"] == count + 1
+        assert long_running["last_charged_on"] == "2027-01-05"
+        assert long_running["billing_active"] is True
+        assert is_active(long_running) is True
+        assert installments_of(long_running) is None
+        assert remaining(long_running) is None
+        assert due_today(long_running, date(2027, 1, 5)) is False
+        assert due_today(long_running, date(2027, 2, 4)) is False
+        assert due_today(long_running, date(2027, 2, 5)) is True
 
 
 def test_inactive_item_never_charges() -> None:
@@ -111,6 +191,47 @@ def _due_today_item(iid: str, **extra: object) -> dict:
     return {"id": iid, "name": "网盘会员", "category": "订阅",
             "billing_type": "monthly", "amount": 15.0, "due_day": today.day,
             "installments": 0, "paid_count": 0, "billing_active": True, **extra}
+
+
+@pytest.mark.parametrize(("last_charged_on", "today"), [
+    ("2026-10-05", date(2026, 11, 20)),
+    ("2026-12-05", date(2027, 1, 20)),
+    ("2026-08-05", date(2027, 1, 20)),
+    ("2026-01-05", date(2027, 1, 20)),
+])
+def test_service_catch_up_only_once_after_gap(
+    sandbox, qapp, monkeypatch, last_charged_on: str, today: date,
+) -> None:
+    """按当前实现只补当前月一次，不按停机月数追扣；重载后仍去重。"""
+    monkeypatch.setattr(rs, "schedule_date", lambda: today)
+    dm = DataManager(sandbox)
+    item_id = dm.inventory.add_item(_monthly(
+        paid_count=7, last_charged_on=last_charged_on))
+    fake = _FakeNotify(dm)
+
+    rs._billing_charges_notify(fake)
+
+    assert len(dm.expenses.records) == 1
+    record = dm.expenses.records[0]
+    assert record["amount"] == 15.0
+    assert record["date"] == today.isoformat()
+    assert record["billing_key"] == f"{item_id}@{today.isoformat()[:7]}"
+    assert dm.inventory.items[0]["paid_count"] == 8
+    assert dm.inventory.items[0]["last_charged_on"] == today.isoformat()
+    assert len(fake.sent) == 1
+    assert fake.sent[0]["email"] is True
+
+    again = DataManager(sandbox)
+    assert again.inventory.items[0]["paid_count"] == 8
+    assert again.inventory.items[0]["last_charged_on"] == today.isoformat()
+    replay = _FakeNotify(again)
+    rs._billing_charges_notify(replay)
+    rs._billing_charges_notify(replay)
+    assert len(again.expenses.records) == 1
+    assert again.expenses.records[0] == record
+    assert again.inventory.items[0]["paid_count"] == 8
+    assert again.inventory.items[0]["last_charged_on"] == today.isoformat()
+    assert replay.sent == []
 
 
 def test_service_records_expense_and_emails(tmp_path, qapp) -> None:
@@ -154,6 +275,40 @@ def test_installment_finishes_and_stops_charging(tmp_path, qapp) -> None:
 
     rs._billing_charges_notify(fake)
     assert len(dm.expenses.records) == 1, "停用后不该再扣"
+
+
+def test_final_installment_is_preserved_after_reload(sandbox, qapp, monkeypatch) -> None:
+    monkeypatch.setattr(rs, "schedule_date", lambda: date(2026, 11, 10))
+    dm = DataManager(sandbox)
+    item_id = dm.inventory.add_item(_installment(total=6, paid=5, due_day=10))
+    fake = _FakeNotify(dm)
+
+    rs._billing_charges_notify(fake)
+
+    assert dm.inventory.items[0]["paid_count"] == 6
+    assert dm.inventory.items[0]["last_charged_on"] == "2026-11-10"
+    assert len(dm.expenses.records) == 1
+    assert dm.expenses.records[0]["amount"] == 100.0
+    assert len(fake.sent) == 1
+
+    again = DataManager(sandbox)
+    assert len(again.inventory.items) == 1
+    stored = again.inventory.items[0]
+    assert stored["id"] == item_id
+    assert stored["billing_type"] == "installment"
+    assert stored["paid_count"] == 6
+    assert stored["last_charged_on"] == "2026-11-10"
+    assert stored["billing_active"] is False
+    assert is_active(stored) is False
+    assert remaining(stored) == 0
+    before = dict(stored)
+    replay = _FakeNotify(again)
+    rs._billing_charges_notify(replay)
+    monkeypatch.setattr(rs, "schedule_date", lambda: date(2026, 12, 10))
+    rs._billing_charges_notify(replay)
+    assert stored == before
+    assert len(again.expenses.records) == 1
+    assert replay.sent == []
 
 
 def test_old_category_name_is_renamed_on_load(tmp_path) -> None:

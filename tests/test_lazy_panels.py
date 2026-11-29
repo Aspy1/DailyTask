@@ -13,10 +13,11 @@
 """
 
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
+from src.models.course import PERIOD_TIMES
 from src.services.data_manager import DataManager
 from src.services.settings_manager import SettingsManager
 from src.ui.components import panel_factory
@@ -51,6 +52,15 @@ def _workspace(tmp_path, monkeypatch, *, lazy: bool) -> MainWorkspace:
 
 
 PANEL_DOMAINS = ("task", "habit", "routine", "exam", "expense", "inventory", "study")
+EXPECTED_KEY_TO_DOMAIN = {
+    "tasks": "task",
+    "exams": "exam",
+    "daily": "habit",
+    "routines": "routine",
+    "study": "study",
+    "expenses": "expense",
+    "inventory": "inventory",
+}
 
 
 def test_first_screen_is_ready_and_the_rest_is_deferred(tmp_path, qapp, monkeypatch) -> None:
@@ -135,7 +145,16 @@ def test_every_lazy_key_translates_to_a_registered_domain() -> None:
     去比对域名集合（`task`），单复数不符 → 事件静默不刷；只有 `inventory`
     恰好同名才正常工作。靠人眼看不出来，必须逐键核对。
     """
-    from src.ui.components.main_workspace import EVENT_PANELS, KEY_TO_DOMAIN
+    from src.ui.components.main_workspace import EVENT_PANELS
+
+    assert ATTR_TO_KEY
+    assert KEY_TO_DOMAIN
+    assert EVENT_PANELS
+    assert set(ATTR_TO_KEY.values()) == set(EXPECTED_KEY_TO_DOMAIN)
+    assert KEY_TO_DOMAIN == EXPECTED_KEY_TO_DOMAIN
+    assert frozenset(EXPECTED_KEY_TO_DOMAIN.values()) == ALL_PANELS
+    for domain in EXPECTED_KEY_TO_DOMAIN.values():
+        assert EVENT_PANELS.get(domain) == frozenset({domain})
 
     for attr, key in ATTR_TO_KEY.items():
         assert key in KEY_TO_DOMAIN, f"{attr} → {key} 没有域名翻译"
@@ -160,11 +179,11 @@ def test_each_domain_refreshes_its_own_panel(sandbox, qapp, monkeypatch, lazy) -
                                 _k, hits.get(_k, 0) + 1))
 
     for _attr, key in ATTR_TO_KEY.items():
-        ws._dm.data_changed.emit(KEY_TO_DOMAIN[key])
+        hits.clear()
+        ws._dm.data_changed.emit(EXPECTED_KEY_TO_DOMAIN[key])
         ws._coalescer.flush()                # 合并器走事件循环，这里直接执行
-
-    for _attr, key in ATTR_TO_KEY.items():
         assert hits.get(key, 0) >= 1, f"{key} 没有被自己的域名事件刷到"
+        assert hits == {key: 1}, f"{key} 的事件刷新了错误面板或重复刷新：{hits}"
 
 
 def test_home_focus_follows_semester_switch_and_habit_completion(sandbox, qapp, monkeypatch) -> None:
@@ -196,3 +215,32 @@ def test_home_focus_follows_semester_switch_and_habit_completion(sandbox, qapp, 
     assert focus.isHidden()
     assert dm.switch_semester(semester)
     assert "Algorithms" in focus.details.text()
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_home_focus_falls_back_to_habits_after_last_course(
+        sandbox, qapp, monkeypatch, lazy) -> None:
+    ws = _workspace(sandbox, monkeypatch, lazy=lazy)
+    dm = ws._dm
+    today = datetime(2026, 11, 23).date()
+    dm.create_semester("Last class", today)
+    last_period = len(PERIOD_TIMES)
+    dm.courses.add_course({
+        "name": "Algorithms", "day_of_week": today.isoweekday(),
+        "time_slots": [{"start": last_period, "end": last_period, "location": "A101"}],
+    })
+    assert dm.courses.save()
+    dm.habits.add_habit({"name": "Read", "schedule": {"type": "daily"}})
+    assert dm.habits.save()
+    focus = ws.schedule_view.focus_summary
+    start, end = PERIOD_TIMES[-1]
+    before_class = datetime.fromisoformat(f"{today}T{start}") - timedelta(minutes=1)
+    class_end = datetime.fromisoformat(f"{today}T{end}")
+
+    focus.refresh(before_class)
+    assert "Algorithms" in focus.details.text()
+    assert not focus.isHidden()
+    for now in (class_end, class_end + timedelta(minutes=1)):
+        focus.refresh(now)
+        assert focus.details.text() == "Read"
+        assert not focus.isHidden()

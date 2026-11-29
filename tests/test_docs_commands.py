@@ -57,16 +57,26 @@ class DocumentCommandTests(IsolatedFilesTestCase):
         self.assertEqual(docs.check_commands(f"`{command}`"), [])
         self.assertEqual(docs.check_commands(f"```bash\n{command}\n```"), [])
         self.assertEqual(len(docs.check_commands(f"`{command} --strcit`")), 1)
+        self.assertEqual(docs.check_commands(f"`{command} --strcit`"),
+                         ["scripts/gate.py：未声明帮助参数 --strcit"])
+        self.assertEqual(docs.check_commands(f"```bash\n{command} --strcit\n```"),
+                         ["scripts/gate.py：未声明帮助参数 --strcit"])
 
     def test_missing_script_and_undeclared_option_are_reported_once(self) -> None:
         command = "python scripts/gate.py --unknown"
+        expected = ["scripts/gate.py：未声明帮助参数 --unknown"]
+        self.assertEqual(docs.check_commands(f"`{command}`"), expected)
+        self.assertEqual(docs.check_commands(f"```bash\n{command}\n```"), expected)
         problems = docs.check_commands(f"`{command}`\n```bash\n{command}\n```")
         self.assertEqual(len(problems), 1)
         self.assertIn("--unknown", problems[0])
+        self.assertEqual(problems, expected)
         self.assertEqual(len(docs.check_commands("`python scripts/missing.py --help`")), 1)
 
     def test_basename_shorthand_resolves_scripts_and_respects_root_precedence(self) -> None:
         self.assertEqual(docs.check_commands("`gate.py --strict`"), [])
+        self.assertEqual(docs.check_commands("`gate.py --unknown`"),
+                         ["gate.py：未声明帮助参数 --unknown"])
         self.write("gate.py", 'import argparse\np = argparse.ArgumentParser()\np.add_argument("--root")\n')
         self.assertEqual(docs.check_commands("`python gate.py --root`"), [])
         self.assertEqual(len(docs.check_commands("`python gate.py --strict`")), 1)
@@ -77,17 +87,30 @@ class DocumentCommandTests(IsolatedFilesTestCase):
         self.assertEqual(docs.declared_options(self.root / "scripts/gate.py"), {"-s", "--strict"})
         self.assertEqual(docs.check_commands("`python scripts/gate.py -s yes`"), [])
         self.assertEqual(len(docs.check_commands("`python scripts/gate.py --help`")), 1)
+        self.assertEqual(docs.check_commands("`python scripts/gate.py --help`"),
+                         ["scripts/gate.py：未声明帮助参数 --help"])
 
     def test_bash_continuations_and_end_of_options(self) -> None:
         text = "```bash\n.venv\\Scripts\\python.exe scripts/gate.py \\\n  --strict=yes\n```"
         self.assertEqual(docs.check_commands(text), [])
         self.assertEqual(len(docs.check_commands(text.replace("--strict", "--unknown"))), 1)
         self.assertEqual(docs.check_commands("`python scripts/gate.py -- --literal`"), [])
+        self.assertEqual(docs.check_commands("`python scripts/gate.py --literal`"),
+                         ["scripts/gate.py：未声明帮助参数 --literal"])
 
     def test_outside_path_and_syntax_error_fail_closed(self) -> None:
         self.assertEqual(len(docs.check_commands("`python ../outside.py --help`")), 1)
+        self.write("outside.py", "def outside(:\n")
+        nested_root = self.root / "nested"
+        nested_root.mkdir()
+        with patch.object(docs, "ROOT", nested_root):
+            self.assertEqual(docs.check_commands("`python ../outside.py --help`"),
+                             ["../outside.py：脚本不存在或越界"])
         self.write("scripts/broken.py", "def broken(:\n")
         self.assertEqual(len(docs.check_commands("`python scripts/broken.py --help`")), 1)
+        problem = docs.check_commands("`python scripts/broken.py --help`")[0]
+        self.assertRegex(problem,
+                         r"^scripts/broken\.py：无法校验帮助参数（invalid syntax \(.+, line 1\)）$")
 
     def test_main_scans_both_documents_and_reports_governance_source(self) -> None:
         agents = self.write("AGENTS.md", "`python scripts/gate.py --strict`\n")

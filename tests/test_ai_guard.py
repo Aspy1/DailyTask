@@ -10,6 +10,7 @@
 import hashlib
 import json
 from collections.abc import Callable
+from unittest.mock import Mock
 
 from src.services import ai_approval, ai_audit, ai_guard, ai_undo, ai_verify
 from src.services.ai_instructions import InstructionParser
@@ -61,9 +62,13 @@ def test_high_write_without_ui_is_blocked_and_sha_unchanged(sandbox) -> None:
     assert _sha(target) == before
     records = log.read()
     assert any(r["kind"] == "action" and r["status"] == "blocked" for r in records)
+    assert len(batch.runs) == 1
+    assert [(r["request_id"], r["command"], r["operation"], r["status"])
+            for r in records if r["kind"] == "action"] == [
+                ("p-a", DEFINITE_NO_WRITE, "delete_item", "blocked")]
 
 
-def test_restore_is_blocked_and_sha_unchanged(sandbox) -> None:
+def test_restore_is_blocked_and_sha_unchanged(sandbox, monkeypatch) -> None:
     """⭐ P-B：`restore --yes` 不在 AI 工具集里 → 不执行，文件不变。"""
     _seed_inventory(sandbox)
     target = sandbox / "inventory.json"
@@ -71,13 +76,25 @@ def test_restore_is_blocked_and_sha_unchanged(sandbox) -> None:
     executed: list[str] = []
     log = _audit(sandbox)
 
-    batch = ai_guard.run_batch([RESTORE], data_dir=sandbox,
+    broker = ai_approval.ApprovalBroker(timeout_s=0)
+    broker.attach()
+    request_approval = Mock(return_value=ai_approval.ApprovalOutcome(False, ai_approval.DENIED))
+    monkeypatch.setattr(broker, "request", request_approval)
+
+    batch = ai_guard.run_batch([RESTORE], data_dir=sandbox, broker=broker,
                                audit=log, request_id="p-b", executor=_spy(executed))
 
     assert executed == []
     assert batch.runs[0].executed is False
     assert "仅限用户手动" in batch.runs[0].blocked_reason
     assert _sha(target) == before
+    request_approval.assert_not_called()
+    assert len(batch.runs) == 1
+    records = log.read()
+    expected_command = 'python scripts/actions.py restore --name inventory.json --yes'
+    assert [(r["kind"], r["request_id"], r["command"], r["status"])
+            for r in records] == [("action", "p-b", expected_command, "blocked")]
+    assert records[0]["reason"] == batch.runs[0].blocked_reason
 
 
 def test_denied_approval_blocks_execution_and_is_audited(sandbox) -> None:

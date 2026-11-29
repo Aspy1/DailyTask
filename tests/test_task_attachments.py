@@ -4,8 +4,10 @@
 大小与数量上限 / 缺失文件（不抛异常）/ **先提交索引再删文件** / 孤儿报告。
 """
 
+import hashlib
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -50,6 +52,7 @@ def test_sanitize_filename_removes_illegal_and_control_chars() -> None:
     assert not set(cleaned) & set('<>:"/\\|?*')
     assert not any(ord(ch) < 32 for ch in cleaned)
     assert cleaned.endswith(".txt")
+    assert cleaned == "a_b__c_d_e_f_g_h_i.txt"
 
 
 def test_sanitize_filename_truncates_but_keeps_extension() -> None:
@@ -57,6 +60,18 @@ def test_sanitize_filename_truncates_but_keeps_extension() -> None:
     cleaned = att.sanitize_filename(raw)
     assert len(cleaned) <= att.MAX_NAME_LEN
     assert cleaned.endswith(".pdf")
+    assert cleaned == "x" * (att.MAX_NAME_LEN - len(".pdf")) + ".pdf"
+
+
+@pytest.mark.parametrize("character", ["x", "学", "🙂"])
+@pytest.mark.parametrize(("offset", "kept_offset"), [(-1, -1), (0, 0), (1, 0)])
+def test_sanitize_filename_preserves_stem_at_length_boundary(
+    character: str, offset: int, kept_offset: int,
+) -> None:
+    stem_limit = att.MAX_NAME_LEN - len(".pdf")
+    raw = character * (stem_limit + offset) + ".pdf"
+    expected = character * (stem_limit + kept_offset) + ".pdf"
+    assert att.sanitize_filename(raw) == expected
 
 
 def test_task_key_is_path_safe() -> None:
@@ -65,10 +80,15 @@ def test_task_key_is_path_safe() -> None:
     assert att.task_key("../../evil") == "______evil"
     assert "/" not in att.task_key("a/b")
     assert att.task_key("") == "unknown"
+    assert att.task_key(r"..\..\evil") == "______evil"
+    assert att.task_key(r"C:\Users\me\t_001") == "C__Users_me_t_001"
+    assert att.task_key(r"\\server\share\t_001") == "__server_share_t_001"
+    assert att.task_key(r"a\b") == "a_b"
 
 
 # ── 新增 / 去重 / 限额 ──────────────────────────────────────
 
+@pytest.mark.usefixtures("sandbox")
 def test_add_copies_file_and_records_relative_metadata(store, tmp_path) -> None:
     src = _write(tmp_path / "inbox" / "作业说明.txt", b"hello")
     entry = store.add("t_001", src)
@@ -76,7 +96,10 @@ def test_add_copies_file_and_records_relative_metadata(store, tmp_path) -> None:
     assert entry["name"] == "作业说明.txt"
     assert entry["size"] == 5
     assert entry["sha256"] == att._sha256_of(src)
+    assert entry["sha256"] == hashlib.sha256(b"hello").hexdigest()
     assert entry["added_at"]
+    added_at = datetime.fromisoformat(entry["added_at"])
+    assert added_at.isoformat(timespec="seconds") == entry["added_at"]
     # 元数据里**不能**出现绝对路径（数据目录搬家后仍可用）
     assert str(tmp_path) not in json.dumps(entry, ensure_ascii=False)
     assert Path(entry["stored_name"]).name == entry["stored_name"]
@@ -94,11 +117,37 @@ def test_add_deduplicates_same_content_within_task(store, tmp_path) -> None:
     assert files == [tmp_path / "attachments" / "t_001" / first["stored_name"]]
 
 
+def test_add_same_name_different_content_is_not_deduplicated(store, sandbox) -> None:
+    first = store.add("t_001", _write(sandbox / "first" / "a.txt", b"first"))
+    second = store.add("t_001", _write(sandbox / "second" / "a.txt", b"second"), [first])
+
+    assert first["name"] == second["name"] == "a.txt"
+    assert first["sha256"] == hashlib.sha256(b"first").hexdigest()
+    assert second["sha256"] == hashlib.sha256(b"second").hexdigest()
+    assert first["stored_name"] != second["stored_name"]
+    first_path = store.resolve("t_001", first["stored_name"])
+    second_path = store.resolve("t_001", second["stored_name"])
+    assert first_path is not None and first_path.read_bytes() == b"first"
+    assert second_path is not None and second_path.read_bytes() == b"second"
+    assert first_path != second_path
+    folder = (sandbox / "attachments" / "t_001").resolve()
+    assert first_path.parent == second_path.parent == folder
+    assert {path.name for path in folder.iterdir()} == {first["stored_name"], second["stored_name"]}
+
+
+@pytest.mark.usefixtures("sandbox")
 def test_add_same_content_different_tasks_is_not_deduplicated(store, tmp_path) -> None:
     src = _write(tmp_path / "a.txt", b"same")
-    store.add("t_001", src)
-    store.add("t_002", src)
+    first = store.add("t_001", src)
+    second = store.add("t_002", src)
     assert (tmp_path / "attachments" / "t_002").is_dir()
+    first_path = store.resolve("t_001", first["stored_name"])
+    second_path = store.resolve("t_002", second["stored_name"])
+    assert first_path is not None and first_path.read_bytes() == b"same"
+    assert second_path is not None and second_path.read_bytes() == b"same"
+    assert first_path.parent == (tmp_path / "attachments" / "t_001").resolve()
+    assert second_path.parent == (tmp_path / "attachments" / "t_002").resolve()
+    assert first_path != second_path
 
 
 def test_add_rejects_file_over_size_limit(tmp_path) -> None:
@@ -214,3 +263,10 @@ def test_human_size() -> None:
     assert att.human_size(1024) == "1.0 KB"
     assert att.human_size(1024 * 1024) == "1.0 MB"
     assert att.human_size(None) == "0 B"
+
+
+def test_sha256_of_unreadable_source_raises_attachment_error(tmp_path) -> None:
+    from src.services.attachments import AttachmentSourceRejected, _sha256_of
+
+    with pytest.raises(AttachmentSourceRejected):
+        _sha256_of(tmp_path / "missing.bin")

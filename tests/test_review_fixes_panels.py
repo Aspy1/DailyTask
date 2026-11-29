@@ -2,7 +2,12 @@
 # ruff: noqa: ANN002, ANN003, ANN202, ANN204, RUF012
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -11,11 +16,15 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_weekly_tag_text_skips_dirty_days(qapp) -> None:
+    from src.i18n.loader import tr
     from src.ui.panels.habit_panel import _HabitCard
 
     text = _HabitCard._weekly_tag_text({"days": [3, "x", 9, 1, 1, None]})
     assert "一" in text and "三" in text and "二" not in text
     assert _HabitCard._weekly_tag_text({"days": None})      # 不崩
+    assert text == (tr("panel.habit.weekly_prefix")
+                    + tr("panel.habit.day_mon") + tr("panel.habit.day_wed"))
+    assert _HabitCard._weekly_tag_text({"days": None}) == tr("panel.habit.weekly_prefix")
 
 
 # ── 286: 不过滤时 sort 改了模型自身的记录顺序 ──────────────────────────────
@@ -25,7 +34,11 @@ def test_expense_filter_does_not_mutate_model_order(qapp) -> None:
     from src.ui.panels.expense_panel import ExpensePanel
 
     class FakeExpenses:
-        records = [{"date": "2026-11-01"}, {"date": "2026-11-03"}, {"date": "2026-11-02"}]
+        records = [
+            {"date": "2026-11-01", "amount": 12.5, "note": "lunch"},
+            {"date": "2026-11-03", "amount": 8.0, "note": "bus"},
+            {"date": "2026-11-02", "amount": 18.5, "note": "dinner"},
+        ]
 
     class FakeDM:
         expenses = FakeExpenses()
@@ -36,9 +49,44 @@ def test_expense_filter_does_not_mutate_model_order(qapp) -> None:
     panel._filter_start = None
     panel._filter_end = None
     before = [r["date"] for r in FakeExpenses.records]
+    snapshot = deepcopy(FakeExpenses.records)
     got = panel._get_filtered()
     assert [r["date"] for r in got] == ["2026-11-03", "2026-11-02", "2026-11-01"]
     assert [r["date"] for r in FakeExpenses.records] == before, "模型顺序不该被改"
+    assert FakeExpenses.records == snapshot, "记录的全部字段都不该被改"
+
+
+@pytest.mark.parametrize(("category", "start", "end", "expected_ids"), [
+    (None, None, None, ["r2", "r1", "r3", "r4"]),
+    ("food", None, None, ["r1", "r3"]),
+    (None, "2026-11-02", None, ["r2", "r1", "r3"]),
+    (None, None, "2026-11-02", ["r1", "r3", "r4"]),
+    ("food", "2026-11-02", "2026-11-02", ["r1", "r3"]),
+    ("travel", "2026-11-02", "2026-11-02", []),
+])
+def test_expense_filters_preserve_full_records(
+    qapp, category: str | None, start: str | None, end: str | None, expected_ids: list[str],
+) -> None:
+    from src.ui.panels.expense_panel import ExpensePanel
+
+    records = [
+        {"id": "r1", "date": "2026-11-02", "category": "food", "amount": 12.5, "note": "lunch"},
+        {"id": "r2", "date": "2026-11-03", "category": "travel", "amount": 8.0, "note": "bus"},
+        {"id": "r3", "date": "2026-11-02", "category": "food", "amount": 18.5, "note": "dinner"},
+        {"id": "r4", "date": "2026-11-01", "category": "travel", "amount": 20.0, "note": "taxi"},
+    ]
+    snapshot = deepcopy(records)
+    by_id = {record["id"]: record for record in snapshot}
+    panel = SimpleNamespace(
+        _dm=SimpleNamespace(expenses=SimpleNamespace(records=records)),
+        _filter_category=category, _filter_start=start, _filter_end=end,
+    )
+
+    got = ExpensePanel._get_filtered(panel)
+
+    assert got == [by_id[rid] for rid in expected_ids]
+    assert records == snapshot
+    assert got is not records
 
 
 # ── 270/274: exam 保存失败却照样 emit/刷新 ────────────────────────────────
@@ -59,11 +107,18 @@ def _fake_exam_panel(save_ok: bool):
             self.exams.append({"id": "e2", **data})
 
         def update_exam(self, _id, data):
-            pass
+            for exam in self.exams:
+                if exam["id"] == _id:
+                    exam.update(deepcopy(data))
+                    return True
+            return False
 
         def delete_exam(self, eid):
-            self.data["exams"] = [e for e in self.exams if e["id"] != eid]
-            return True
+            for index, exam in enumerate(self.exams):
+                if exam["id"] == eid:
+                    self.exams.pop(index)
+                    return True
+            return False
 
         def save(self):
             return save_ok
@@ -77,15 +132,66 @@ def _fake_exam_panel(save_ok: bool):
     panel = QWidget()                 # QMessageBox 需要一个真 parent
     dm = FakeDM()
     panel._dm = dm
-    panel._refresh = lambda: None
+    panel._refresh = Mock()
+    dm.exams.update_exam = Mock(wraps=dm.exams.update_exam)
+    dm.exams.delete_exam = Mock(wraps=dm.exams.delete_exam)
+    dm.exams.save = Mock(wraps=dm.exams.save)
     return panel, dm.exams, emitted
 
 
-def test_add_exam_save_failure_warns_and_skips_emit(qapp, monkeypatch) -> None:
+def test_edit_exam_updates_requested_record(qapp, monkeypatch, request) -> None:
+    from src.ui.panels import exam_panel
+
+    panel, model, emitted = _fake_exam_panel(save_ok=True)
+    request.addfinalizer(panel.deleteLater)
+    model.exams.append({"id": "e3", "course_name": "physics", "notes": "old"})
+    untouched = deepcopy(model.exams[0])
+    target = model.exams[1]
+    payload = {
+        "course_name": "chemistry", "exam_date": "2026-12-01", "scope": "chapter 3",
+        "location": "room 2", "notes": "bring calculator", "tags": ["final"],
+    }
+    dialog = Mock(result_data=deepcopy(payload))
+    dialog.exec.return_value = 1
+    dialog_factory = Mock(return_value=dialog)
+    warning = Mock()
+    monkeypatch.setattr(exam_panel, "ExamDialog", dialog_factory)
+    monkeypatch.setattr(exam_panel.QMessageBox, "warning", warning)
+
+    exam_panel.ExamPanel._add_exam(panel, target)
+
+    dialog_factory.assert_called_once_with(target, panel)
+    model.update_exam.assert_called_once_with("e3", payload)
+    assert model.exams == [untouched, {"id": "e3", **payload}]
+    model.save.assert_called_once_with()
+    warning.assert_not_called()
+    assert emitted == ["exam"]
+    panel._refresh.assert_called_once_with()
+
+
+def test_fake_exam_delete_distinguishes_missing_id(qapp, request) -> None:
+    panel, model, emitted = _fake_exam_panel(save_ok=True)
+    request.addfinalizer(panel.deleteLater)
+    snapshot = deepcopy(model.data)
+
+    assert model.delete_exam("missing") is False
+    assert model.data == snapshot
+    assert model.delete_exam("e1") is True
+    assert model.exams == []
+    assert model.delete_exam("e1") is False
+    assert model.exams == []
+    model.save.assert_not_called()
+    assert emitted == []
+    panel._refresh.assert_not_called()
+
+
+def test_add_exam_save_failure_warns_and_skips_emit(qapp, monkeypatch, request) -> None:
+    from src.i18n.loader import tr
     from src.ui.panels import exam_panel
     from src.ui.panels.exam_panel import ExamPanel
 
-    panel, _model, emitted = _fake_exam_panel(save_ok=False)
+    panel, model, emitted = _fake_exam_panel(save_ok=False)
+    request.addfinalizer(panel.deleteLater)
     warned: list[tuple] = []
     monkeypatch.setattr(exam_panel.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a)))
@@ -103,21 +209,42 @@ def test_add_exam_save_failure_warns_and_skips_emit(qapp, monkeypatch) -> None:
     ExamPanel._add_exam(panel)
     assert warned, "保存失败要提示"
     assert emitted == [], "保存失败不能 emit"
+    assert warned == [(panel, tr("common.save_failed_title"), tr("common.msg_save_failed"))]
+    model.save.assert_called_once_with()
+    panel._refresh.assert_not_called()
 
 
-def test_delete_exam_rolls_back_on_save_failure(qapp, monkeypatch) -> None:
+def test_delete_exam_rolls_back_on_save_failure(qapp, monkeypatch, request) -> None:
+    from src.i18n.loader import tr
     from src.ui.panels import exam_panel
     from src.ui.panels.exam_panel import ExamPanel
 
     panel, model, emitted = _fake_exam_panel(save_ok=False)
+    request.addfinalizer(panel.deleteLater)
+    model.exams[0].update({"exam_date": "2026-12-01", "notes": "keep", "tags": ["final"]})
+    model.exams.append({"id": "e3", "course_name": "physics", "tags": ["midterm"]})
     warned: list[tuple] = []
     monkeypatch.setattr(exam_panel.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a)))
     monkeypatch.setattr(exam_panel.QMessageBox, "exec", lambda self: exam_panel.QMessageBox.StandardButton.Yes)
     before = list(model.exams)
+    snapshot = deepcopy(model.data)
+    saved: list[list[dict]] = []
+
+    def fail_save():
+        saved.append(deepcopy(model.exams))
+        return False
+
+    model.save.side_effect = fail_save
     ExamPanel._delete_exam(panel, "e1")
     assert model.exams == before, "保存失败要回滚内存中的删除"
     assert warned and emitted == []
+    assert model.data == snapshot, "失败删除不能改动考试字段或嵌套列表"
+    assert saved == [[snapshot["exams"][1]]], "保存时必须已经删除指定考试"
+    model.delete_exam.assert_called_once_with("e1")
+    model.save.assert_called_once_with()
+    assert warned == [(panel, tr("common.save_failed_title"), tr("common.msg_save_failed"))]
+    panel._refresh.assert_not_called()
 
 
 # ── 279: 打卡保存失败仍继续加任务/emit ────────────────────────────────────

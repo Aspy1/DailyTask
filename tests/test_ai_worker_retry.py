@@ -7,8 +7,11 @@
 现在两条路都会**要求模型继续**，最多续到 5 轮上限。
 """
 
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -25,7 +28,7 @@ TASK_CMD = 'python scripts/actions.py add_task --title "背包问题" --due 2026
 
 
 class _StubProvider:
-    """按脚本逐轮返回文本；记录每轮收到的 max_tokens。"""
+    """按非空脚本逐轮返回文本；将请求序列化为不随消息列表变化的快照。"""
 
     def __init__(self, replies: list[str]) -> None:
         self._replies = replies
@@ -33,22 +36,80 @@ class _StubProvider:
 
     def chat(self, system_prompt: str, messages: list[dict], model: str,
              max_tokens: int, temperature: float) -> str:
-        self.calls.append({"max_tokens": max_tokens, "messages": len(messages)})
+        if not self._replies:
+            raise ValueError("_StubProvider requires at least one scripted reply")
+        self.calls.append({
+            "max_tokens": max_tokens,
+            "messages": len(messages),
+            "system_prompt": system_prompt,
+            "model": model,
+            "temperature": temperature,
+            "messages_snapshot": json.dumps(messages, ensure_ascii=False, sort_keys=True),
+        })
         idx = min(len(self.calls) - 1, len(self._replies) - 1)
         return self._replies[idx]
 
 
 def _run(replies: list[str], settings=None) -> tuple[_StubProvider, list]:
+    """同步调用 QObject worker.run；instr 保留原指令槽位并追加完整显示正文。"""
     provider = _StubProvider(replies)
     worker = AIWorker(provider=provider, model="stub", system_prompt="s",
                       messages=[{"role": "user", "content": "记个作业"}],
                       settings=settings)
     results: list = []
-    worker.finished_with_instructions.connect(lambda t, i: results.append(("instr", i)))
+    worker.finished_with_instructions.connect(lambda t, i: results.append(("instr", i, t)))
     worker.finished.connect(lambda t: results.append(("text", t)))
     worker.error.connect(lambda e: results.append(("error", e)))
     worker.run()
     return provider, results
+
+
+def test_stub_provider_rejects_empty_script() -> None:
+    provider = _StubProvider([])
+    with pytest.raises(ValueError, match="at least one scripted reply"):
+        provider.chat("system", [], "model", 1024, 0.3)
+    assert provider.calls == []
+
+
+def test_stub_provider_snapshots_full_request() -> None:
+    provider = _StubProvider(["first reply", "last reply"])
+    messages = [{"role": "user", "content": [{"type": "text", "text": "original"}]}]
+    assert provider.chat("system", messages, "model", 1024, 0.7) == "first reply"
+    messages[0]["content"][0]["text"] = "changed"
+    messages.append({"role": "assistant", "content": "later"})
+    assert provider.chat("next system", messages, "next model", 2048, 0.2) == "last reply"
+    assert provider.chat("next system", messages, "next model", 2048, 0.2) == "last reply"
+
+    first, second, third = provider.calls
+    assert json.loads(first["messages_snapshot"]) == [
+        {"role": "user", "content": [{"type": "text", "text": "original"}]},
+    ]
+    assert isinstance(first["messages_snapshot"], str)
+    assert (first["system_prompt"], first["model"], first["max_tokens"],
+            first["temperature"], first["messages"]) == ("system", "model", 1024, 0.7, 1)
+    assert json.loads(second["messages_snapshot"]) == messages
+    assert (second["system_prompt"], second["model"], second["max_tokens"],
+            second["temperature"], second["messages"]) == ("next system", "next model", 2048, 0.2, 2)
+    assert second == third
+
+
+def test_run_recorder_retains_signal_names_and_complete_payloads(qapp, monkeypatch) -> None:
+    """只测同步记录器的连线和载荷；不把它当成工作线程生命周期测试。"""
+    commands = [TASK_CMD]
+
+    def emit_results(worker) -> None:
+        worker.finished_with_instructions.emit("instruction body", commands)
+        worker.finished.emit("plain body")
+        worker.error.emit("error body")
+
+    monkeypatch.setattr(AIWorker, "run", emit_results)
+    provider, results = _run(["unused"])
+    assert results == [
+        ("instr", commands, "instruction body"),
+        ("text", "plain body"),
+        ("error", "error body"),
+    ]
+    assert provider.calls == []
 
 
 # ── 续跑判定 ────────────────────────────────────────────────
@@ -57,7 +118,15 @@ def test_continuation_nudge_cases() -> None:
     assert _continuation_nudge("", False), "空回复要重来"
     assert _continuation_nudge("   \n ", False), "只有空白也算空"
     assert _continuation_nudge("", False, empty_retries=1) is None, "空回复只重试一次"
+    assert _continuation_nudge(" \n\t ", False, empty_retries=1) is None, "空白回复耗尽后停止"
+    assert _continuation_nudge("   ", False, empty_retries=2) is None, "空白回复不能绕过重试上限"
+    empty_nudge = _continuation_nudge("", False)
+    assert empty_nudge is not None and "```sh 命令块" in empty_nudge
+    assert "每轮最多 8 条" in empty_nudge, "空回复提示要保留命令格式和批次上限"
     assert _continuation_nudge("```sh\ncmd", True), "截断要分批继续"
+    truncated_nudge = _continuation_nudge("```sh\ncmd", True)
+    assert truncated_nudge is not None and "被输出上限截断" in truncated_nudge
+    assert "每轮最多 8 条命令" in truncated_nudge, "截断提示要保留分批协议"
     # 正常提问（模型在要信息）**不**续跑，否则会把问题刷 5 遍
     assert _continuation_nudge("请提供课程名称与周次", False) is None
 
@@ -72,6 +141,21 @@ def test_has_write_cmd_distinguishes_reads() -> None:
     assert _has_write_cmd([]) is False
 
 
+@pytest.mark.parametrize(("commands", "expected"), [
+    (["python scripts/actions.py lookup_item --name x",
+      "python scripts/actions.py add_item --name x"], True),
+    (["python scripts/actions.py add_location --name x",
+      "python scripts/actions.py lookup_item --name x"], False),
+    (["python scripts/actions.py lookup_item --name add_item"], False),
+    (["python scripts/actions.py custom_action --name add_item"], True),
+])
+def test_has_write_cmd_classifies_mixed_batches_by_command_name(commands: list[str],
+                                                                 expected: bool) -> None:
+    from src.services.ai_service import _has_write_cmd
+
+    assert _has_write_cmd(commands) is expected
+
+
 def test_repeat_nudge_ladder() -> None:
     """⚠ §13.4 桩测试（**不经过模型**）：同一批命令重复且无效果 → 告知 → 收束。"""
     from src.services.ai_loop_guards import repeat_nudge
@@ -80,6 +164,47 @@ def test_repeat_nudge_ladder() -> None:
     assert "已经执行过一次" in (repeat_nudge({"k": 2}, "k", False) or ""), "第二次要告知"
     assert "不要再发它" in (repeat_nudge({"k": 3}, "k", False) or ""), "第三次要收束"
     assert repeat_nudge({"k": 9}, "k", True) is None, "有效果就不该干预"
+    assert repeat_nudge({}, "k", False) is None, "未见指纹不能触发重复提示"
+    assert repeat_nudge({"other": 9}, "k", False) is None, "其他指纹的次数不能串入"
+    assert repeat_nudge({"k": 1, "other": 9}, "k", False) is None
+    assert "不要再发它" in (repeat_nudge({"k": 4}, "k", False) or "")
+    assert "不要再发它" in (repeat_nudge({"k": 9}, "k", False) or "")
+    assert repeat_nudge({"k": 2}, "k", True) is None
+    assert repeat_nudge({"k": 3}, "k", True) is None
+
+
+def test_worker_counts_repeated_batches_per_fingerprint_and_stops(qapp, sandbox,
+                                                                  monkeypatch) -> None:
+    """隔离命令执行边界，核对真实循环的分指纹计数、回喂和五轮收尾。"""
+    from unittest.mock import Mock
+
+    from src.services import ai_service
+    from src.services.ai_loop_guards import repeat_nudge
+
+    status = "python scripts/actions.py status"
+    lookup = "python scripts/actions.py lookup_item --name x"
+    commands = [status, status, lookup, status, status]
+    execute = Mock(return_value=ai_service.ai_guard.BatchResult())
+    repeat_spy = Mock(wraps=repeat_nudge)
+    monkeypatch.setattr(ai_service.ai_guard, "run_batch", execute)
+    monkeypatch.setattr(ai_service, "repeat_nudge", repeat_spy)
+
+    provider, events = _run([f"```sh\n{command}\n```" for command in commands]
+                            + ["unused sixth reply"])
+
+    assert len(provider.calls) == 5, "无效果的重复命令必须在五轮上限收尾"
+    assert [call.args[0] for call in execute.call_args_list] == [
+        [command] for command in commands]
+    assert repeat_spy.call_count == 5
+    assert repeat_spy.call_args.args == ({status: 4, lookup: 1}, status, False)
+    feedback = [json.loads(call["messages_snapshot"])[-1]["content"]
+                for call in provider.calls[1:]]
+    assert [("已经执行过一次" in text, "不要再发它" in text) for text in feedback] == [
+        (False, False), (True, False), (False, False), (False, True),
+    ]
+    assert len(events) == 1
+    assert events[0][:2] == ("instr", commands)
+    assert "可能没记全" in events[0][2]
 
 
 def test_finish_reports_partial_completion_quantitatively(qapp) -> None:
@@ -89,16 +214,78 @@ def test_finish_reports_partial_completion_quantitatively(qapp) -> None:
     worker = AIWorker(None, "m", "", [], None, None)
     seen: list[str] = []
     worker.finished_with_instructions.connect(lambda t, _i: seen.append(t))
+    events: list = []
+    worker.finished_with_instructions.connect(lambda t, i: events.append(("instr", i, t)))
+    worker.finished.connect(lambda t: events.append(("text", t)))
+    worker.error.connect(lambda e: events.append(("error", e)))
 
     worker._finish(["c1", "c2", "c3"], wrote_data=False, display="记好了",
                    write_failures=["c2"], ok_count=2, finished_normally=False)
     assert seen and "1/3" in seen[-1], f"要说清几比几：{seen}"
     assert "没有生效" in seen[-1]
+    assert len(seen) == 1, "每次收尾只能发射一次指令完成信号"
+    assert events == [("instr", ["c1", "c2", "c3"], seen[0])]
 
     seen.clear()
+    events.clear()
     worker._finish(["c1"], wrote_data=False, display="记好了", ok_count=0,
                    finished_normally=False)
     assert seen and "可能没记全" in seen[-1], "被轮次/时限切断要说明"
+    assert len(seen) == 1, "第二次收尾也必须独立且唯一"
+    assert events == [("instr", ["c1"], seen[0])]
+
+
+@pytest.mark.parametrize(("commands", "display", "expected_kind"), [
+    (["c1"], "", "instr"),
+    ([], "plain reply", "text"),
+    ([], "", "error"),
+])
+def test_finish_emits_exactly_one_terminal_signal(qapp, commands: list[str],
+                                                 display: str, expected_kind: str) -> None:
+    from src.services.ai_service import _EMPTY_REPLY_NOTE
+
+    worker = AIWorker(None, "m", "", [])
+    events: list = []
+    worker.finished_with_instructions.connect(lambda t, i: events.append(("instr", i, t)))
+    worker.finished.connect(lambda t: events.append(("text", t)))
+    worker.error.connect(lambda e: events.append(("error", e)))
+
+    worker._finish(commands, wrote_data=True, display=display)
+
+    expected = {"instr": ("instr", commands, "已完成"),
+                "text": ("text", display), "error": ("error", _EMPTY_REPLY_NOTE)}
+    assert events == [expected[expected_kind]]
+
+
+def test_worker_accumulates_write_counts_across_rounds(qapp, sandbox, monkeypatch) -> None:
+    """用隔离回执经过真实循环累计统计；查询不计入写命令分母。"""
+    from unittest.mock import Mock
+
+    from src.services import ai_guard, ai_verify
+
+    commands = [TASK_CMD, "python scripts/actions.py lookup_item --name x",
+                "python scripts/actions.py add_task --title second --due 2026-10-20",
+                "python scripts/actions.py add_item --name rejected"]
+    results = ["OK first", "OK lookup", "OK second", "ERROR rejected"]
+    states = [ai_verify.VERIFIED, ai_verify.UNVERIFIED, ai_verify.VERIFIED, ai_verify.FAILED]
+    runs = [ai_guard.CommandRun(command, result=result,
+                               verdict=ai_guard.Verdict(state, result), executed=True)
+            for command, result, state in zip(commands, results, states, strict=True)]
+    execute = Mock(side_effect=[ai_guard.BatchResult(runs[:2]), ai_guard.BatchResult(runs[2:])])
+    monkeypatch.setattr(ai_guard, "run_batch", execute)
+    replies = ["```sh\n" + "\n".join(batch) + "\n```"
+               for batch in (commands[:2], commands[2:])]
+
+    provider, events = _run([*replies, "处理结果如下。"])
+
+    assert len(provider.calls) == 3
+    assert [call.args[0] for call in execute.call_args_list] == [commands[:2], commands[2:]]
+    assert len(events) == 1
+    assert events[0][:2] == ("instr", commands)
+    assert "1/3 条写命令没有生效" in events[0][2]
+    assert events[0][2].count("1/3 条写命令") == 1
+    assert commands[-1] in events[0][2]
+    assert "可能没记全" not in events[0][2]
 
 
 def test_finish_warns_when_claiming_without_data_change(qapp) -> None:
@@ -131,8 +318,8 @@ def test_finish_warns_when_claiming_without_data_change(qapp) -> None:
 def _run_final_text(replies: list[str]) -> list[str]:
     """从 **`AIWorker.run()`** 出发跑一轮，收集**发给用户的最终文本**（R1/A1 的测试口径）。
 
-    为什么不用现成的 `_run()`：它只收集 `finished_with_instructions` 的**指令列表** ✗，
-    看不到用户实际读到的那句话 ✗ —— 而 R1 恰恰是"用户看到什么"的问题 ✓。
+    与 `_run()` 的区别：这里只返回显示正文，不返回信号标签或指令列表，
+    供 R1 的最终用户文案断言使用。
     """
     provider = _StubProvider(replies)
     worker = AIWorker(provider=provider, model="stub", system_prompt="s",
@@ -201,6 +388,7 @@ def test_worker_retries_on_empty_reply(qapp, sandbox) -> None:
 
     assert len(provider.calls) == 3, "空回复必须触发重试（第三轮是收尾说明）"
     assert results and results[-1][0] == "instr" and len(results[-1][1]) == 1
+    assert "好的，已经记上了" in results[-1][2]
     assert read_json(sandbox, "tasks.json")["tasks"][0]["title"] == "背包问题"
 
 

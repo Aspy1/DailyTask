@@ -157,9 +157,12 @@ def human_size(size: int) -> str:
 
 def _sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 256), b""):
-            digest.update(chunk)
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 256), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise AttachmentSourceRejected(f"Unable to read attachment source: {path}") from exc
     return digest.hexdigest()
 
 
