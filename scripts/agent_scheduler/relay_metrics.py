@@ -209,16 +209,17 @@ def advice(metrics: dict, stats: dict, counts: dict, window_min: int) -> dict:
     pending = counts.get("pending", 0)
     reconnects = metrics["reconnects"]
     limit_count = reconnects["concurrency_limit"]
-    limit_share = reconnects["limit_share"]
+    limit_recent = reconnects.get("limit_recent_5m", limit_count)
     per_hour = reconnects["per_hour"] or 0
     suggested = running
     reasons: list[str] = []
-    if limit_count >= 3 and limit_share >= 0.2:
+    if limit_recent >= 3:
         suggested = max(8, running - 4)
-        reasons.append(f"并发上限重连 {limit_count} 次（占重连 {limit_share:.0%}），降到 {suggested}")
-    elif limit_count >= 1 and limit_share >= 0.1:
-        suggested = max(8, running - 2)
-        reasons.append(f"出现并发上限重连 {limit_count} 次，小幅降到 {suggested}")
+        reasons.append(f"最近 5 分钟并发上限重连 {limit_recent} 次，降到 {suggested}")
+    elif limit_recent >= 1:
+        reasons.append(f"最近 5 分钟并发上限重连 {limit_recent} 次，先观察不调整")
+    elif limit_count:
+        reasons.append(f"并发上限重连已恢复（窗口内 {limit_count} 次），维持 {running}")
     elif reconnects["count"] == 0 and pending > running * 3:
         suggested = min(20, running + 2)
         reasons.append(f"窗口内零重连、排队 {pending}，可试加到 {suggested}")
@@ -287,6 +288,12 @@ def collect(state_path: Path, window_min: int = 60, now: datetime | None = None)
         else:
             records.extend(read_raw(log_dir, since_ms))
     metrics = aggregate(records, window_min * 60)
+    recent_ms = int((now - timedelta(minutes=5)).timestamp() * 1000)
+    metrics["reconnects"]["limit_recent_5m"] = sum(
+        1 for item in records
+        if item.get("type") == "reconnect"
+        and CONCURRENCY_LIMIT in str(item.get("reason", ""))
+        and int(item.get("ts", 0) or 0) >= recent_ms)
     stats = job_stats(jobs, now, window_min)
     result = {"time": now.strftime("%m-%d %H:%M:%S"), "window_min": window_min,
               "state": state_path.name, "counts": counts, "tokens": {

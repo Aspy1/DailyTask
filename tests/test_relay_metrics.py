@@ -107,3 +107,20 @@ def test_decode_tps_subtracts_tool_time() -> None:
     data = rm.aggregate(records, window_seconds=60)
     assert data["decode_tps"] == 20.0
     assert data["model_seconds"] == 0.5
+
+
+def test_advice_ignores_an_old_limit_burst() -> None:
+    metrics = {"reconnects": {"count": 10, "concurrency_limit": 10,
+                              "limit_recent_5m": 0, "limit_share": 1.0,
+                              "per_hour": 10.0}}
+    result = rm.advice(metrics, {}, {"running": 16, "pending": 50}, 60)
+    assert result["concurrency"] == 16
+    assert any("已恢复" in reason for reason in result["reasons"])
+
+
+def test_advice_lowers_only_on_recent_limit_errors() -> None:
+    metrics = {"reconnects": {"count": 10, "concurrency_limit": 10,
+                              "limit_recent_5m": 3, "limit_share": 1.0,
+                              "per_hour": 10.0}}
+    result = rm.advice(metrics, {}, {"running": 16, "pending": 50}, 60)
+    assert result["concurrency"] == 12
