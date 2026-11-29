@@ -389,11 +389,31 @@ def test_add_expense_save_failure_keeps_inputs(
     panel._refresh.assert_not_called()
 
 
-def test_describe_schedule_reuses_weekly_text(qapp) -> None:
+@pytest.mark.parametrize("days", [
+    [2, "x", 9],
+    [2, 2, True, False, None, "2", 0, 8, 9],
+])
+def test_describe_schedule_reuses_weekly_text(qapp, monkeypatch, days: list) -> None:
+    from src.i18n.loader import tr
+    from src.ui.panels import habit_panel
     from src.ui.panels.habit_panel import _describe_schedule
 
-    text = _describe_schedule({"type": "weekly", "days": [2, "x", 9]})
+    schedule = {"type": "weekly", "days": days}
+    snapshot = deepcopy(schedule)
+    weekly_text = Mock(wraps=habit_panel._HabitCard._weekly_tag_text)
+    monkeypatch.setattr(habit_panel._HabitCard, "_weekly_tag_text", staticmethod(weekly_text))
+
+    text = _describe_schedule(schedule)
     assert "二" in text and "一" not in text
+    assert text == tr("panel.habit.weekly_prefix") + tr("panel.habit.day_tue")
+    weekly_text.assert_called_once_with(schedule)
+    assert weekly_text.call_args.args[0] is schedule
+    assert schedule == snapshot
+
+    weekly_text.reset_mock()
+    weekly_text.return_value = "weekly-from-helper"
+    assert _describe_schedule(schedule) == "weekly-from-helper"
+    weekly_text.assert_called_once_with(schedule)
 
 
 # ── 307: 金额 :g 超过 6 位有效数字会变科学计数法 ──────────────────────────
@@ -414,6 +434,7 @@ def test_billing_text_avoids_scientific_notation() -> None:
 
 
 def test_settings_save_failure_does_not_claim_saved(qapp, monkeypatch) -> None:
+    from src.i18n.loader import tr
     from src.ui.panels import settings_panel as sp
 
     class FakeSettings:
@@ -427,12 +448,74 @@ def test_settings_save_failure_does_not_claim_saved(qapp, monkeypatch) -> None:
 
     panel = sp.SettingsPanel.__new__(sp.SettingsPanel)
     panel._settings = FakeSettings()
+    panel._settings.save = Mock(wraps=panel._settings.save)
     warned: list[tuple] = []
     informed: list[tuple] = []
     monkeypatch.setattr(sp.QMessageBox, "warning", staticmethod(lambda *a, **k: warned.append(a)))
     monkeypatch.setattr(sp.QMessageBox, "information", staticmethod(lambda *a, **k: informed.append(a)))
     assert panel._save_settings_or_warn() is False
     assert warned and not informed
+    panel._settings.save.assert_called_once_with()
+    assert warned == [(panel, tr("common.save_failed_title"), tr("common.msg_save_failed"))]
+
+
+def _settings_save_form(directory: Path):
+    panel = SimpleNamespace(
+        _settings=SimpleNamespace(file_path=directory / "settings.ini",
+                                  set=Mock(), save=Mock(return_value=False)),
+        _update_weather_stats=Mock(),
+    )
+    for name, value in {
+        "_smtp_host": " smtp.example.invalid ", "_smtp_port": " 465 ",
+        "_smtp_user": " user@example.invalid ", "_smtp_pass": " placeholder ",
+        "_weather_api_key": " placeholder ", "_weather_api_host": " example.invalid ",
+        "_weather_lat": " 31.2 ", "_weather_lon": " 121.5 ",
+    }.items():
+        setattr(panel, name, SimpleNamespace(text=Mock(return_value=value)))
+    for name, value in {
+        "_auto_start": True, "_minimize_tray": False, "_reminder": True,
+        "_animations": False, "_weather_auto_update": True,
+    }.items():
+        setattr(panel, name, SimpleNamespace(isChecked=Mock(return_value=value)))
+    panel._balance_widgets = {"electricity": {
+        "enabled": SimpleNamespace(isChecked=Mock(return_value=True)),
+        "balance": SimpleNamespace(text=Mock(return_value=" 12.5 ")),
+        "threshold": SimpleNamespace(text=Mock(return_value=" 5 ")),
+    }}
+    return panel
+
+
+@pytest.mark.parametrize("name", [
+    "_save_general_settings", "_save_email_settings",
+    "_save_weather_settings", "_save_balance_settings",
+])
+def test_settings_entry_save_failure_stops_side_effects(qapp, monkeypatch, sandbox, name: str) -> None:
+    from src import app
+    from src.i18n.loader import tr
+    from src.ui import animations
+    from src.ui.panels import settings_panel as sp
+
+    panel = _settings_save_form(sandbox)
+    panel._save_settings_or_warn = Mock(side_effect=lambda: sp.SettingsPanel._save_settings_or_warn(panel))
+    effects = Mock()
+    monkeypatch.setattr(sp.QMessageBox, "warning", effects.warning)
+    monkeypatch.setattr(sp.QMessageBox, "information", effects.information)
+    monkeypatch.setattr(animations, "set_enabled", effects.animations)
+    monkeypatch.setattr(app, "set_autostart", effects.autostart)
+    monkeypatch.setattr(sp, "publish_reminder_preference", effects.preference)
+
+    getattr(sp.SettingsPanel, name)(panel)
+
+    panel._save_settings_or_warn.assert_called_once_with()
+    panel._settings.save.assert_called_once_with()
+    assert panel._settings.save.call_count == 1
+    effects.warning.assert_called_once_with(
+        panel, tr("common.save_failed_title"), tr("common.msg_save_failed"))
+    effects.information.assert_not_called()
+    effects.animations.assert_not_called()
+    effects.autostart.assert_not_called()
+    effects.preference.assert_not_called()
+    panel._update_weather_stats.assert_not_called()
 
 
 def test_all_four_settings_saves_use_guard() -> None:
@@ -451,6 +534,7 @@ def test_all_four_settings_saves_use_guard() -> None:
 
 
 def test_study_save_failure_does_not_emit(qapp, monkeypatch) -> None:
+    from src.i18n.loader import tr
     from src.ui.panels import study_panel
 
     emitted: list[str] = []
@@ -462,12 +546,17 @@ def test_study_save_failure_does_not_emit(qapp, monkeypatch) -> None:
     panel = study_panel.StudyPanel.__new__(study_panel.StudyPanel)
     panel._dm = type("DM", (), {"study": FakeStudy(),
                                 "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
-    panel._refresh = lambda: None
+    panel._dm.study.save = Mock(wraps=panel._dm.study.save)
+    panel._refresh = Mock()
     warned: list[tuple] = []
     monkeypatch.setattr(study_panel.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a)))
-    panel._save()
+    result = panel._save()
     assert warned and emitted == []
+    assert result is None
+    panel._dm.study.save.assert_called_once_with()
+    panel._refresh.assert_not_called()
+    assert warned == [(panel, tr("study.dialog.error_title"), tr("study.msg_save_conflict"))]
 
 
 # ── 298: 清单外分类被藏起来 ──────────────────────────────────────────────

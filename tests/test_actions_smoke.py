@@ -9,7 +9,19 @@
 
 from datetime import date
 
+import pytest
 from helpers import read_json, run
+
+import scripts.actions as actions
+
+
+def _sandbox_snapshot(sandbox) -> dict:
+    """记录沙箱全部路径与字节，覆盖业务文件、备份和临时文件。"""
+    return {
+        path.relative_to(sandbox).as_posix(): path.read_bytes() if path.is_file() else None
+        for path in sandbox.rglob("*")
+    }
+
 
 # ── 作业 ────────────────────────────────────────────────────
 
@@ -19,32 +31,64 @@ def test_add_task_writes_task(sandbox) -> None:
     assert out.startswith("OK add_task"), out
     data = read_json(sandbox, "tasks.json")
     assert data["archived"] == []
+    assert len(data["tasks"]) == 1
     task = data["tasks"][0]
     assert task["id"] == "t_001"
+    assert task["id"] == out.split()[2]
     assert task["title"] == "背包问题"
     assert task["course_name"] == "算法"
     assert task["due_date"].startswith("2026-06-20")
+    assert task["due_date"] == "2026-06-20T23:00:00"
 
 
 def test_add_task_without_due_is_rejected(sandbox) -> None:
     """回归：ERRORS #005 —— 缺可选参数不应崩溃，缺必填 due 应报 ERROR。"""
+    before = _sandbox_snapshot(sandbox)
+    assert before == {}
     out = run('python scripts/actions.py add_task --title "无截止"')
     assert out.startswith("ERROR"), out
+    assert out == "ERROR 缺少必填参数 --due"
+    assert _sandbox_snapshot(sandbox) == before
     assert read_json(sandbox, "tasks.json") == {}
 
 
+def test_add_task_without_due_preserves_existing_files(sandbox) -> None:
+    created = run('python scripts/actions.py add_task --title "保留" --due 2026-06-20')
+    assert created.startswith("OK add_task"), created
+    before = _sandbox_snapshot(sandbox)
+    assert before
+    out = run('python scripts/actions.py add_task --title "无截止"')
+    assert out == "ERROR 缺少必填参数 --due"
+    assert _sandbox_snapshot(sandbox) == before
+
+
 def test_complete_task_archives(sandbox) -> None:
-    run('python scripts/actions.py add_task --title "A" --due 2026-06-20')
-    out = run("python scripts/actions.py complete_task --id t_001")
+    created = run('python scripts/actions.py add_task --title "A" --due 2026-06-20')
+    assert created.startswith("OK add_task"), created
+    task_id = created.split()[2]
+    initial = read_json(sandbox, "tasks.json")
+    assert len(initial["tasks"]) == 1
+    assert initial["archived"] == []
+    original_task = initial["tasks"][0]
+    assert original_task["id"] == task_id
+    out = run(f"python scripts/actions.py complete_task --id {task_id}")
     assert out.startswith("OK complete_task"), out
+    assert out == f"OK complete_task {task_id}"
     data = read_json(sandbox, "tasks.json")
     assert data["tasks"] == []
+    assert len(data["archived"]) == 1
     assert data["archived"][0]["status"] == "completed"
+    assert {key: data["archived"][0][key] for key in original_task} == {
+        **original_task, "status": "completed",
+    }
 
 
 # ── 考试 ────────────────────────────────────────────────────
 
 def test_add_exam(sandbox) -> None:
+    created = run('python scripts/actions.py add_course --name "高等数学" --day 1 '
+                  '--weeks 1-16 --slots 1-2 --location A201')
+    assert created.startswith("OK add_course"), created
     out = run('python scripts/actions.py add_exam --course "高等数学" '
               '--date 2026-06-20 --scope "第1-8章"')
     assert out.startswith("OK add_exam"), out
@@ -52,6 +96,7 @@ def test_add_exam(sandbox) -> None:
     assert exam["id"] == "e_001"
     assert exam["exam_date"] == "2026-06-20"
     assert exam["scope"] == "第1-8章"
+    assert exam["course_name"] == "高等数学"
 
 
 # ── 习惯 ────────────────────────────────────────────────────
@@ -66,13 +111,31 @@ def test_add_habit_weekly(sandbox) -> None:
     assert h["duration_minutes"] == 45
 
 
-def test_log_habit(sandbox) -> None:
-    run('python scripts/actions.py add_habit --name "跑步" --schedule "daily/1"')
-    out = run("python scripts/actions.py log_habit --id h_001")
+@pytest.mark.parametrize("log_day", ["2026-12-31", "2027-01-01"])
+def test_log_habit(sandbox, monkeypatch, log_day) -> None:
+    fixed_today = date.fromisoformat(log_day)
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            return fixed_today
+
+    completed_at = f"{log_day}T00:01:00"
+    monkeypatch.setattr(actions, "date", FixedDate)
+    monkeypatch.setattr(actions, "now_iso", lambda: completed_at)
+    created = run('python scripts/actions.py add_habit --name "跑步" --schedule "daily/1"')
+    assert created.startswith("OK add_habit"), created
+    habit_id = created.split()[2]
+    out = run(f"python scripts/actions.py log_habit --id {habit_id}")
     assert out.startswith("OK log_habit"), out
     data = read_json(sandbox, "habits.json")
+    assert len(data["habits"]) == 1
+    assert data["habits"][0]["id"] == habit_id
     assert data["habits"][0]["streak"] == 1
-    assert data["logs"][date.today().isoformat()]["h_001"]["completed"] is True
+    assert data["logs"][log_day][habit_id]["completed"] is True
+    assert data["logs"] == {
+        log_day: {habit_id: {"completed": True, "completed_at": completed_at}},
+    }
 
 
 # ── 日程计划 ────────────────────────────────────────────────
@@ -85,7 +148,10 @@ def test_add_plan(sandbox) -> None:
     out = run('python scripts/actions.py add_plan --date 2026-06-08 '
               '--title "复习" --slot 3')
     assert out.startswith("OK add_plan"), out
-    plan = read_json(sandbox, "daily_logs.json")["plans"]["2026-06-08"][0]
+    plans = read_json(sandbox, "daily_logs.json")["plans"]
+    assert set(plans) == {"2026-06-08"}
+    assert len(plans["2026-06-08"]) == 1
+    plan = plans["2026-06-08"][0]
     assert plan["time_slot"] == 3
     assert plan["title"] == "复习"
 

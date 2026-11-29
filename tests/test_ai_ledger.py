@@ -132,6 +132,7 @@ def test_recovery_note_deduplicates_classes_and_preserves_specific_advice() -> N
 
 def _run_text(
     replies: list[str], dm=None, *, requests: list[dict[str, object]] | None = None,
+    events: list[tuple[str, str, list[str]]] | None = None,
 ) -> list[str]:
     assert replies, "script must contain at least one reply"
     from src.services.ai_service import AIWorker
@@ -156,10 +157,25 @@ def _run_text(
     worker.finished.connect(out.append)
     worker.error.connect(out.append)
     worker.error.connect(errors.append)
+    if events is not None:
+        worker.finished_with_instructions.connect(
+            lambda t, i: events.append(("finished_with_instructions", t, list(i))))
+        worker.finished.connect(lambda t: events.append(("finished", t, [])))
+        worker.error.connect(lambda t: events.append(("error", t, [])))
     worker.run()
     assert not errors, errors
     assert provider.calls == len(replies), "unused scripted replies"
     return out
+
+
+def _instruction_report(
+    events: list[tuple[str, str, list[str]]], commands: list[str],
+) -> str:
+    assert len(events) == 1, events
+    kind, report, instructions = events[0]
+    assert kind == "finished_with_instructions", events
+    assert instructions == commands
+    return report
 
 
 BAD = 'python scripts/actions.py add_item --name "纸巾" --quantity -1'
@@ -222,9 +238,26 @@ def test_worker_feeds_recovery_advice_back_to_the_model(qapp, sandbox) -> None:
 
 def test_worker_reports_the_ledger_when_something_failed(qapp, sandbox) -> None:
     """乙：失败要出现在**事实块**里（不再是"本次账本"那一行）。"""
-    out = _run_text([f"```sh\n{BAD}\n```", "记好了"], dm=None)
+    before = {p.relative_to(sandbox): p.read_bytes() if p.is_file() else None
+              for p in sandbox.rglob("*")}
+    events: list[tuple[str, str, list[str]]] = []
+    out = _run_text([f"```sh\n{BAD}\n```", "记好了"], dm=None, events=events)
     assert any("【已执行】" in t for t in out), out
     assert any("没有生效" in t for t in out), out
+    report = _instruction_report(events, [BAD])
+    facts, heading, explanation = report.partition(
+        "\n\n【说明】（模型自述，未核验；以【已执行】为准）\n")
+    assert heading
+    lines = facts.splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "【已执行】"
+    assert lines[1].startswith("  记入 纸巾：**没有生效** —— ERROR ")
+    assert "必须在 0~100000 之间，收到 -1" in lines[1]
+    assert explanation.startswith("  记好了\n\n")
+    assert "记好了" not in facts
+    after = {p.relative_to(sandbox): p.read_bytes() if p.is_file() else None
+             for p in sandbox.rglob("*")}
+    assert after == before, "失败命令不得创建、删除或修改沙箱内容"
 
 
 def test_worker_shows_the_fact_block_even_when_clean(qapp, sandbox) -> None:
@@ -248,15 +281,29 @@ def test_fact_lines_use_chinese_verbs_and_labels() -> None:
     assert lines[0] == "扣减 布洛芬：余量 24 → 23"
     assert lines[1].startswith("更新 羽绒服：**没有达到预期**")
     assert not any(ch in "".join(lines) for ch in "✓✗")
+    assert lines == [
+        "扣减 布洛芬：余量 24 → 23",
+        "更新 羽绒服：**没有达到预期** —— 位置还是「书架3」，期望「桌面」",
+    ]
 
 
 def test_fact_lines_cover_failed_and_unverified() -> None:
     led = ai_ledger.Ledger()
     led.record("python scripts/actions.py add_item --name 纸巾", ai_ledger.FAILED, "参数不合法", "纸巾")
     led.record("python scripts/actions.py add_task --title 作业", ai_ledger.UNVERIFIED, "", "作业")
+    led.record("python scripts/actions.py delete_item --id i_003",
+               ai_ledger.BLOCKED, "需要用户授权", "旧药")
+    led.record("python scripts/actions.py update_item --id i_004 --location 书架3",
+               ai_ledger.NOOP, "位置本来就是书架3", "抽纸")
     lines = ai_ledger.fact_lines(led.goals)
     assert "没有生效" in lines[0]
     assert lines[1] == "记作业 作业：未核对"
+    assert lines == [
+        "记入 纸巾：**没有生效** —— 参数不合法",
+        "记作业 作业：未核对",
+        "删除 旧药：被阻塞 —— 需要用户授权",
+        "更新 抽纸：无需改动",
+    ]
 
 
 def test_pure_query_shows_no_fact_block(qapp, sandbox) -> None:
@@ -265,24 +312,56 @@ def test_pure_query_shows_no_fact_block(qapp, sandbox) -> None:
     from src.services.data_manager import DataManager
 
     dm = DataManager(sandbox)
-    dm.inventory.add_item({"name": "牙膏", "quantity": 2})
+    item_id = dm.inventory.add_item({"name": "牙膏", "quantity": 2})
     dm.inventory.save()
     text, *_ = AIWorker(None, "m", "", [], dm, None)._run_commands(
         ['python scripts/actions.py lookup_item --name "牙膏"'], {})
     assert text, "查询本身要有结果"
     assert "未核对" not in text
+    assert f"[{item_id}] 牙膏 2件 - " in text
+    assert "FOUND 1" in text.splitlines()
+    assert "ERROR" not in text and "NOT_FOUND" not in text
+
+    command = 'python scripts/actions.py lookup_item --name "牙膏"'
+    model_text = "牙膏有 2 件。"
+    events: list[tuple[str, str, list[str]]] = []
+    requests: list[dict[str, object]] = []
+    _run_text([f"```sh\n{command}\n```", model_text], dm, events=events, requests=requests)
+    assert len(requests) == 2
+    messages = requests[1]["messages"]
+    assert messages[-1]["role"] == "user"
+    feedback = messages[-1]["content"]
+    assert feedback.startswith("[工具执行结果]\n")
+    assert f"[{item_id}] 牙膏 2件 - " in feedback
+    assert "FOUND 1" in feedback.splitlines()
+    assert "ERROR" not in feedback and "NOT_FOUND" not in feedback
+    report = _instruction_report(events, [command])
+    assert report == model_text
+    assert "【已执行】" not in report
+    assert "【说明】" not in report and "未核对" not in report
 
 
 def test_model_text_is_labelled_as_explanation(qapp, sandbox) -> None:
     """乙：模型的话放在【说明】里，事实在【已执行】里，两者分开。"""
+    events: list[tuple[str, str, list[str]]] = []
     out = "\n".join(_run_text(
-        ['```sh\npython scripts/actions.py add_item --name "抽纸" --quantity 2\n```', "顺手放书架3"], dm=None))
+        ['```sh\npython scripts/actions.py add_item --name "抽纸" --quantity 2\n```', "顺手放书架3"],
+        dm=None, events=events))
     assert "【已执行】" in out and "【说明】" in out
     assert out.index("【已执行】") < out.index("【说明】"), "事实块必须在说明之前"
     assert "顺手放书架3" in out
     # H9：模型自述必须显式标注"未核验"，不能和代码验收事实混为一谈
     assert "模型自述，未核验" in out
     assert out.index("模型自述，未核验") > out.index("【已执行】")
+    report = _instruction_report(events, [
+        'python scripts/actions.py add_item --name "抽纸" --quantity 2',
+    ])
+    facts, heading, explanation = report.partition(
+        "\n\n【说明】（模型自述，未核验；以【已执行】为准）\n")
+    assert heading
+    assert facts.startswith("【已执行】\n  记入 抽纸：")
+    assert "顺手放书架3" not in facts
+    assert explanation == "  顺手放书架3"
 
 
 def test_render_facts_marks_model_text_as_unverified() -> None:
@@ -293,6 +372,13 @@ def test_render_facts_marks_model_text_as_unverified() -> None:
     out = ai_ledger.render_facts(led, "我把数量、位置都改好了")
     assert "【说明】（模型自述，未核验；以【已执行】为准）" in out
     assert "我把数量、位置都改好了" in out
+    assert out.splitlines() == [
+        "【已执行】",
+        "  记入 纸巾：验收通过，但只核对了 1/2 字段 —— 「纸巾」在清单里",
+        "",
+        "【说明】（模型自述，未核验；以【已执行】为准）",
+        "  我把数量、位置都改好了",
+    ]
 
 
 def test_pure_chat_is_not_labelled_as_fact() -> None:

@@ -13,6 +13,7 @@ float 精度 + 阈值双重损失）。
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -25,65 +26,130 @@ def _write(path, payload: bytes) -> None:
     path.write_bytes(payload)
 
 
+def _assert_recovered_defaults(model: TaskModel, target: Path, before: bytes) -> None:
+    assert model.recovered_from is not None
+    assert model.recovered_from != target
+    assert model.recovered_from.parent == target.parent
+    assert model.recovered_from.is_file()
+    assert model.recovered_from.read_bytes() == before
+    assert model.data == DEFAULT_TASKS
+    assert model.tasks == DEFAULT_TASKS["tasks"]
+    assert model.archived == DEFAULT_TASKS["archived"]
+    assert type(model.version) is int
+    assert model.version == DEFAULT_TASKS["_version"]
+    assert model._write_blocked is False
+    assert target.is_file()
+    on_disk = json.loads(target.read_text(encoding="utf-8"))
+    assert on_disk == DEFAULT_TASKS
+    assert type(on_disk["_version"]) is int
+    assert on_disk["_version"] == DEFAULT_TASKS["_version"]
+
+
 # ── 载入：五种状态必须分开 ─────────────────────────────────
 
-def test_missing_file_creates_defaults(tmp_path) -> None:
+def test_missing_file_creates_defaults(tmp_path, sandbox) -> None:
     """缺失 → 建默认值（既有行为，不能被新分类改坏）。"""
     model = TaskModel(tmp_path / "tasks.json")
 
     assert model.tasks == []
     assert (tmp_path / "tasks.json").is_file()
+    on_disk = json.loads((tmp_path / "tasks.json").read_text(encoding="utf-8"))
+    assert on_disk == DEFAULT_TASKS
+    assert type(on_disk["_version"]) is int
+    assert on_disk["_version"] == DEFAULT_TASKS["_version"]
+    assert model.data == DEFAULT_TASKS
+    assert type(model.version) is int
+    assert model.version == DEFAULT_TASKS["_version"]
+    assert model.archived == []
+    assert model.recovered_from is None
+    assert model._write_blocked is False
+    assert list(sandbox.glob("tasks.corrupt-*")) == []
 
 
-def test_json_root_is_an_array_is_treated_as_corrupt(tmp_path) -> None:
+def test_json_root_is_an_array_is_treated_as_corrupt(tmp_path, sandbox) -> None:
     """⭐ 根是数组：`self._data` 变成 list，后续 `.setdefault` 会 AttributeError。"""
     target = tmp_path / "tasks.json"
     _write(target, b'[{"id": "t_001"}]')
+    before = target.read_bytes()
 
     model = TaskModel(target)
 
     assert model.tasks == [], "应当退回默认值"
     assert model.recovered_from is not None, "现场必须留档"
     assert not target.exists() or json.loads(target.read_text(encoding="utf-8")) == DEFAULT_TASKS
+    _assert_recovered_defaults(model, sandbox / "tasks.json", before)
 
 
-def test_json_root_is_a_scalar_is_treated_as_corrupt(tmp_path) -> None:
+@pytest.mark.parametrize("payload", [
+    b'"just a string"', b"null", b"true", b"false", b"0", b"-1", b"1.5",
+])
+def test_json_root_is_a_scalar_is_treated_as_corrupt(tmp_path, sandbox, payload: bytes) -> None:
     target = tmp_path / "tasks.json"
-    _write(target, b'"just a string"')
+    _write(target, payload)
+    before = target.read_bytes()
 
     model = TaskModel(target)
 
     assert model.recovered_from is not None
+    _assert_recovered_defaults(model, sandbox / "tasks.json", before)
 
 
-def test_wrong_typed_version_is_treated_as_corrupt(tmp_path) -> None:
+@pytest.mark.parametrize("version", ["2", True, False])
+def test_wrong_typed_version_is_treated_as_corrupt(tmp_path, sandbox, version) -> None:
     """⭐ `_version` 是字符串时 `version > supported_version` 直接 TypeError。"""
     target = tmp_path / "tasks.json"
-    _write(target, json.dumps({"_version": "2", "tasks": [], "archived": []}).encode())
+    _write(target, json.dumps({"_version": version, "tasks": [], "archived": []}).encode())
+    before = target.read_bytes()
 
     model = TaskModel(target)
 
     assert model.recovered_from is not None
     assert isinstance(model.version, int)
+    _assert_recovered_defaults(model, sandbox / "tasks.json", before)
 
 
-def test_non_integer_version_is_treated_as_corrupt(tmp_path) -> None:
+@pytest.mark.parametrize("version", [[1], {}, None, 1.5, 2.0])
+def test_non_integer_version_is_treated_as_corrupt(tmp_path, sandbox, version) -> None:
     target = tmp_path / "tasks.json"
-    _write(target, json.dumps({"_version": [1], "tasks": []}).encode())
+    _write(target, json.dumps({"_version": version, "tasks": []}).encode())
+    before = target.read_bytes()
 
     model = TaskModel(target)
 
     assert isinstance(model.version, int)
+    _assert_recovered_defaults(model, sandbox / "tasks.json", before)
 
 
-def test_invalid_utf8_is_treated_as_corrupt(tmp_path) -> None:
+def test_invalid_utf8_is_treated_as_corrupt(tmp_path, sandbox) -> None:
     """⭐ 非法 UTF-8：原来在 `f.read()` 就抛 `UnicodeDecodeError`，没人接。"""
     target = tmp_path / "tasks.json"
     _write(target, b'{"_version": 2, "tasks": [], "archived": [], "x": "\xff\xfe"}')
+    before = target.read_bytes()
 
     model = TaskModel(target)
 
     assert model.recovered_from is not None
+    _assert_recovered_defaults(model, sandbox / "tasks.json", before)
+
+
+@pytest.mark.parametrize(("payload", "reason"), [
+    (b'{"_version": [1], "tasks": []}', "_version.*list"),
+    (b'{"_version": 2, "tasks": [], "archived": [], "x": "\xff\xfe"}', "UTF-8"),
+])
+def test_corrupt_load_reports_reason_and_keeps_original_bytes(sandbox, payload: bytes, reason: str) -> None:
+    target = sandbox / "tasks.json"
+    model = TaskModel(target)
+    _write(target, payload)
+
+    with pytest.raises(DataCorrupted, match=reason):
+        model.load()
+
+    assert model.recovered_from is not None
+    assert model.recovered_from != target
+    assert model.recovered_from.parent == sandbox
+    assert model.recovered_from.is_file()
+    assert model.recovered_from.read_bytes() == payload
+    assert not target.exists()
 
 
 def test_future_version_only_warns_and_does_not_touch_the_file(tmp_path) -> None:
