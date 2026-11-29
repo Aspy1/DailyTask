@@ -60,7 +60,7 @@
 | C-05 | ID 禁 len()+1 | scripts/quality_ast.py::id_generation_lines | auto | block |  |
 | C-06 | 日志可静态剥离 | scripts/check_quality.py::check_log_embedded | auto | block |  |
 | C-07 | 嵌套深度/参数个数受控 | scripts/ci_local.py::_steps | auto | block | 启用 PLR0912/13/15；ruff 缺失，现状清单与精确 per-file ignore 待宿主，不添加猜测豁免 |
-| C-08 | 重复代码率 | scripts/check_public_api.py::main；scripts/ci_local.py::_steps | auto | ratchet | R1 私有符号 59 / R2 facade 旁路 44 / R3 方向 3；基线 105 条，只减；新增或过期失败 |
+| C-08 | 重复代码率 | — | policy | report | P1 报告器：≥8 行且 ≥160 字符，当前 16 组 / 37 处；未接 CI；P2 再定基线 |
 | C-09 | 抽象层次合理（避免过早/过度抽象） | MD-files/MODEL_REVIEW_RULES.md::C-09 | model | report | 人工判断 |
 | C-10 | 注释解释"为什么"而非"做什么" | MD-files/MODEL_REVIEW_RULES.md::C-10 | model | report | 人工判断 |
 | C-11 | 命名表意（不用 data/obj/tmp 之类） | MD-files/MODEL_REVIEW_RULES.md::C-11 | model | report | 人工判断 |
