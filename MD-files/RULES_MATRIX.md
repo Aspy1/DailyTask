@@ -112,6 +112,12 @@
 | P-04 | 单实例 key / 托盘闪烁保留 | scripts/check_architecture.py::check_redlines | auto | block | AST 定义存在/唯一、QTimer 构造与 connect/start/stop；不保证 key 值和超时未变 |
 | P-05 | 推送前验收：功能符合预期且不破坏原有功能 | MD-files/MODEL_REVIEW_RULES.md::P-05 | model | report | 破坏 = 原功能失效，或原功能的时间/空间开销变大；正常使用甚至更快不算破坏；功能正常但开销增加必须在推送说明里附数据并讨论 |
 
+## H. 文案与体验
+
+| 编号 | 规则 | 检查点 | mode | 级别 | 备注 |
+|---|---|---|---|---|---|
+| H-01 | 界面文案符合规范（机械子集） | scripts/check_text_style.py::scan_catalogs；scripts/ci_local.py::_steps | auto | ratchet | 指示词/按钮句式/符号当词/自夸/漏底/公文腔/tooltip 过长；判断类由 ux-writer 复核 |
+
 <!-- END GENERATED RULES -->
 
 ## 需要模型复核的规则（脚本只标注）
