@@ -27,6 +27,8 @@ def _steps(with_audit: bool = True, commit_msg_file: str | None = None) -> list[
     两套入口参数不一致时，"本地全绿"证明不了 CI 全绿）。"""
     steps = [
         ("编译检查", [PY, "-m", "compileall", "-q", "main.py", "src", "scripts", "plugins", "tests"]),
+        ("循环依赖", [PY, "scripts/check_import_cycles.py", "--strict",
+                    "--baseline", "scripts/import_cycles_baseline.json"]),
         ("ruff", [PY, "-m", "ruff", "check", "main.py", "src", "scripts", "plugins", "tests"]),
         ("UI 令牌门禁", [PY, "scripts/check_ui_tokens.py", "--strict", "--check-px"]),
         ("工程规范门禁", [PY, "scripts/check_quality.py", "--strict"]),

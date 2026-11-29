@@ -200,10 +200,19 @@ def load_baseline(path: Path) -> set[tuple[str, str]]:
     return {tuple(edge) for edge in edges}
 
 
+def cycle_edges(graph: dict[str, set[str]]) -> set[tuple[str, str]]:
+    """当前所有环内边（SCC 内部的边）。"""
+    return {(origin, target) for component in cycle_components(graph)
+            for origin in component for target in graph[origin] & set(component)}
+
+
 def unreviewed_cycle_edges(graph: dict[str, set[str]], allowed: set[tuple[str, str]]) -> set[tuple[str, str]]:
-    current = {(origin, target) for component in cycle_components(graph)
-               for origin in component for target in graph[origin] & set(component)}
-    return current - allowed
+    return cycle_edges(graph) - allowed
+
+
+def stale_baseline_edges(graph: dict[str, set[str]], allowed: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """基线里有、但当前已不在环内的边：必须从基线删除。"""
+    return allowed - cycle_edges(graph)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -211,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", type=Path, default=ROOT / "src", help="只读扫描的包目录")
     parser.add_argument("--strict", action="store_true", help="发现环（传入基线时仅新增循环边）退出 1")
     parser.add_argument("--baseline", type=Path, help="可选既有循环边基线；只读，不新增或重写")
+    parser.add_argument("--allow-stale", action="store_true",
+                        help="允许基线里已消失的边（仅过渡期用；CI 不带）")
     args = parser.parse_args(argv)
     try:
         graph, locations = build_graph(args.source.resolve())
@@ -219,11 +230,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.exit(2, f"扫描失败（不是通过）：{exc}\n")
     print(render_report(graph, locations))
     new_edges = unreviewed_cycle_edges(graph, allowed)
+    stale = stale_baseline_edges(graph, allowed) if args.baseline else set()
     if args.baseline:
         print(f"基线外循环边：{len(new_edges)}。")
         for origin, target in sorted(new_edges):
             print(f"- {origin} -> {target}")
-    return int(args.strict and bool(new_edges))
+        print(f"基线过期：{len(stale)}。")
+        for origin, target in sorted(stale):
+            print(f"- {origin} -> {target}（已不在环内，请从基线删除）")
+    failed = bool(new_edges) or (bool(stale) and not args.allow_stale)
+    return int(args.strict and failed)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@
 |---|---|---|---|---|---|
 | S-01 | 顶层目录与根文件白名单 | scripts/check_quality.py::check_top_level | auto | block | git 跟踪项 |
 | S-02 | 分层 ui → services → models，禁反向 | scripts/check_quality.py::run_console_tool | auto | block | 契约在 `.importlinter` |
-| S-03 | 模块间无循环依赖 | — | policy | report | 已对 7 个核心模型加 independence 契约（.importlinter）；全 src 环组登记在 scripts/import_cycles_baseline.json；允许哪些环、如何拆仍需设计判断，故仍为 policy/report |
+| S-03 | 模块间无循环依赖 | scripts/check_import_cycles.py::main；scripts/ci_local.py::_steps | auto | ratchet | 全 src 环组登记在 scripts/import_cycles_baseline.json；新增环或基线过期失败；--allow-stale 仅过渡期用 |
 | S-04 | 模块只能通过公开入口互相调用 | — | policy | report | 尚未接入自动门禁，暂按流程复核；**待实现** |
 | S-05 | 目录/文件命名与职责一致（__init__ 仅导出；禁杂物文件名） | MD-files/MODEL_REVIEW_RULES.md::S-05 | model | report | 命名语义无法静态判定 |
 | S-06 | 无临时/调试文件入库 | scripts/check_quality.py::check_top_level | auto | block | 仅顶层白名单与 ruff；目录内临时文件语义需复核 |

@@ -30,11 +30,14 @@
       "id": "S-03",
       "title": "模块间无循环依赖",
       "category": "A. 结构与分层",
-      "mode": "policy",
-      "checker": "MD-files/GOVERNANCE.md",
-      "level": "report",
-      "enforced_by": [],
-      "notes": "已对 7 个核心模型加 independence 契约（.importlinter）；全 src 环组登记在 scripts/import_cycles_baseline.json；允许哪些环、如何拆仍需设计判断，故仍为 policy/report"
+      "mode": "auto",
+      "checker": "scripts/check_import_cycles.py::main",
+      "level": "ratchet",
+      "enforced_by": [
+        "scripts/check_import_cycles.py::main",
+        "scripts/ci_local.py::_steps"
+      ],
+      "notes": "全 src 环组登记在 scripts/import_cycles_baseline.json；新增环或基线过期失败；--allow-stale 仅过渡期用"
     },
     {
       "id": "S-04",
