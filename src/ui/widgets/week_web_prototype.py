@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from src.models.coerce import as_int
@@ -68,15 +69,20 @@ def build_html(week: dict, tokens: dict | None = None) -> str:
     sizes = resolved["sizes"]
     from src.i18n.loader import tr
 
-    return (_TEMPLATE.replace(MARKER, _safe_json(week))
-            .replace(PALETTE_MARKER, _safe_json(resolved["colors"]))
-            .replace(LABELS_MARKER, _safe_json({"periods": tr("widget.schedule.period_unit")}))
-            .replace(FONT_MARKER, _safe_font(str(resolved["font"])))
-            .replace("{{PAGETITLE}}", tr("widget.schedule.title"))
-            .replace("{{LANG}}", "zh-CN")     # BCP-47 语言标签，不是界面文案
-            .replace("__FS_BODY__", str(sizes["SIZE_BODY"]))
-            .replace("__FS_CAPTION__", str(sizes["SIZE_CAPTION"]))
-            .replace("__FS_TINY__", str(sizes["SIZE_TINY"])))
+    replacements = {
+        MARKER: _safe_json(week),
+        PALETTE_MARKER: _safe_json(resolved["colors"]),
+        LABELS_MARKER: _safe_json({"periods": tr("widget.schedule.period_unit")}),
+        FONT_MARKER: _safe_font(str(resolved["font"])),
+        "{{PAGETITLE}}": tr("widget.schedule.title"),
+        "{{LANG}}": "zh-CN",     # BCP-47 语言标签，不是界面文案
+        "__FS_BODY__": str(sizes["SIZE_BODY"]),
+        "__FS_CAPTION__": str(sizes["SIZE_CAPTION"]),
+        "__FS_TINY__": str(sizes["SIZE_TINY"]),
+    }
+    # Scan the original template once; inserted data must never be rescanned.
+    pattern = "|".join(re.escape(marker) for marker in replacements)
+    return re.sub(pattern, lambda match: replacements[match.group(0)], _TEMPLATE)
 
 
 def _safe_json(value: object) -> str:
@@ -163,7 +169,7 @@ def _append_course(days: dict[int, list[dict]], course: dict) -> None:
             "start": start,
             "end": end,
             "title": str(course.get("name") or ""),
-            "location": str(slot.get("location") or ""),
+            "location": str(slot.get("location") or course.get("location") or ""),
             "conflict": False,
         })
 
@@ -278,6 +284,7 @@ _TEMPLATE = """<!DOCTYPE html>
     }
     body.appendChild(row);
   }
+  applyPalette(PALETTE);
   renderWeek(WEEK);
 </script>
 </body></html>

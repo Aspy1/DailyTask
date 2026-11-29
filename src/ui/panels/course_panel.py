@@ -274,7 +274,12 @@ class CoursePanel(QWidget):
             self._refresh()
 
     def on_view_tasks(self, callback) -> None:
+        """Register each callback once for this panel's lifetime."""
+        callbacks = getattr(self, "_view_tasks_callbacks", ())
+        if callback in callbacks:
+            return
         self._table.view_course_tasks.connect(callback)
+        self._view_tasks_callbacks = (*callbacks, callback)
 
     @property
     def table(self) -> CourseTable:

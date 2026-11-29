@@ -9,7 +9,9 @@
 """
 
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import timedelta
+from html import escape
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor, QFont
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.i18n.loader import tr
+from src.models.coerce import as_int
 from src.models.course import schedule_date
 from src.services.attachments import human_size
 from src.ui.styles.theme import (
@@ -58,13 +61,13 @@ def commit_status(dm, task_id: str, checked: bool, parent: QWidget) -> bool:
     `save()` 返回 False（磁盘被外部改过 / 文件损坏）时回滚内存并弹提示：
     界面必须与磁盘一致，不能"显示已完成、实际没写进去"。
     """
-    snapshot = dm.tasks.set_status(task_id, checked)
-    if snapshot is None:
+    snapshot = deepcopy(dm.tasks.data)
+    if dm.tasks.set_status(task_id, checked) is None:
         return False
     if dm.tasks.save():
         dm.data_changed.emit("task_status")
         return True
-    dm.tasks.restore_task(snapshot)
+    dm.tasks.data = snapshot
     warn_save_failed(parent, tr("panel.task.what_status"))
     return False
 
@@ -83,13 +86,21 @@ def has_detail_content(task: dict) -> bool:
     return bool(str(task.get("notes") or "").strip()) or bool(attachments_of(task))
 
 
+def _attachment_size(value: object) -> int:
+    """Invalid attachment sizes contribute zero bytes without hiding the file."""
+    try:
+        return max(0, as_int(value) or 0)
+    except (ValueError, OverflowError):
+        return 0
+
+
 def detail_tooltip(task: dict) -> str:
     """详情按钮的提示：把"有什么"说清楚（备注字数 + 附件数与总大小）。"""
     notes = str(task.get("notes") or "").strip()
     files = attachments_of(task)
     if not notes and not files:
         return tr("panel.task.detail_tooltip_empty")
-    total = sum(int(e.get("size") or 0) for e in files)
+    total = sum(_attachment_size(e.get("size")) for e in files)
     if notes and files:
         return tr("panel.task.detail_tooltip_both", chars=len(notes),
                   files=len(files), size=human_size(total))
@@ -100,7 +111,7 @@ def detail_tooltip(task: dict) -> str:
 
 
 def is_near_ddl(due_date, highlight: bool) -> bool:
-    """是否按 DDL 临期（3 天内）高亮截止列（`due_date` 已由面板解析成 date/None）。"""
+    """高亮所有已逾期任务和未来 3 天内的截止列，日期按逻辑日计算。"""
     if not highlight or due_date is None:
         return False
     return due_date <= schedule_date() + timedelta(days=3)
@@ -128,17 +139,21 @@ def make_title_item(task: dict) -> QTableWidgetItem:
 
 def make_ddl_cell(base_font: QFont, width: int, due_display: str, days_left: int,
                   colors: dict) -> QLabel:
-    """DDL 临期（3 天内）的富文本单元格。"""
+    """已逾期或临期任务的富文本单元格，逾期天数使用正数。"""
     lbl = QLabel()
     lbl.setFont(base_font)
     lbl.setTextFormat(Qt.TextFormat.RichText)
     lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
     lbl.setMinimumWidth(max(0, width - 10))
     lbl.setWordWrap(False)
+    days_text = (
+        f'{tr("panel.task.bucket_overdue")} {tr("panel.exam.badge_days_left", days=-days_left)}'
+        if days_left < 0 else tr("panel.task.days_left", days=days_left)
+    )
     lbl.setText(
-        f'<span style="color:{colors["red"]};font-size: {SIZE_BODY_S}px;">{due_display}</span>'
+        f'<span style="color:{colors["red"]};font-size: {SIZE_BODY_S}px;">{escape(due_display)}</span>'
         f' <span style="color:{colors["fg_secondary"]};font-size: {SIZE_BODY_S}px;">'
-        f'{tr("panel.task.days_left", days=days_left)}</span>'
+        f'{escape(days_text)}</span>'
     )
     return lbl
 

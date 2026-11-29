@@ -7,6 +7,8 @@ from typing import ClassVar
 
 from src.models.base import BaseJsonModel, next_id
 
+AUTO_ARCHIVE_DELAY = timedelta(days=3)
+
 DEFAULT_TASKS = {
     "_version": 2,
     "tasks": [],
@@ -64,6 +66,7 @@ class TaskModel(BaseJsonModel):
         return [t for t in self.tasks if t.get("status") == "completed"]
 
     def add(self, task: dict) -> str:
+        task = copy.deepcopy(task)
         tasks = self._data.setdefault("tasks", [])
         # Generate unique ID — check existing tasks + archived
         existing_ids = {t.get("id", "") for t in tasks}
@@ -155,7 +158,7 @@ class TaskModel(BaseJsonModel):
     def _auto_archive(self) -> bool:
         """Move completed tasks to archive 3 days after completion. Returns changed."""
         now = datetime.now()
-        threshold = (now - timedelta(days=3)).isoformat()
+        threshold = (now - AUTO_ARCHIVE_DELAY).isoformat()
         active = []
         changed = False
         for t in self._data.get("tasks", []):
@@ -171,5 +174,10 @@ class TaskModel(BaseJsonModel):
 
     @property
     def active(self) -> list[dict]:
-        """Tasks that are not archived — pending + recently completed."""
-        return self.tasks
+        """Pending and recently completed tasks; reading never changes stored data."""
+        threshold = (datetime.now() - AUTO_ARCHIVE_DELAY).isoformat()
+        return [
+            task for task in self.tasks
+            if not (task.get("status") == "completed" and task.get("completed_at")
+                    and task["completed_at"] < threshold)
+        ]

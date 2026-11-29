@@ -176,3 +176,19 @@ def test_day_view_no_warning_without_conflict(qapp, tmp_path) -> None:
     view._refresh()
     texts = [label.text() for label in view.findChildren(QLabel)]
     assert not any("记得请假" in t for t in texts)
+
+
+def test_on_view_tasks_registers_callback_once(qapp, tmp_path) -> None:
+    from src.ui.panels.course_panel import CoursePanel
+
+    dm = _dm_with_semester(tmp_path)
+    panel = CoursePanel(dm)
+    calls: list[str] = []
+
+    def callback(name: str) -> None:
+        calls.append(name)
+
+    panel.on_view_tasks(callback)
+    panel.on_view_tasks(callback)
+    panel.table.view_course_tasks.emit("高数")
+    assert calls == ["高数"]

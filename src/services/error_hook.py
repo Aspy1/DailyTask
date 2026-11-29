@@ -14,7 +14,7 @@ from types import TracebackType
 
 from src.services.ai_audit import redact
 
-LOGGER_NAME = "unhandled"
+LOGGER_NAME = __name__
 _INSTALLED = False
 
 
@@ -39,7 +39,7 @@ def install_exception_hooks() -> None:
             return
         try:
             detail = _redacted_exception(exc_type, exc, tb)
-            logging.getLogger(LOGGER_NAME).error("主线程未捕获异常：%s", detail)
+            logging.getLogger(__name__).error("主线程未捕获异常：%s", detail)
         finally:
             # 保留默认行为；日志格式化或 handler 失败也必须转发原异常。
             previous(exc_type, exc, tb)
@@ -48,7 +48,7 @@ def install_exception_hooks() -> None:
         if args.exc_type is SystemExit:
             return
         name = redact(getattr(args.thread, "name", "?"))
-        logging.getLogger(LOGGER_NAME).error(
+        logging.getLogger(__name__).error(
             "线程 %s 未捕获异常：%s", name,
             _redacted_exception(args.exc_type, args.exc_value, args.exc_traceback))
 

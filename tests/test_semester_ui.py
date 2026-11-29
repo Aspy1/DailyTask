@@ -2,6 +2,8 @@
 
 from datetime import date, timedelta
 
+import pytest
+
 from src.models import semester as sem
 from src.services.data_manager import DataManager
 from src.ui.components.semester_text import issue_text, semester_state_text
@@ -25,17 +27,29 @@ def test_state_text_matches_state(qapp) -> None:
 
 def test_every_issue_code_has_text(qapp) -> None:
     """问题码必须有对应文案，否则界面会显示裸码（`tr` 的兜底行为）。"""
+    import json
+    from pathlib import Path
+
     codes = [
         sem.ISSUE_ID_MISSING, sem.ISSUE_START_MISSING, sem.ISSUE_START_UNPARSABLE,
         sem.ISSUE_START_OUT_OF_RANGE, sem.ISSUE_TOTAL_MISSING, sem.ISSUE_TOTAL_OUT_OF_RANGE,
         sem.ISSUE_PERIOD_OUT_OF_RANGE, sem.ISSUE_CURRENT_MISSING, sem.ISSUE_NO_SEMESTER,
         sem.ISSUE_DUPLICATE_IDS, sem.ISSUE_OVERLAP, sem.ISSUE_COURSE_WEEKS,
         sem.ISSUE_COURSE_DAY, sem.ISSUE_COURSE_SLOTS,
+        sem.ISSUE_EXAM_OUT_OF_RANGE,
     ]
+    authoritative_codes = {value for name, value in vars(sem).items()
+                           if name.startswith("ISSUE_")}
+    assert set(codes) == authoritative_codes
+    catalog_path = Path(__file__).resolve().parents[1] / "src/i18n/zh-CN.d/semester.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert len({issue_text(code) for code in codes}) == len(codes)
     for code in codes:
         text = issue_text(code)
         assert text != f"semester.issue.{code}", f"{code} 缺文案"
         assert text
+        assert text != code
+        assert text == catalog[f"semester.issue.{code}"]
 
 
 # ── 课程表面板的周标签 ──────────────────────────────────────
@@ -190,3 +204,161 @@ def test_digest_week_number_matches_model(tmp_path) -> None:
     broken = {"current_semester": "s",
               "semesters": [{"id": "s", "start_date": "xx", "total_weeks": 20}]}
     assert _week_number_for(broken, date.today()) is None
+
+
+def test_dialog_create_preserves_custom_start_date(qapp, sandbox, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    from PySide6.QtCore import QDate
+
+    from src.models.semester_registry import SemesterRegistry
+    from src.ui.widgets import semester_dialog
+
+    dm = DataManager(sandbox)
+    dialog = semester_dialog.SemesterDialog(dm)
+    initial_count = len(dm.semesters.semesters)
+    custom_start = date(2026, 5, 13)
+    question = Mock(return_value=semester_dialog.QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(semester_dialog.QMessageBox, "question", question)
+    dialog._name_input.setText("Custom start")
+    dialog._start_input.setDate(QDate(custom_start.year, custom_start.month, custom_start.day))
+
+    dialog._on_create()
+
+    question.assert_called_once()
+    assert len(dm.semesters.semesters) == initial_count + 1
+    assert dm.semesters.current["name"] == "Custom start"
+    assert dm.semesters.current["start_date"] == custom_start.isoformat()
+    saved = SemesterRegistry(dm.semesters.file_path)
+    assert saved.current_semester == dm.semesters.current_semester
+    assert saved.current["start_date"] == custom_start.isoformat()
+
+
+def test_dialog_create_declined_has_no_side_effects(qapp, sandbox, monkeypatch) -> None:
+    from copy import deepcopy
+    from unittest.mock import Mock
+
+    from src.ui.widgets import semester_dialog
+
+    dm = DataManager(sandbox)
+    dialog = semester_dialog.SemesterDialog(dm)
+    dialog._name_input.setText("Declined semester")
+    original_registry = deepcopy(dm.semesters.data)
+    original_models = (dm.courses, dm.tasks, dm.exams)
+    original_files = {path.relative_to(sandbox): path.read_bytes()
+                      for path in sandbox.rglob("*") if path.is_file()}
+    create = Mock(wraps=dm.create_semester)
+    question = Mock(return_value=semester_dialog.QMessageBox.StandardButton.No)
+    monkeypatch.setattr(dm, "create_semester", create)
+    monkeypatch.setattr(semester_dialog.QMessageBox, "question", question)
+
+    dialog._on_create()
+
+    question.assert_called_once()
+    create.assert_not_called()
+    assert dm.semesters.data == original_registry
+    assert all(current is original for current, original in
+               zip((dm.courses, dm.tasks, dm.exams), original_models, strict=True))
+    assert {path.relative_to(sandbox): path.read_bytes()
+            for path in sandbox.rglob("*") if path.is_file()} == original_files
+
+
+def test_dialog_switch_restores_courses_tasks_and_exams(qapp, sandbox) -> None:
+    from src.ui.widgets.semester_dialog import SemesterDialog
+
+    dm = DataManager(sandbox)
+    semester_ids = []
+    for label, start in (("First", date(2026, 3, 2)), ("Second", date(2026, 9, 7))):
+        semester_ids.append(dm.create_semester(label, start))
+        dm.courses.add_course({
+            "name": f"{label} course", "day_of_week": 1,
+            "weeks": {"start": 1, "end": 8}, "time_slots": [{"start": 1, "end": 2}],
+        })
+        dm.tasks.add({"title": f"{label} task", "course_name": f"{label} course"})
+        dm.exams.add_exam({"course_name": f"{label} course", "exam_date": "2026-12-01"})
+        for model in (dm.courses, dm.tasks, dm.exams):
+            model.save()
+    first, second = semester_ids
+    assert dm.semesters.current_semester == second
+    assert [course["name"] for course in dm.courses.courses] == ["Second course"]
+    assert [task["title"] for task in dm.tasks.tasks] == ["Second task"]
+    assert [exam["course_name"] for exam in dm.exams.exams] == ["Second course"]
+
+    dialog = SemesterDialog(dm)
+    for semester_id, label in ((first, "First"), (second, "Second")):
+        dialog._switch_combo.setCurrentIndex(
+            [dialog._switch_combo.itemData(i) for i in range(dialog._switch_combo.count())]
+            .index(semester_id))
+        dialog._on_switch()
+
+        assert dm.semesters.current_semester == semester_id
+        for model in (dm.courses, dm.tasks, dm.exams):
+            assert model.file_path.parent.name == semester_id
+            assert model.file_path.is_relative_to(sandbox)
+        assert [(course["name"], course["weeks"]) for course in dm.courses.courses] == [
+            (f"{label} course", {"start": 1, "end": 8})]
+        assert [(task["title"], task["course_name"], task["status"])
+                for task in dm.tasks.tasks] == [(f"{label} task", f"{label} course", "pending")]
+        assert [(exam["course_name"], exam["exam_date"]) for exam in dm.exams.exams] == [
+            (f"{label} course", "2026-12-01")]
+
+
+def test_dialog_week_issue_identifies_only_out_of_range_courses(qapp, sandbox) -> None:
+    from src.ui.widgets.semester_dialog import SemesterDialog
+
+    dm = DataManager(sandbox)
+    dm.create_semester("Issue check", date(2026, 9, 7), total_weeks=8)
+    for name, first_week, last_week in (
+        ("Valid course", 1, 8), ("Ends beyond term", 1, 9), ("Starts beyond term", 9, 10),
+    ):
+        dm.courses.add_course({
+            "name": name, "day_of_week": 1,
+            "weeks": {"start": first_week, "end": last_week},
+            "time_slots": [{"start": 1, "end": 2}],
+        })
+    dialog = SemesterDialog(dm)
+    text = dialog._issues_label.text()
+    reason = issue_text(sem.ISSUE_COURSE_WEEKS)
+    week_lines = [line for line in text.splitlines() if reason in line]
+    assert len(week_lines) == 1
+    bad_names = ("Ends beyond term", "Starts beyond term")
+    assert all(name in week_lines[0] for name in bad_names)
+    assert "Valid course" not in text
+    assert all(name not in line for name in bad_names
+               for line in text.splitlines() if reason not in line)
+    assert dialog._issue_detail(sem.ISSUE_COURSE_DAY, dm.courses.semester_status()) == ""
+
+
+@pytest.mark.parametrize(("day_offset", "expected_week", "expected_state"), [
+    (-1, None, sem.STATE_NOT_STARTED),
+    (0, 1, sem.STATE_ACTIVE),
+    (7, 2, sem.STATE_ACTIVE),
+    (16 * 7 - 1, 16, sem.STATE_ACTIVE),
+    (16 * 7, None, sem.STATE_EXAM),
+    (17 * 7 - 1, None, sem.STATE_EXAM),
+    (17 * 7, None, sem.STATE_EXPIRED),
+])
+def test_digest_and_registry_agree_for_selected_semester(
+    sandbox, day_offset: int, expected_week: int | None, expected_state: str,
+) -> None:
+    from scripts import send_digest
+    from src.models.semester_registry import SemesterRegistry
+
+    start = date(2026, 3, 2)
+    target = start + timedelta(days=day_offset)
+    registry = SemesterRegistry(sandbox / "semesters.json")
+    registry._data.update({
+        "current_semester": "selected",
+        "semesters": [
+            {"id": "old", "start_date": "2020-02-24", "total_weeks": 20,
+             "exam_weeks": 1, "period_count": 5},
+            {"id": "selected", "start_date": start.isoformat(), "total_weeks": 16,
+             "exam_weeks": 1, "period_count": 5},
+        ],
+    })
+    assert registry.semesters[0]["id"] != registry.current_semester
+    assert registry.status(today=target)["state"] == expected_state
+    assert registry.week_number_for(target) == expected_week
+    assert send_digest._week_number_for(registry.data, target) == expected_week
+    assert send_digest._week_number_for(registry.data, target) == registry.week_number_for(target)
+    assert send_digest.week_number_for is sem.week_number_for
