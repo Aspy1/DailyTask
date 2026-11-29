@@ -4,8 +4,9 @@ import json
 import os
 import subprocess
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from helpers import read_json, run
@@ -41,11 +42,92 @@ def _business_files(sandbox) -> dict[str, bytes]:
             if name.endswith(".json") and not {"backup", "ai_undo"}.intersection(Path(name).parts)}
 
 
-def _assert_verified(result: dict, action: str) -> None:
+def _assert_public_context_path(path: Path, sandbox: Path) -> None:
+    """Reject normalized private paths, including Windows spelling variants."""
+    resolved = path.resolve()
+    assert resolved.name.casefold() != "settings.ini"
+    private_parts = tuple(part.casefold() for part in (sandbox / "private").resolve().parts)
+    resolved_parts = tuple(part.casefold() for part in resolved.parts)
+    assert resolved_parts[:len(private_parts)] != private_parts
+
+
+@pytest.mark.parametrize("relative", [
+    "settings.ini", "SETTINGS.INI", "private/secret.txt", "PRIVATE/secret.txt",
+    "public/../private/secret.txt", "public/../SETTINGS.INI",
+])
+def test_context_path_guard_rejects_private_spelling_variants(sandbox, relative) -> None:
+    with pytest.raises(AssertionError):
+        _assert_public_context_path(sandbox / relative, sandbox)
+
+
+def test_context_path_guard_resolves_aliases_and_allows_business_files(
+        sandbox, monkeypatch) -> None:
+    original_resolve = Path.resolve
+    alias = sandbox / "public" / "alias.json"
+    private_target = sandbox / "private" / "secret.txt"
+
+    def resolve_alias(path: Path, *args: object, **kwargs: object) -> Path:
+        if path == alias:
+            return original_resolve(private_target, *args, **kwargs)
+        return original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_alias)
+    with pytest.raises(AssertionError):
+        _assert_public_context_path(alias, sandbox)
+    for relative in ("inventory.json", "public/../daily_logs.json", "private-copy/rows.json"):
+        assert _assert_public_context_path(sandbox / relative, sandbox) is None
+
+
+def _assert_verified(result: dict, action: str, *,
+                     request_id: str | None = "hermes-bridge-test") -> None:
     assert result["ok"] is True, result
     assert result["action"] == action
     assert result["verification"] == "verified"
     assert isinstance(result["message"], str) and result["message"]
+    assert isinstance(result["request_id"], str) and result["request_id"]
+    if request_id is not None:
+        assert result["request_id"] == request_id
+    coverage = result["coverage"]
+    assert set(coverage) == {"checked", "total", "fields"}
+    assert type(coverage["checked"]) is int
+    assert type(coverage["total"]) is int
+    assert coverage["checked"] > 0
+    assert coverage["checked"] <= coverage["total"]
+    assert isinstance(coverage["fields"], list) and coverage["fields"]
+    assert all(isinstance(field, str) and field for field in coverage["fields"])
+    assert len(coverage["fields"]) == coverage["checked"]
+    assert len(set(coverage["fields"])) == coverage["checked"]
+    assert isinstance(result["snapshot_id"], str)  # 未启用 undo 时允许为空
+    assert result["uncertain"] is False
+    assert result["retry_safe"] is False
+
+
+@pytest.mark.parametrize("total", [1, 6])
+@pytest.mark.parametrize("invalid", [
+    {"request_id": "unrelated-request"},
+    {"coverage": {"checked": 0, "total": 0, "fields": []}},
+    {"coverage": {"checked": 2, "total": 1, "fields": ["title"]}},
+    {"coverage": {"checked": True, "total": 1, "fields": ["title"]}},
+    {"coverage": {"checked": 1, "total": True, "fields": ["title"]}},
+    {"coverage": {"checked": 1, "total": 1, "fields": []}},
+    {"coverage": {"checked": 1, "total": 1, "fields": [""]}},
+    {"coverage": {"checked": 2, "total": 2, "fields": ["title", "title"]}},
+    {"snapshot_id": None},
+    {"uncertain": True},
+    {"retry_safe": True},
+])
+def test_verified_receipt_rejects_incomplete_evidence(invalid, total) -> None:
+    receipt = {
+        "ok": True, "action": "add_task", "verification": "verified",
+        "message": "Verified task", "request_id": "hermes-bridge-test",
+        "coverage": {"checked": 1, "total": total, "fields": ["title"]},
+        "snapshot_id": "snapshot-test",
+        "uncertain": False, "retry_safe": False,
+    }
+    _assert_verified(receipt, "add_task")
+    receipt.update(invalid)
+    with pytest.raises(AssertionError):
+        _assert_verified(receipt, "add_task")
 
 
 @pytest.mark.parametrize("title", ["算法 作业", """作业 'single' "double"; & $(whoami)"""])
@@ -55,16 +137,38 @@ def test_add_task_uses_real_cli_and_verifies_written_fields(sandbox, title) -> N
                        notes="PRIVATE_NOTE_SENTINEL")
 
     _assert_verified(result, "add_task")
-    task = read_json(sandbox, "tasks.json")["tasks"][0]
+    tasks = read_json(sandbox, "tasks.json")["tasks"]
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert task["id"] == "t_001"
     assert task["title"] == title
     assert task["course_name"] == "算法"
     assert task["due_date"].startswith(DAY)
+    assert task["due_date"] == f"{DAY}T23:00:00"
     assert task["priority"] == "high"
     assert task["tags"] == ["复习", "必做"]
     assert task["notes"] == "PRIVATE_NOTE_SENTINEL"
     audit = sandbox / "ai_actions.jsonl"
     assert audit.exists()
     assert "PRIVATE_NOTE_SENTINEL" not in audit.read_text(encoding="utf-8")
+    records = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    common = {"ts", "kind", "request_id"}
+    allowed_fields = {
+        "request": common | {"source", "operation"},
+        "action": common | {"command", "operation", "level", "status", "snapshot_id",
+                            "before", "after", "duration_ms"},
+        "verify": common | {"command", "state", "detail", "checked", "total"},
+    }
+    assert [row["kind"] for row in records] == ["request", "action", "verify"]
+    for row in records:
+        assert set(row) == allowed_fields[row["kind"]]
+        assert row["request_id"] == result["request_id"]
+    assert records[0]["source"] == "hermes"
+    assert all(row["operation"] == "add_task" for row in records[:2])
+    assert records[1]["snapshot_id"] == result["snapshot_id"]
+    assert records[2]["state"] == "verified"
+    assert records[2]["checked"] == result["coverage"]["checked"]
+    assert records[2]["total"] == result["coverage"]["total"] == 6
 
 
 def test_add_course_uses_real_cli(sandbox) -> None:
@@ -121,15 +225,25 @@ def test_update_course_preserves_omitted_fields_and_creates_backup(sandbox) -> N
 
 
 def test_add_plan_uses_real_cli_and_selected_date(sandbox) -> None:
+    assert run('add_plan --date 2026-11-22 --title "previous-day"').startswith("OK")
+    assert run(f'add_plan --date {DAY} --title "existing-plan"').startswith("OK")
+    assert run('add_plan --date 2026-11-24 --title "next-day"').startswith("OK")
+    before = read_json(sandbox, "daily_logs.json")
+
     result = _dispatch(sandbox, "add_plan", date=DAY, title="复习 机器学习",
                        slot=3, course="机器学习", note="复习第三章")
 
     _assert_verified(result, "add_plan")
-    plan = read_json(sandbox, "daily_logs.json")["plans"][DAY][0]
+    after = read_json(sandbox, "daily_logs.json")
+    assert len(after["plans"][DAY]) == 2
+    plan = after["plans"][DAY][-1]
     assert plan["title"] == "复习 机器学习"
     assert plan["time_slot"] == 3
     assert plan["course_name"] == "机器学习"
     assert plan["note"] == "复习第三章"
+    assert after == {**before, "plans": {
+        **before["plans"], DAY: [*before["plans"][DAY], plan],
+    }}
 
 
 def test_complete_operations_use_ids_and_indices_from_context(sandbox) -> None:
@@ -158,6 +272,7 @@ def test_context_returns_business_ids_without_reading_private_files(sandbox, mon
     original_open = Path.open
 
     def checked_open(path: Path, *args: object, **kwargs: object) -> object:
+        _assert_public_context_path(path, sandbox)
         assert path.name != "settings.ini"
         assert sandbox / "private" not in path.parents
         return original_open(path, *args, **kwargs)
@@ -168,6 +283,23 @@ def test_context_returns_business_ids_without_reading_private_files(sandbox, mon
 
     assert result["ok"] is True, result
     data = result["data"]
+    assert set(result) == {"ok", "action", "message", "data"}
+    assert result["action"] == "context"
+    assert set(data) == {"date", "today", "now", "semester", "courses", "tasks", "plans"}
+    allowed_fields = {
+        "semester": {"id", "name", "start_date", "end_date", "total_weeks",
+                     "exam_weeks", "period_count"},
+        "courses": {"id", "name", "day_of_week", "weeks", "time_slots", "week_parity",
+                    "location", "teacher"},
+        "tasks": {"id", "title", "course_name", "due_date", "status", "priority",
+                  "tags", "notes"},
+        "plans": {"title", "time_slot", "type", "course_name", "note", "done", "index"},
+    }
+    assert set(data["semester"]) <= allowed_fields["semester"]
+    for name in ("courses", "tasks", "plans"):
+        assert len(data[name]) == 1
+        assert set(data[name][0]) <= allowed_fields[name]
+    assert [plan["index"] for plan in data["plans"]] == [0]
     assert data["date"] == DAY
     assert data["semester"]
     assert data["courses"][0]["id"] == "c_001"
@@ -177,9 +309,44 @@ def test_context_returns_business_ids_without_reading_private_files(sandbox, mon
     assert _files(sandbox) == before
 
 
+def test_context_preserves_selected_day_plan_indices(sandbox) -> None:
+    assert run('add_plan --date 2026-11-22 --title "previous-day"').startswith("OK")
+    assert run(f'add_plan --date {DAY} --title "first-plan"').startswith("OK")
+    assert run(f'add_plan --date {DAY} --title "second-plan"').startswith("OK")
+    assert run('add_plan --date 2026-11-24 --title "next-day"').startswith("OK")
+    before = _files(sandbox)
+
+    result = _dispatch(sandbox, "context", date=DAY)
+
+    assert result["ok"] is True, result
+    assert result["data"]["date"] == DAY
+    assert [(row["title"], row["index"]) for row in result["data"]["plans"]] == [
+        ("first-plan", 0), ("second-plan", 1),
+    ]
+    assert _files(sandbox) == before
+
+
+def _renewal_boundary_items(today: date) -> list[dict]:
+    return [
+        {"id": item_id, "name": item_id, "category": "订阅", "quantity": 1,
+         "unit": "个", "location": "学校", "status": status, "ignore_low_stock": ignored,
+         "membership": {"expires_on": (today + timedelta(days=days)).isoformat(),
+                        "auto_renew": False}}
+        for item_id, days, status, ignored in (
+            ("i_004", 7, "充足", False), ("i_005", 8, "不足", False),
+            ("i_006", 0, "充足", False), ("i_007", -1, "充足", False),
+            ("i_008", -1, "需购", True),
+        )
+    ]
+
+
 def test_inventory_query_returns_renewal_and_restock_alerts_without_private_contacts(
         sandbox, monkeypatch) -> None:
-    today = date.today()
+    today = date.fromisoformat(DAY)
+    frozen_clock = Mock()
+    frozen_clock.now.return_value.astimezone.return_value = datetime.fromisoformat(
+        f"{DAY}T23:59:59+00:00")
+    monkeypatch.setattr(bridge, "datetime", frozen_clock)
     renewal_date = (today + timedelta(days=3)).isoformat()
     (sandbox / "inventory.json").write_text(json.dumps({
         "_version": 1,
@@ -192,12 +359,14 @@ def test_inventory_query_returns_renewal_and_restock_alerts_without_private_cont
              "quantity": 0, "unit": "包", "location": "学校", "status": "需购"},
             {"id": "i_003", "name": "家中洗手液", "category": "日常消耗品",
              "quantity": 0, "unit": "瓶", "location": "家", "status": "需购"},
+            *_renewal_boundary_items(today),
         ],
     }, ensure_ascii=False), encoding="utf-8")
     private = sandbox / "private"
     private.mkdir()
     (private / "memberships.json").write_text(
         '{"contacts": {"i_001": "PRIVATE_PHONE_SENTINEL"}}', encoding="utf-8")
+    before = _files(sandbox)
     original_open = Path.open
 
     def checked_open(path: Path, *args: object, **kwargs: object) -> object:
@@ -206,11 +375,14 @@ def test_inventory_query_returns_renewal_and_restock_alerts_without_private_cont
 
     with monkeypatch.context() as scope:
         scope.setattr(Path, "open", checked_open)
-        result = _dispatch(sandbox, "context", scope="inventory")
+        result = _dispatch(sandbox, "context", scope="inventory", date=DAY)
 
     assert result["ok"] is True, result
     data = result["data"]
+    assert data["today"] == DAY
+    assert data["renewal_warning_days"] == 7
     items = {item["id"]: item for item in data["items"]}
+    assert len(data["items"]) == len(items) == 8
     assert items["i_001"]["status"] == "不足"  # Recompute from expiry, ignore stale stored status.
     assert items["i_002"]["status"] == "需购"
     assert "PRIVATE_PHONE_SENTINEL" not in json.dumps(result, ensure_ascii=False)
@@ -220,6 +392,19 @@ def test_inventory_query_returns_renewal_and_restock_alerts_without_private_cont
     assert reminders["i_001"]["auto_renew"] is True
     assert reminders["i_002"]["type"] == "restock"
     assert "i_003" not in reminders  # Home-side supplies are intentionally excluded.
+    assert len(data["reminders"]) == len(reminders)
+    assert set(reminders) == {"i_001", "i_002", "i_004", "i_006", "i_007"}
+    for item_id, days_remaining, status in (
+        ("i_001", 3, "不足"), ("i_004", 7, "不足"),
+        ("i_006", 0, "不足"), ("i_007", -1, "需购"),
+    ):
+        assert reminders[item_id]["type"] == "renewal"
+        assert reminders[item_id]["days_remaining"] == days_remaining
+        assert reminders[item_id]["due_on"] == (today + timedelta(days=days_remaining)).isoformat()
+        assert reminders[item_id]["status"] == items[item_id]["status"] == status
+    assert items["i_005"]["status"] == "充足"
+    assert items["i_008"]["status"] == "需购"
+    assert _files(sandbox) == before
 
 
 def test_restock_query_returns_only_actionable_alerts(sandbox) -> None:
@@ -438,5 +623,6 @@ def test_main_accepts_json_stdin_and_returns_one_json_result(sandbox) -> None:
 
     assert result.returncode == 0, result.stderr
     response = json.loads(result.stdout)
-    _assert_verified(response, "add_plan")
+    _assert_verified(response, "add_plan", request_id=None)
+    assert uuid.UUID(hex=response["request_id"]).hex == response["request_id"]
     assert read_json(sandbox, "daily_logs.json")["plans"][DAY][0]["title"] == "微信日程"

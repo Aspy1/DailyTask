@@ -7,6 +7,7 @@
 这是改动 actions.py / 数据模型时的安全网。测试不依赖 Qt，也不触碰真实 data/。
 """
 
+from collections.abc import Callable
 from datetime import date
 
 import pytest
@@ -157,18 +158,49 @@ def test_add_plan(sandbox) -> None:
 
 
 def test_replace_plans(sandbox) -> None:
+    old = run('python scripts/actions.py add_plan --date 2026-06-08 '
+              '--title "旧计划" --slot 3 --note "应被替换"')
+    assert old.startswith("OK add_plan"), old
+    other = run('python scripts/actions.py add_plan --date 2026-06-09 '
+                '--title "他日保留" --slot 4 --note "保留备注"')
+    assert other.startswith("OK add_plan"), other
+    before = read_json(sandbox, "daily_logs.json")
+    assert len(before["plans"]["2026-06-08"]) == 1
+    assert before["plans"]["2026-06-08"][0]["title"] == "旧计划"
+    assert len(before["plans"]["2026-06-09"]) == 1
     out = run(_TWO_PLANS)
     assert out.startswith("OK replace_plans"), out
     plans = read_json(sandbox, "daily_logs.json")["plans"]["2026-06-08"]
     assert [p["title"] for p in plans] == ["A", "B"]
+    assert read_json(sandbox, "daily_logs.json") == {
+        **before,
+        "plans": {
+            **before["plans"],
+            "2026-06-08": [
+                {"title": "A", "time_slot": 1, "type": "custom"},
+                {"title": "B", "time_slot": 2, "type": "custom"},
+            ],
+        },
+    }
 
 
 def test_delete_plan(sandbox) -> None:
-    run(_TWO_PLANS)
+    seeded = run(_TWO_PLANS)
+    assert seeded.startswith("OK replace_plans"), seeded
+    before = read_json(sandbox, "daily_logs.json")
+    assert before["plans"]["2026-06-08"] == [
+        {"title": "A", "time_slot": 1, "type": "custom"},
+        {"title": "B", "time_slot": 2, "type": "custom"},
+    ]
     out = run("python scripts/actions.py delete_plan --date 2026-06-08 --index 0")
     assert out.startswith("OK delete_plan"), out
     plans = read_json(sandbox, "daily_logs.json")["plans"]["2026-06-08"]
     assert [p["title"] for p in plans] == ["B"]
+    assert plans == [before["plans"]["2026-06-08"][1]]
+    assert read_json(sandbox, "daily_logs.json") == {
+        **before,
+        "plans": {**before["plans"], "2026-06-08": [before["plans"]["2026-06-08"][1]]},
+    }
 
 
 # ── 课程 ────────────────────────────────────────────────────
@@ -177,12 +209,30 @@ def test_add_then_delete_course(sandbox) -> None:
     out = run('python scripts/actions.py add_course --name "高等数学" --day 1 '
               '--weeks 1-16 --slots 1-2 --location A201')
     assert out.startswith("OK add_course"), out
+    assert len(read_json(sandbox, "courses.json")["courses"]) == 1
     c = read_json(sandbox, "courses.json")["courses"][0]
     assert c["id"] == "c_001"
+    assert c["id"] == out.split()[2]
+    assert c["name"] == "高等数学"
+    assert c["day_of_week"] == 1
     assert c["weeks"] == {"start": 1, "end": 16}
     assert c["time_slots"][0] == {"start": 1, "end": 2, "location": "A201"}
+    assert c["time_slots"] == [{"start": 1, "end": 2, "location": "A201"}]
+
+    other = run('python scripts/actions.py add_course --name "英语" --day 3 '
+                '--weeks 2-12 --slots 3-4 --location B202')
+    assert other.startswith("OK add_course"), other
+    other_id = other.split()[2]
+    before = read_json(sandbox, "courses.json")
+    assert other_id != c["id"]
+    assert [course["id"] for course in before["courses"]] == [c["id"], other_id]
 
     out = run("python scripts/actions.py delete_course --id c_001")
+    assert out.startswith("OK delete_course"), out
+    assert read_json(sandbox, "courses.json") == {
+        **before, "courses": [before["courses"][1]],
+    }
+    out = run(f"python scripts/actions.py delete_course --id {other_id}")
     assert out.startswith("OK delete_course"), out
     assert read_json(sandbox, "courses.json")["courses"] == []
 
@@ -195,45 +245,102 @@ def test_add_update_delete_item(sandbox) -> None:
     assert out.startswith("OK add_item"), out
     it = read_json(sandbox, "inventory.json")["items"][0]
     assert it["id"] == "i_001"
+    item_id = it["id"]
+    assert item_id == out.split()[2]
     assert it["quantity"] == 2
     assert it["status"] == "充足"
+    original_item = it
+    other = run('python scripts/actions.py add_item --name "毛巾" '
+                '--quantity 5 --location 学校 --notes "保留备注"')
+    assert other.startswith("OK add_item"), other
+    other_id = other.split()[2]
+    before = read_json(sandbox, "inventory.json")
+    assert other_id != item_id
+    assert [item["id"] for item in before["items"]] == [item_id, other_id]
 
-    out = run("python scripts/actions.py update_item --id i_001 "
+    out = run(f"python scripts/actions.py update_item --id {item_id} "
               "--quantity 0 --status 需购")
     assert out.startswith("OK update_item"), out
     it = read_json(sandbox, "inventory.json")["items"][0]
     assert it["quantity"] == 0
     assert it["status"] == "需购"
+    updated = read_json(sandbox, "inventory.json")
+    assert updated == {
+        **before,
+        "items": [
+            {**original_item, "quantity": 0, "remaining_doses": 0,
+             "status": "需购", "status_locked": True, "updated_at": it["updated_at"]},
+            before["items"][1],
+        ],
+    }
 
-    out = run("python scripts/actions.py delete_item --id i_001")
+    out = run(f"python scripts/actions.py delete_item --id {item_id}")
+    assert out.startswith("OK delete_item"), out
+    assert read_json(sandbox, "inventory.json") == {
+        **updated, "items": [before["items"][1]],
+    }
+    out = run(f"python scripts/actions.py delete_item --id {other_id}")
     assert out.startswith("OK delete_item"), out
     assert read_json(sandbox, "inventory.json")["items"] == []
 
 
-def test_add_item_quantity_zero_marks_restock(sandbox) -> None:
+@pytest.fixture
+def quantity_item(sandbox) -> Callable[[str], dict]:
+    """共用创建路径，同时核对数量用例的成功回执和唯一落盘记录。"""
+    def add_item(command: str) -> dict:
+        out = run(command)
+        assert out.startswith("OK add_item"), out
+        items = read_json(sandbox, "inventory.json")["items"]
+        assert len(items) == 1
+        assert items[0]["id"] == out.split()[2]
+        return items[0]
+
+    return add_item
+
+
+def test_add_item_quantity_zero_marks_restock(sandbox, quantity_item) -> None:
     """--quantity 0（已用完）应记为需购。
 
     回归：cmd_add_item 原用 `args.quantity or 1`，把 0 当缺省值 → 记为 1 件充足。
     """
-    run('python scripts/actions.py add_item --name "洗衣液" --quantity 0')
-    it = read_json(sandbox, "inventory.json")["items"][0]
+    it = quantity_item('python scripts/actions.py add_item --name "洗衣液" --quantity 0')
     assert it["quantity"] == 0 and it["status"] == "需购"
 
 
-def test_add_item_without_quantity_defaults_to_one(sandbox) -> None:
+def test_add_item_without_quantity_defaults_to_one(sandbox, quantity_item) -> None:
     """不传 --quantity 时仍默认 1 件（不能因为区分 0 而变成 0 或缺值）。"""
-    run('python scripts/actions.py add_item --name "洗发水"')
-    it = read_json(sandbox, "inventory.json")["items"][0]
+    it = quantity_item('python scripts/actions.py add_item --name "洗发水"')
     assert it["quantity"] == 1 and it["status"] == "充足"
 
 
 def test_need_restock_and_lookup(sandbox) -> None:
-    run('python scripts/actions.py add_item --name "洗衣液" --quantity 2')
-    run("python scripts/actions.py update_item --id i_001 --status 需购")
+    created = run('python scripts/actions.py add_item --name "洗衣液" --quantity 2')
+    assert created.startswith("OK add_item"), created
+    item_id = created.split()[2]
+    updated = run(f"python scripts/actions.py update_item --id {item_id} --status 需购")
+    assert updated.startswith("OK update_item"), updated
+    stocked = run('python scripts/actions.py add_item --name "毛巾" --quantity 5')
+    assert stocked.startswith("OK add_item"), stocked
+    stocked_id = stocked.split()[2]
+    unrelated = run('python scripts/actions.py add_item --name "牙膏" --quantity 0')
+    assert unrelated.startswith("OK add_item"), unrelated
+    unrelated_id = unrelated.split()[2]
+    before = read_json(sandbox, "inventory.json")
+    assert [item["id"] for item in before["items"]] == [item_id, stocked_id, unrelated_id]
+    assert [item["status"] for item in before["items"]] == ["需购", "充足", "需购"]
     out = run("python scripts/actions.py need_restock")
     assert "洗衣液" in out, out
+    assert [line.split()[0] for line in out.splitlines()] == [
+        f"[{item_id}]", f"[{unrelated_id}]",
+    ], out
     out = run("python scripts/actions.py lookup_item --name 洗衣")
     assert "FOUND 1" in out, out
+    lines = out.splitlines()
+    assert len(lines) == 2, out
+    assert lines[-1] == "FOUND 1", out
+    assert lines[0].split()[0] == f"[{item_id}]", out
+    assert "洗衣液" in lines[0], out
+    assert read_json(sandbox, "inventory.json") == before
 
 
 # ── 概览 / 未知命令 ─────────────────────────────────────────

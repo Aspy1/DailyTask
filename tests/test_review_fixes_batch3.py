@@ -6,6 +6,8 @@ from copy import deepcopy
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -264,6 +266,7 @@ def test_toggle_attendance_rolls_back_on_save_failure() -> None:
 
     course = {"id": "c1", "name": "高数", "reminders": {"attendance": False}}
     emitted: list[str] = []
+    saved: list[None] = []
 
     class FakeCourses:
         courses = [course]
@@ -274,6 +277,7 @@ def test_toggle_attendance_rolls_back_on_save_failure() -> None:
                     c["reminders"] = patch["reminders"]
 
         def save(self) -> bool:
+            saved.append(None)
             return False
 
     class FakeDM:
@@ -283,6 +287,40 @@ def test_toggle_attendance_rolls_back_on_save_failure() -> None:
     assert toggle_course_attendance(FakeDM(), "c1") is False
     assert course["reminders"]["attendance"] is False, "保存失败要回滚"
     assert emitted == []
+    assert saved == [None]
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_toggle_attendance_restores_complete_reminders_on_save_failure(initial: bool) -> None:
+    from src.ui.widgets.course_table import toggle_course_attendance
+
+    before = {"attendance": initial, "lead_minutes": 45,
+              "email": True, "custom": {"channels": ["tray", "email"]}}
+    course = {"id": "c1", "reminders": deepcopy(before)}
+    emitted: list[str] = []
+    saved: list[dict] = []
+    updates: list[tuple] = []
+
+    class FakeCourses:
+        courses = [course]
+
+        def update_course(self, cid, patch):
+            updates.append((cid, deepcopy(patch)))
+            if cid == course["id"]:
+                course.update(patch)
+
+        def save(self) -> bool:
+            saved.append(deepcopy(course["reminders"]))
+            return False
+
+    dm = type("DM", (), {"courses": FakeCourses(),
+                        "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
+    assert toggle_course_attendance(dm, "c1") is initial
+    assert course["reminders"] == before
+    assert emitted == []
+    attempted = {**before, "attendance": not initial}
+    assert saved == [attempted]
+    assert updates == [("c1", {"reminders": attempted}), ("c1", {"reminders": before})]
 
 
 # ── 481: as_int(5.0) 返回 None（JSON 数字就是 float） ─────────────────────
@@ -411,6 +449,7 @@ def test_snapshot_ddl_lines_are_capped() -> None:
     class FakeTasks:
         pending = [{"title": f"t{i}", "due_date": f"2026-12-{i:02d}T23:59:00"}
                    for i in range(1, 26)]
+        pending = pending[::2] + pending[1::2]
 
     class FakeDM:
         tasks = FakeTasks()
@@ -420,6 +459,11 @@ def test_snapshot_ddl_lines_are_capped() -> None:
     body = [ln for ln in lines if ln.startswith("  ●")]
     assert len(body) == 20, f"应只列 20 条，实际 {len(body)}"
     assert body[0].endswith("截止: 2026-12-01 23:59")
+    titles = [line.split()[1] for line in body]
+    assert titles == [f"t{i}" for i in range(1, 21)]
+    assert titles[-1] == "t20"
+    assert body[-1].endswith("2026-12-20 23:59")
+    assert "t21" not in titles
 
 
 # ── 657: 时段写死 6，7–12 节的课消失 ─────────────────────────────────────
@@ -589,12 +633,16 @@ def test_routine_cycle_does_not_rebuild_board(qapp, monkeypatch) -> None:
 
     updated: list[str] = []
     emitted: list[str] = []
+    cycled: list[str] = []
+    saved: list[None] = []
 
     class FakeRoutines:
         def cycle_status(self, rid: str) -> str:
+            cycled.append(rid)
             return "done"
 
         def save(self) -> bool:
+            saved.append(None)
             return True
 
     class FakeCard:
@@ -614,6 +662,58 @@ def test_routine_cycle_does_not_rebuild_board(qapp, monkeypatch) -> None:
 
     rp.RoutinePanel._on_cycle(panel, "r1")
     assert updated == ["done"] and emitted == ["routine"]
+    assert cycled == ["r1"]
+    assert saved == [None]
+
+
+def test_routine_cycle_save_failure_does_not_update_board(qapp, monkeypatch) -> None:
+    from src.ui.panels import routine_panel as rp
+
+    cycled: list[str] = []
+    saved: list[None] = []
+    emitted: list[str] = []
+    looked_up: list[str] = []
+    updated: list[str] = []
+    counted: list[None] = []
+    refreshed: list[None] = []
+    warned: list[tuple] = []
+
+    class FakeRoutines:
+        def cycle_status(self, rid: str) -> str:
+            cycled.append(rid)
+            return "done"
+
+        def save(self) -> bool:
+            saved.append(None)
+            return False
+
+    class FakeCard:
+        def set_status(self, status: str) -> None:
+            updated.append(status)
+
+    class FakeBoard:
+        def card(self, rid: str) -> FakeCard:
+            looked_up.append(rid)
+            return FakeCard()
+
+    panel = rp.RoutinePanel.__new__(rp.RoutinePanel)
+    panel._dm = type("DM", (), {"routines": FakeRoutines(),
+                                "data_changed": type("S", (), {"emit": staticmethod(emitted.append)})()})()
+    panel._board = FakeBoard()
+    panel._update_count = lambda: counted.append(None)
+    panel._refresh = lambda: refreshed.append(None)
+    monkeypatch.setattr(rp.QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: warned.append(a)))
+
+    rp.RoutinePanel._on_cycle(panel, "r1")
+    assert cycled == ["r1"]
+    assert saved == [None]
+    assert emitted == []
+    assert looked_up == []
+    assert updated == []
+    assert counted == []
+    assert refreshed == []
+    assert warned == [(panel, rp.tr("common.save_failed_title"), rp.tr("common.msg_save_failed"))]
 
 
 # ── 633: 输入框外观有两份来源（全局 QSS vs input_qss） ───────────────────
@@ -1150,6 +1250,7 @@ def test_routine_dialog_blocks_empty_title(qapp) -> None:
     rd._confirm_routine(dlg, title, hint)
     assert not dlg.accepted, "空标题不应关闭弹窗"
     assert hint.visible and hint.text, "要给出可见提示"
+    assert hint.text == rd.tr("panel.routine.msg_title_required")
     assert title.focused
 
     rd._confirm_routine(dlg, FakeTitle(" 背单词 "), FakeHint())

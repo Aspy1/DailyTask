@@ -113,6 +113,16 @@ class RegistryTests(unittest.TestCase):
             {"id": "P-02", "mode": "policy", "enforced_by": []},
         ])
         self.assertEqual((covered, uncovered, broken), ([], [], []))
+        with patch.object(gov, "check_enforcement", side_effect=[True, False]):
+            covered, uncovered, broken = gov.evaluate([
+                {"id": "S-05", "mode": "model", "enforced_by": []},
+                {"id": "A-01", "mode": "auto", "enforced_by": ["gate.py::check"]},
+                {"id": "P-02", "mode": "policy", "enforced_by": []},
+                {"id": "A-02", "mode": "auto", "enforced_by": ["gate.py::missing"]},
+            ])
+        self.assertEqual((covered, uncovered, broken), (
+            ["A-01"], ["A-02"], [("A-02", "gate.py::missing")],
+        ))
 
 
 class CommitMessageTests(unittest.TestCase):
@@ -174,6 +184,12 @@ class RedlineTests(unittest.TestCase):
         fake = {architecture.KEY_FILE: '# SINGLE_INSTANCE_KEY = "key"',
                 architecture.APP_FILE: 'note = "self._flash_timer = QTimer(self)"'}
         self.assertGreaterEqual(len(architecture.redline_violations(fake)), 2)
+        errors = architecture.redline_violations(fake)
+        self.assertCountEqual(errors, [
+            f"SINGLE_INSTANCE_KEY 必须在 {architecture.KEY_FILE} 唯一定义，实际 0 处",
+            f"_flash_timer 必须在 {architecture.APP_FILE} 唯一定义，实际 0 处",
+            "_flash_timer 必须实际构造 QTimer",
+        ])
         broken = {**sources, architecture.APP_FILE: 'self._flash_timer = "QTimer"'}
         self.assertIn("_flash_timer 必须实际构造 QTimer", architecture.redline_violations(broken))
         broken = {**sources, architecture.APP_FILE: app.rsplit("\n", 1)[0]}
@@ -190,6 +206,8 @@ class DataWriteTests(unittest.TestCase):
         self.assertEqual(len(findings), 3)
         self.assertEqual(len({hit["key"] for hit in findings}), 3)
         self.assertTrue(all(hit["key"].startswith("scripts/probe.py::Store.save::") for hit in findings))
+        self.assertEqual([hit["line"] for hit in findings], [3, 4, 5])
+        self.assertTrue(all(hit["path"] == "scripts/probe.py" for hit in findings))
         self.assertEqual(writes.scan_source('io.open("data/x.json", "r")', "scripts/probe.py"), [])
         self.assertEqual(writes.scan_source('Path("data/x.json").open("rb")', "scripts/probe.py"), [])
 
@@ -210,38 +228,61 @@ class DataWriteTests(unittest.TestCase):
         hit = writes.scan_source('open("data/x.json", "w")', "src/ui/bad.py")[0]
         self.assertEqual(writes.new_findings([hit], {hit["key"]: 1}), [])
         self.assertEqual(len(writes.new_findings([hit, hit], {hit["key"]: 1})), 1)
+        findings = writes.scan_source(
+            'open("data/x.json", "w")\nopen("data/x.json", "w")\n', "src/ui/bad.py")
+        self.assertEqual(findings, [{**hit, "line": 1}, {**hit, "line": 2}])
+        self.assertEqual(writes.new_findings(findings, {hit["key"]: 1}), [
+            f"{hit['key']}（2 > 1）",
+        ])
         with self.assertRaises(SyntaxError):
             writes.scan_source("invalid python!", "src/ui/bad.py")
 
 
 class IdGenerationTests(unittest.TestCase):
     def test_id_context_keeps_dictionary_values_and_function_boundaries(self) -> None:
-        for source in ('(item_id := len(items) + 1)',
-                       'record = {"id": {"part": len(items) + 1}}',
-                       'async def next_id():\n    return len(items) + 1'):
-            with self.subTest(source=source):
+        for context, source, expected in (
+            ("assignment_expression", '(item_id := len(items) + 1)', [1]),
+            ("nested_id_value", 'record = {"id": {"part": len(items) + 1}}', [1]),
+            ("async_id_return", 'async def next_id():\n    return len(items) + 1', [2]),
+        ):
+            with self.subTest(context=context, source=source):
                 self.assertTrue(quality.id_generation_lines(source))
+                self.assertEqual(quality.id_generation_lines(source), expected)
         for source in ('record = {"id": 3, "count": len(items) + 1}',
                        'render(f"count {len(items) + 1}")',
-                       'def count_items():\n    return len(items) + 1'):
+                       'def count_items():\n    return len(items) + 1',
+                       '(count := len(items) + 1)'):
             with self.subTest(source=source):
                 self.assertEqual(quality.id_generation_lines(source), [])
+        source = ('async def next_id():\n'
+                  '    def count_items():\n'
+                  '        return len(items) + 1\n'
+                  '    return len(items) + 1\n')
+        self.assertEqual(quality.id_generation_lines(source), [4])
 
     def test_len_plus_one_requires_id_semantics(self) -> None:
-        for source in (
-            "item_id = len(items) + 1", "self.id = 1 + len(items)",
-            "item_id: int = len(items) + 1", "payload = {'id': len(items) + 1}",
-            "make(task_id=len(items) + 1)", 'x = f"c_{len(sorted(items)) + 1:03d}"',
-            "def next_id():\n    return len(items) + 1",
+        for context, source, expected in (
+            ("assignment", "item_id = len(items) + 1", [1]),
+            ("attribute", "self.id = 1 + len(items)", [1]),
+            ("annotated_assignment", "item_id: int = len(items) + 1", [1]),
+            ("dictionary_value", "payload = {'id': len(items) + 1}", [1]),
+            ("keyword", "make(task_id=len(items) + 1)", [1]),
+            ("formatted_id", 'x = f"c_{len(sorted(items)) + 1:03d}"', [1]),
+            ("id_return", "def next_id():\n    return len(items) + 1", [2]),
+            ("id_after_count", "count = len(items) + 1\nitem_id = len(items) + 1", [2]),
         ):
-            with self.subTest(source=source):
+            with self.subTest(context=context, source=source):
                 self.assertTrue(quality.id_generation_lines(source))
-        for source in (
-            "count = len(items) + 1", "item_id = next_id(items)",
-            "item_id = len(items) + 2", "item_id = len(items) + True",
-            "# item_id = len(items) + 1", 'text = "item_id = len(items) + 1"',
+                self.assertEqual(quality.id_generation_lines(source), expected)
+        for context, source in (
+            ("count", "count = len(items) + 1"),
+            ("id_helper", "item_id = next_id(items)"),
+            ("different_increment", "item_id = len(items) + 2"),
+            ("boolean_increment", "item_id = len(items) + True"),
+            ("comment", "# item_id = len(items) + 1"),
+            ("string_literal", 'text = "item_id = len(items) + 1"'),
         ):
-            with self.subTest(source=source):
+            with self.subTest(context=context, source=source):
                 self.assertEqual(quality.id_generation_lines(source), [])
 
 
