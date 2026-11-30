@@ -254,17 +254,60 @@ def test_add_plan_uses_real_cli_and_selected_date(sandbox) -> None:
 
 
 def test_complete_operations_use_ids_and_indices_from_context(sandbox) -> None:
-    assert run(f'add_task --title "作业" --due {DAY}').startswith("OK")
-    assert run(f'add_plan --date {DAY} --title "复习"').startswith("OK")
-    task_id = read_json(sandbox, "tasks.json")["tasks"][0]["id"]
+    for title in ("first-task", "target-task", "last-task"):
+        assert run(f'add_task --title "{title}" --due {DAY}').startswith("OK")
+    assert run('add_plan --date 2026-11-22 --title "previous-day"').startswith("OK")
+    for title in ("first-plan", "target-plan", "last-plan"):
+        assert run(f'add_plan --date {DAY} --title "{title}"').startswith("OK")
+    assert run('add_plan --date 2026-11-24 --title "next-day"').startswith("OK")
 
-    _assert_verified(_dispatch(sandbox, "complete_task", id=task_id), "complete_task")
-    _assert_verified(_dispatch(sandbox, "complete_plan", date=DAY, index=0),
-                     "complete_plan")
+    context = _dispatch(sandbox, "context", date=DAY)
+    assert context["ok"] is True, context
+    assert context["action"] == "context"
+    data = context["data"]
+    assert data["date"] == DAY
+    assert len(data["tasks"]) == len(data["plans"]) == 3
+    task = next(row for row in data["tasks"] if row["title"] == "target-task")
+    plan = next(row for row in data["plans"] if row["title"] == "target-plan")
+    assert task["id"] != data["tasks"][0]["id"]
+    assert plan["index"] > 0
+    before_tasks = read_json(sandbox, "tasks.json")
+    before_logs = read_json(sandbox, "daily_logs.json")
 
-    assert read_json(sandbox, "tasks.json")["tasks"] == []
-    assert read_json(sandbox, "tasks.json")["archived"][0]["id"] == task_id
-    assert read_json(sandbox, "daily_logs.json")["plans"][DAY][0]["done"] is True
+    _assert_verified(_dispatch(sandbox, "complete_task", id=task["id"]), "complete_task")
+    _assert_verified(_dispatch(sandbox, "complete_plan", date=data["date"],
+                               index=plan["index"]), "complete_plan")
+
+    after_tasks = read_json(sandbox, "tasks.json")
+    original_task = next(row for row in before_tasks["tasks"]
+                         if row["title"] == "target-task")
+    completed_task = after_tasks["archived"][-1]
+    assert completed_task["id"] == task["id"]
+    assert completed_task["completed_at"]
+    assert after_tasks == {
+        **before_tasks,
+        "tasks": [row for row in before_tasks["tasks"] if row != original_task],
+        "archived": [*before_tasks.get("archived", []), {
+            **original_task, "status": "completed",
+            "completed_at": completed_task["completed_at"],
+        }],
+    }
+    after_logs = read_json(sandbox, "daily_logs.json")
+    completed_plan = next(row for row in after_logs["plans"][DAY]
+                          if row["title"] == "target-plan")
+    assert completed_plan["done"] is True
+    assert completed_plan["completed_at"]
+    assert after_logs == {
+        **before_logs,
+        "plans": {
+            **before_logs["plans"],
+            DAY: [
+                {**row, "done": True, "completed_at": completed_plan["completed_at"]}
+                if row["title"] == "target-plan" else row
+                for row in before_logs["plans"][DAY]
+            ],
+        },
+    }
 
 
 def test_context_returns_business_ids_without_reading_private_files(sandbox, monkeypatch) -> None:
@@ -377,7 +420,7 @@ def test_inventory_query_returns_renewal_and_restock_alerts_without_private_cont
     original_open = Path.open
 
     def checked_open(path: Path, *args: object, **kwargs: object) -> object:
-        assert private not in path.parents
+        _assert_public_context_path(path, sandbox)
         return original_open(path, *args, **kwargs)
 
     with monkeypatch.context() as scope:
@@ -414,14 +457,52 @@ def test_inventory_query_returns_renewal_and_restock_alerts_without_private_cont
     assert _files(sandbox) == before
 
 
-def test_restock_query_returns_only_actionable_alerts(sandbox) -> None:
-    assert run('add_item --name "纸巾" --quantity 0 --unit "包"').startswith("OK")
+@pytest.mark.parametrize("include_actionable", [
+    pytest.param(True, id="mixed-alerts"),
+    pytest.param(False, id="no-actionable-alerts"),
+])
+def test_restock_query_returns_only_actionable_alerts(
+        sandbox, monkeypatch, include_actionable) -> None:
+    today = date.fromisoformat(DAY)
+    frozen_clock = Mock()
+    frozen_clock.now.return_value.astimezone.return_value = datetime.fromisoformat(
+        f"{DAY}T12:00:00+00:00")
+    monkeypatch.setattr(bridge, "datetime", frozen_clock)
+    items = [
+        {"id": "i_003", "name": "充足牙膏", "quantity": 3, "unit": "盒",
+         "location": "学校", "status": "充足"},
+        {"id": "i_004", "name": "家中洗手液", "quantity": 0, "unit": "瓶",
+         "location": "家", "status": "需购"},
+        {"id": "i_005", "name": "豁免物品", "quantity": 0, "unit": "件",
+         "location": "学校", "status": "需购", "ignore_low_stock": True},
+        {"id": "i_006", "name": "远期会员", "category": "订阅", "quantity": 1,
+         "unit": "个", "location": "", "status": "不足",
+         "membership": {"expires_on": (today + timedelta(days=30)).isoformat()}},
+    ]
+    if include_actionable:
+        items.extend([
+            {"id": "i_001", "name": "纸巾", "quantity": 0, "unit": "包",
+             "location": "学校", "status": "需购"},
+            {"id": "i_002", "name": "临期会员", "category": "订阅", "quantity": 1,
+             "unit": "个", "location": "", "status": "充足",
+             "membership": {"expires_on": (today + timedelta(days=3)).isoformat()}},
+        ])
+    (sandbox / "inventory.json").write_text(json.dumps({
+        "_version": 1, "items": items,
+    }, ensure_ascii=False), encoding="utf-8")
+    before = _files(sandbox)
 
     result = _dispatch(sandbox, "context", scope="restock")
 
     assert result["ok"] is True, result
-    assert [item["name"] for item in result["data"]["reminders"]] == ["纸巾"]
-    assert "items" not in result["data"]
+    data = result["data"]
+    assert data["today"] == DAY
+    reminders = data["reminders"]
+    expected = {("i_001", "restock"), ("i_002", "renewal")} if include_actionable else set()
+    assert len(reminders) == len(expected)
+    assert {(item["id"], item["type"]) for item in reminders} == expected
+    assert "items" not in data
+    assert _files(sandbox) == before
 
 
 def test_inventory_mutations_use_verified_actions_cli(sandbox) -> None:

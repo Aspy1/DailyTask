@@ -11,6 +11,7 @@
 
 import json
 import re
+from copy import deepcopy
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -151,31 +152,38 @@ def test_add_course_verifies_slots_and_day(sandbox) -> None:
 
 def test_add_course_reports_mismatch_when_slots_are_wrong(sandbox) -> None:
     command = ('python scripts/actions.py add_course --name 高等数学 '
-               '--day 2 --slots "3-4"')
+               '--day 2 --slots "3-4" --location 教学楼A')
     before = ai_verify.observe(command, sandbox)
     out = _run(command)
+    state, detail = ai_verify.check(command, before, out, sandbox)
+    assert state == ai_verify.VERIFIED, detail
     course_id = out.partition(" | ")[0].split()[2]
-    _rewrite_course(sandbox, course_id, {
-        "time_slots": [{"start": 5, "end": 6, "location": ""}],
-    })
+    expected = deepcopy(read_json(sandbox, "courses.json"))
+    course = next(course for course in expected["courses"] if course["id"] == course_id)
+    slot = next(slot for slot in course["time_slots"]
+                if (slot["start"], slot["end"]) == (3, 4))
+    slot.update({"start": 5, "end": 6})
 
+    _rewrite_course(sandbox, course_id, {"start": 5, "end": 6}, slot=(3, 4))
+
+    assert read_json(sandbox, "courses.json") == expected
     state, detail = ai_verify.check(command, before, out, sandbox)
 
     assert state == ai_verify.MISMATCH, detail
-    assert "节次" in detail, detail
+    assert detail == "节次是 5-6", detail
 
 
-@pytest.mark.parametrize(("changes", "label"), [
-    ({"day_of_week": 4}, "星期"),
-    ({"time_slots": [{"start": 5, "end": 6, "location": "教学楼A"}]}, "节次"),
-    ({"time_slots": [{"start": 3, "end": 4, "location": "错误地点"}]}, "地点"),
+@pytest.mark.parametrize(("changes", "slot", "label"), [
+    ({"day_of_week": 4}, None, "星期"),
+    ({"start": 5, "end": 6}, (3, 4), "节次"),
+    ({"location": "错误地点"}, (3, 4), "地点"),
 ])
-def test_add_course_rejects_each_wrong_field(sandbox, changes, label) -> None:
+def test_add_course_rejects_each_wrong_field(sandbox, changes, slot, label) -> None:
     command = ('python scripts/actions.py add_course --name 高等数学 '
                '--day 2 --slots "3-4" --location 教学楼A')
     before = ai_verify.observe(command, sandbox)
     out = _run(command)
-    _rewrite_course(sandbox, out.partition(" | ")[0].split()[2], changes)
+    _rewrite_course(sandbox, out.partition(" | ")[0].split()[2], changes, slot=slot)
 
     state, detail = ai_verify.check(command, before, out, sandbox)
 
@@ -219,10 +227,11 @@ def test_add_habit_reports_a_wrong_schedule(sandbox) -> None:
     """周期写错必须报出来（原来只核名称）。"""
     command = 'python scripts/actions.py add_habit --name 跑步 --schedule "daily/2"'
     before = ai_verify.observe(command, sandbox)
-    _run(command)
-    _rewrite_habit(sandbox, {"type": "weekly", "days": [1, 3]})
+    out = _run(command)
+    habit_id = out.partition(" | ")[0].split()[2]
+    _rewrite_habit(sandbox, habit_id, {"schedule": {"type": "weekly", "days": [1, 3]}})
 
-    state, detail = ai_verify.check(command, before, "OK add_habit 跑步", sandbox)
+    state, detail = ai_verify.check(command, before, out, sandbox)
 
     assert state == ai_verify.MISMATCH, detail
 
@@ -283,13 +292,72 @@ def test_rewrite_rejects_missing_task_id_without_writing(sandbox) -> None:
     assert path.read_bytes() == before
 
 
-def _rewrite_course(sandbox, course_id: str, changes: dict) -> None:
+def _rewrite_course(sandbox, course_id: str, changes: dict, *,
+                    slot: tuple[int, int] | None = None) -> None:
     path = _path(sandbox, "courses.json")
     payload = json.loads(path.read_text(encoding="utf-8"))
     courses = [course for course in payload["courses"] if course["id"] == course_id]
     assert len(courses) == 1, course_id
-    courses[0].update(changes)
+    target = courses[0]
+    if slot is not None:
+        slots = [entry for entry in target["time_slots"]
+                 if (entry["start"], entry["end"]) == slot]
+        assert len(slots) == 1, (course_id, slot)
+        target = slots[0]
+    target.update(changes)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_rewrite_course_changes_only_the_selected_slot(sandbox, reverse_order) -> None:
+    first = _run('python scripts/actions.py add_course --name interference '
+                 '--day 4 --slots "3-4" --location 教学楼B')
+    target = _run('python scripts/actions.py add_course --name target '
+                  '--day 2 --slots "3-4" --location 教学楼A')
+    first_id = first.partition(" | ")[0].split()[2]
+    target_id = target.partition(" | ")[0].split()[2]
+    payload = read_json(sandbox, "courses.json")
+    assert {course["id"] for course in payload["courses"]} == {first_id, target_id}
+    course = next(course for course in payload["courses"] if course["id"] == target_id)
+    course["time_slots"][0].update({"day": 2, "weeks": [1, 3]})
+    course["time_slots"].append({"start": 1, "end": 2, "day": 5,
+                                 "location": "其他教室", "weeks": [2, 4]})
+    if reverse_order:
+        payload["courses"].reverse()
+        course["time_slots"].reverse()
+    expected = deepcopy(payload)
+    expected_course = next(course for course in expected["courses"]
+                           if course["id"] == target_id)
+    expected_slot = next(slot for slot in expected_course["time_slots"]
+                         if (slot["start"], slot["end"]) == (3, 4))
+    expected_slot.update({"start": 5, "end": 6})
+    _path(sandbox, "courses.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    _rewrite_course(sandbox, target_id, {"start": 5, "end": 6}, slot=(3, 4))
+
+    assert read_json(sandbox, "courses.json") == expected
+
+
+@pytest.mark.parametrize("missing", ["course", "slot", "duplicate_slot"])
+def test_rewrite_course_rejects_invalid_target_without_writing(sandbox, missing) -> None:
+    out = _run('python scripts/actions.py add_course --name existing '
+               '--day 2 --slots "3-4" --location 教学楼A')
+    course_id = out.partition(" | ")[0].split()[2]
+    path = _path(sandbox, "courses.json")
+    if missing == "duplicate_slot":
+        payload = read_json(sandbox, "courses.json")
+        course = next(course for course in payload["courses"] if course["id"] == course_id)
+        course["time_slots"].append(deepcopy(course["time_slots"][0]))
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    before = path.read_bytes()
+
+    with pytest.raises(AssertionError):
+        _rewrite_course(sandbox, "c_missing" if missing == "course" else course_id,
+                        {"start": 5, "end": 6},
+                        slot=(1, 2) if missing == "slot" else (3, 4))
+
+    assert path.read_bytes() == before
 
 
 def _move_plans(sandbox, source: str, target: str) -> None:
@@ -299,8 +367,42 @@ def _move_plans(sandbox, source: str, target: str) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _rewrite_habit(sandbox, schedule: dict) -> None:
+def _rewrite_habit(sandbox, habit_id: str, changes: dict) -> None:
     path = sandbox / "habits.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["habits"][0]["schedule"] = schedule
+    habits = [habit for habit in payload["habits"] if habit["id"] == habit_id]
+    assert len(habits) == 1, habit_id
+    habits[0].update(changes)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_rewrite_habit_changes_only_the_receipt_habit(sandbox, reverse_order) -> None:
+    first = _run('python scripts/actions.py add_habit --name interference --schedule "daily/2"')
+    target = _run('python scripts/actions.py add_habit --name target --schedule "daily/2"')
+    first_id = first.partition(" | ")[0].split()[2]
+    target_id = target.partition(" | ")[0].split()[2]
+    payload = read_json(sandbox, "habits.json")
+    before = {habit["id"]: dict(habit) for habit in payload["habits"]}
+    if reverse_order:
+        payload["habits"].reverse()
+        (sandbox / "habits.json").write_text(json.dumps(payload), encoding="utf-8")
+    schedule = {"type": "daily", "times_per_day": 3}
+
+    _rewrite_habit(sandbox, target_id, {"schedule": schedule})
+
+    after = {habit["id"]: habit for habit in read_json(sandbox, "habits.json")["habits"]}
+    assert set(after) == set(before) == {first_id, target_id}
+    assert after[target_id] == {**before[target_id], "schedule": schedule}
+    assert after[first_id] == before[first_id]
+
+
+def test_rewrite_habit_rejects_missing_id_without_writing(sandbox) -> None:
+    _run('python scripts/actions.py add_habit --name existing --schedule "daily/2"')
+    path = sandbox / "habits.json"
+    before = path.read_bytes()
+
+    with pytest.raises(AssertionError, match="h_missing"):
+        _rewrite_habit(sandbox, "h_missing", {"duration_minutes": 45})
+
+    assert path.read_bytes() == before

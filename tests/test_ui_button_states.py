@@ -265,55 +265,174 @@ def test_dialog_shell_caps_height_and_scrolls(qapp, monkeypatch) -> None:
             assert scroll.viewport().rect().contains(bottom_rect), "终点必须能看到底部内容"
 
 
-def test_flow_grid_reports_height_for_width(qapp) -> None:
-    """⚠ U6 回归：流式排布要能**按宽度报高度**，否则塞进 layout 会占固定高度。"""
+@pytest.mark.parametrize("spacing", [0, 12, 19])
+def test_flow_grid_reports_height_for_width(qapp, spacing) -> None:
+    """⚠ U6 回归：精确校验行高、间距、换行阈值及空项/隐藏项。"""
     from PySide6.QtWidgets import QWidget
 
     from src.ui.widgets.flow_grid import FlowGrid
 
     grid = FlowGrid(min_item_width=200)
+    grid.setSpacing(spacing)
     assert grid.hasHeightForWidth() is True
-    for _ in range(3):
-        child = QWidget(grid)
-        child.setMinimumHeight(100)
-        child.show()
+    assert grid.sizePolicy().hasHeightForWidth() is True
+    for width in (0, 200, 900):
+        assert grid.heightForWidth(width) == spacing, "空布局只保留底部留白"
 
-    one_row = grid.heightForWidth(900)        # 3 项排得下
-    three_rows = grid.heightForWidth(200)     # 一行只放得下一个
-    assert three_rows > one_row, f"{three_rows} 应大于 {one_row}"
+    children = []
+    for height in (80, 100, 120):
+        child = QWidget(grid)
+        child.setMinimumHeight(height)
+        child.show()
+        children.append(child)
+
+    # 独立手算：每行取最高子项，行间各一个 spacing，底部再留一个 spacing。
+    three_rows_height = 80 + 100 + 120 + 2 * spacing + spacing
+    two_rows_height = 100 + 120 + spacing + spacing
+    one_row_height = 120 + spacing
+    two_columns_width = 200 + 200 + spacing
+    three_columns_width = 200 + 200 + 200 + 2 * spacing
+    for width, expected in (
+        (0, three_rows_height),
+        (199, three_rows_height),
+        (200, three_rows_height),
+        (two_columns_width - 1, three_rows_height),
+        (two_columns_width, two_rows_height),
+        (two_columns_width + 1, two_rows_height),
+        (three_columns_width - 1, two_rows_height),
+        (three_columns_width, one_row_height),
+        (three_columns_width + 1, one_row_height),
+        (900, one_row_height),
+    ):
+        assert grid.heightForWidth(width) == expected, f"width={width}, spacing={spacing}"
+
+    children[-1].hide()
+    assert children[-1].isHidden()
+    for width, expected in (
+        (200, 80 + 100 + spacing + spacing),
+        (two_columns_width - 1, 80 + 100 + spacing + spacing),
+        (two_columns_width, 100 + spacing),
+        (900, 100 + spacing),
+    ):
+        assert grid.heightForWidth(width) == expected, "隐藏的最高子项不应参与排布"
+
+    for child in children:
+        child.hide()
+    for width in (0, 200, 900):
+        assert grid.heightForWidth(width) == spacing, "全部隐藏应与空布局一致"
 
 
 def test_flow_grid_natural_width_mode_does_not_stretch(qapp) -> None:
-    """标签用**自然宽度**流式：宽窄不一，不该被拉伸成等宽。"""
-    from PySide6.QtWidgets import QLabel, QWidget
+    """自然尺寸、边界和无重叠都须成立，真实 resize 必须自动换行及恢复。"""
+    from PySide6.QtWidgets import QLabel
 
     from src.ui.widgets.flow_grid import FlowGrid
 
+    spacing = 12
     grid = FlowGrid(uniform=False)
-    grid.resize(200, 100)
-    for text in ("短", "很长很长的标签文字"):
-        QLabel(text, grid).show()
-    grid._layout_children()
+    grid.setSpacing(spacing)
+    labels = [QLabel(text, grid) for text in ("短", "很长很长的标签文字")]
+    for label in labels:
+        label.show()
+    natural_sizes = [label.sizeHint() for label in labels]
+    widths = [size.width() for size in natural_sizes]
+    heights = [size.height() for size in natural_sizes]
+    assert 0 < widths[0] < widths[1], "输入必须具有不同的自然宽度"
 
-    widths = [c.width() for c in grid.children() if isinstance(c, QWidget)]
-    assert len(set(widths)) > 1, f"自然宽度模式下不该等宽：{widths}"
+    wide_width = sum(widths) + spacing
+    single_row_positions = ((0, 0), (widths[0] + spacing, 0))
+    wrapped_positions = ((0, 0), (0, heights[0] + spacing))
+    single_row_height = max(heights) + spacing
+    wrapped_height = sum(heights) + 2 * spacing
+    grid.resize(wide_width, wrapped_height)
+    grid.show()
+    qapp.processEvents()
+    assert grid.isVisible()
+
+    # 恰好放下一行、少一个像素、仅够最长标签、再次展开；不直调私有布局。
+    for width, positions, expected_height in (
+        (wide_width, single_row_positions, single_row_height),
+        (wide_width - 1, wrapped_positions, wrapped_height),
+        (max(widths), wrapped_positions, wrapped_height),
+        (wide_width, single_row_positions, single_row_height),
+    ):
+        grid.resize(width, wrapped_height)
+        qapp.processEvents()
+        assert grid.width() == width, "用例必须实际到达目标宽度"
+        rects = [label.geometry() for label in labels]
+        for label, size, rect, position in zip(labels, natural_sizes, rects, positions, strict=True):
+            assert label.isVisibleTo(grid)
+            assert rect.size() == size, f"{label.text()!r} 必须保持 sizeHint：{rect.size()} != {size}"
+            assert (rect.x(), rect.y()) == position, f"width={width} 时位置错误：{rect}"
+            assert grid.contentsRect().contains(rect), f"标签不能越界或被裁切：{rect}"
+        assert not rects[0].intersects(rects[1]), "标签不能互相重叠"
+        assert grid.minimumHeight() == expected_height, "行高、行间距和底部留白必须精确"
 
 
 def test_course_table_columns_have_a_readable_minimum(qapp) -> None:
-    """⚠ U6 回归：周课表的列/行要有**下限**，窄窗口不能把名称/教室挤没。
+    """⚠ U6 回归：可见的窄课表保持独立下限，横向滚动后名称/教室仍完整可读。"""
+    from PySide6.QtCore import QPoint, QRect, Qt
+    from PySide6.QtWidgets import QAbstractItemView, QLabel
 
-    原来横纵表头都是 `Stretch`、没有最小节宽 → 7 列可以被无限压缩。
-    """
     from src.ui.widgets.course_table import DAY_COL_MIN_WIDTH, ROW_MIN_HEIGHT, CourseTable
 
+    # 验收下限独立于生产常量；即便布局暂时撑大，常量退成 0 也必须失败。
+    assert DAY_COL_MIN_WIDTH >= 96
+    assert ROW_MIN_HEIGHT >= 56
     table = CourseTable(period_count=5)
-    table.resize(300, 400)          # 故意很窄
+    courses = [
+        {"id": f"c_{row}_{col}", "name": "高等数学", "location": "A101",
+         "day_of_week": col + 1, "time_slots": [{"start": row + 1, "end": row + 1}]}
+        for row in range(5) for col in range(7)
+    ]
+    table.set_courses(courses)
+    table.resize(300, 400)          # 故意很窄，必须滚动而不是压扁列
+    table.show()
     qapp.processEvents()
 
-    widths = [table.columnWidth(c) for c in range(7)]
-    assert min(widths) >= DAY_COL_MIN_WIDTH, f"列被挤到 {widths}"
-    heights = [table.rowHeight(r) for r in range(5)]
-    assert min(heights) >= ROW_MIN_HEIGHT, f"行被挤到 {heights}"
+    assert table.isVisible()
+    widths = [table.columnWidth(c) for c in range(table.columnCount())]
+    assert min(widths) >= 96, f"列被挤到 {widths}"
+    heights = [table.rowHeight(r) for r in range(table.rowCount()) if not table.isRowHidden(r)]
+    assert min(heights) >= 56, f"行被挤到 {heights}"
+    viewport = table.viewport()
+    bar = table.horizontalScrollBar()
+    assert bar.isVisible() and bar.isEnabled(), "窄课表必须可横向滚动"
+    assert bar.maximum() > bar.minimum(), "必须实际产生横向滚动范围"
+    assert sum(widths) > viewport.width(), "用例必须触发宽度不足的布局"
+
+    # 两端都要可达，不能只有表头配置或一个无效滚动条。
+    for position, col in ((bar.minimum(), 0), (bar.maximum(), table.columnCount() - 1)):
+        bar.setValue(position)
+        qapp.processEvents()
+        assert bar.value() == position
+        index = table.model().index(0, col)
+        assert viewport.rect().contains(table.visualRect(index)), "滚动终点必须露出完整边列"
+
+    # 每一格都放真实课程块并滚动到可见区域；既验控件边界，也验文字所需边界。
+    for row in range(5):
+        for col in range(table.columnCount()):
+            index = table.model().index(row, col)
+            table.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
+            qapp.processEvents()
+            cell_rect = table.visualRect(index)
+            assert not cell_rect.isEmpty() and viewport.rect().contains(cell_rect)
+            chip = table.cellWidget(row, col)
+            assert chip is not None and chip.isVisibleTo(table)
+            chip_rect = QRect(chip.mapTo(viewport, QPoint()), chip.size())
+            assert cell_rect.contains(chip_rect), f"课程块超出单元格：{row}, {col}"
+            labels = [label for label in chip.findChildren(QLabel) if label.isVisibleTo(chip)]
+            assert {label.text() for label in labels} == {"高等数学", "A101"}
+            for label in labels:
+                label_rect = QRect(label.mapTo(chip, QPoint()), label.size())
+                assert not label_rect.isEmpty() and chip.contentsRect().contains(label_rect)
+                flags = int(label.alignment())
+                if label.wordWrap():
+                    flags |= int(Qt.TextFlag.TextWordWrap)
+                text_rect = label.fontMetrics().boundingRect(label.contentsRect(), flags, label.text())
+                assert label.contentsRect().contains(text_rect), (
+                    f"文字被裁切：{row}, {col}, {label.text()!r}, "
+                    f"需要 {text_rect}，实际 {label.contentsRect()}")
 
 
 def test_habit_card_grows_instead_of_clipping(qapp) -> None:

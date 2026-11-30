@@ -65,27 +65,103 @@ def test_manifest_distinguishes_files_directories_and_private_paths(
     assert _model_sync_owners(rel) == expected
 
 
-def test_private_files_are_gitignored() -> None:
-    """私有清单里的每一项都必须被 `.gitignore` 挡住。
+@pytest.fixture
+def private_repos(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """合成代码仓库及嵌套数据仓库，不接触真实 data/ 或用户 Git 配置。"""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-config"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "0")
+    for name in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+        "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    code_repo = tmp_path / "code"
+    data_repo = code_repo / "data"
+    data_repo.mkdir(parents=True)
+    for repo in (code_repo, data_repo):
+        result = _git(repo, "init", "--template=", "-q")
+        assert result.returncode == 0, result.stderr
+        result = _git(repo, "config", "core.excludesFile", str(tmp_path / "no-excludes"))
+        assert result.returncode == 0, result.stderr
+    return code_repo, data_repo
 
-    否则哪天一次 `git add -A` 就把手机号这类 PII 推进仓库了。
+
+def _assert_private_files_ignored(
+    repos: tuple[Path, Path], code_rules: str, data_rules: str
+) -> None:
+    """逐路径询问 Git；不能用外层仓库的忽略结果代替内层结果。"""
+    code_repo, data_repo = repos
+    # 先清空内层规则，避免它替外层的错误规则兜底。
+    (data_repo / ".gitignore").write_text("", encoding="utf-8")
+    sensitive = (*PRIVATE_FILES, "settings.ini")
+    for rel in sensitive:
+        probe = data_repo / rel
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.write_text("synthetic probe\n", encoding="utf-8")
+    for repo, rules, prefix in (
+        (code_repo, code_rules, "data/"), (data_repo, data_rules, ""),
+    ):
+        (repo / ".gitignore").write_text(rules, encoding="utf-8")
+        for rel in sensitive:
+            path = f"{prefix}{rel}"
+            result = _git(repo, "check-ignore", "--no-index", "--quiet", "--", path)
+            assert result.returncode in (0, 1), result.stderr
+            assert result.returncode == 0, f"{repo.name}: {path} 未被 Git 忽略"
+
+
+def test_private_files_are_gitignored(private_repos) -> None:
+    """复制代码仓库规则，以合成双仓验证私有路径实际被 Git 忽略。
+
+    内层使用约定的 settings.ini/private/ 规则，不读取真实数据仓库；
+    这验证隔离布局与规则契约，不声称验证用户本地 data/.gitignore。
     """
     root = Path(__file__).resolve().parent.parent
-    ignored = (root / ".gitignore").read_text(encoding="utf-8")
-    for rel in PRIVATE_FILES:
-        top = rel.split("/")[0]
-        assert f"data/{top}/" in ignored or f"data/{rel}" in ignored, (
-            f"{rel} 没被 .gitignore 挡住 —— 这类私有数据会被推进仓库")
+    code_rules = (root / ".gitignore").read_text(encoding="utf-8")
+    _assert_private_files_ignored(private_repos, code_rules, "settings.ini\nprivate/\n")
+    _, data_repo = private_repos
+    for rel in (*DATA_FILES, *(f"{directory}/probe.json" for directory in DATA_DIRS)):
+        result = _git(data_repo, "check-ignore", "--no-index", "--quiet", "--", rel)
+        assert result.returncode == 1, f"同步路径被误忽略：{rel}: {result.stderr}"
 
 
-def test_add_and_commit_are_scoped_to_data_dir() -> None:
-    """`add` 与 `commit` 都必须限定在数据目录下（禁止扫全仓、禁止提交整个暂存区）。"""
-    add, commit, push = build_sync_commands("data", "msg")
-    assert add[:4] == ["git", "add", "-A", "--"], add
-    assert add[4] == "data"
-    assert commit[:3] == ["git", "commit", "--only"], commit
-    assert "--" in commit and commit[-1] == "data"
-    assert " ".join(push) == "git push"
+@pytest.mark.parametrize("scope", ["code", "data"])
+@pytest.mark.parametrize("rule_kind", ["comment", "negated", "similar_path"])
+def test_private_ignore_rejects_misleading_rules(private_repos, scope, rule_kind) -> None:
+    """注释、否定和前缀相似路径不能冒充任一仓库的有效隐私规则。"""
+    rel = PRIVATE_FILES[0]
+    path = f"data/{rel}" if scope == "code" else rel
+    misleading = {
+        "comment": f"# {path}\n",
+        "negated": f"{path}\n!{path}\n",
+        "similar_path": f"{path}.bak\n",
+    }[rule_kind]
+    code_rules = misleading if scope == "code" else "data/\n"
+    data_rules = misleading if scope == "data" else "settings.ini\nprivate/\n"
+    with pytest.raises(AssertionError, match=f"{scope}: .* 未被 Git 忽略"):
+        _assert_private_files_ignored(private_repos, code_rules, data_rules)
+
+
+def test_outer_ignore_does_not_protect_data_repo(private_repos) -> None:
+    """外层 data/ 即使生效，内层缺失规则也必须失败。"""
+    with pytest.raises(AssertionError, match=r"data: .* 未被 Git 忽略"):
+        _assert_private_files_ignored(private_repos, "data/\n", "")
+
+
+@pytest.mark.parametrize(("data_rel", "message"), [
+    ("data", "msg"),
+    (".", "data: auto-sync [skip ci]"),
+    ("data with spaces/学习 计划", "同步数据：keep spaces and 中文"),
+    ("--data [draft];$HOME", "--message 'quoted' \"double quoted\"; $(echo literal)"),
+    ("data/单引号'双引号\"与反斜杠\\", "first line\nsecond line: $HOME & *"),
+])
+def test_add_and_commit_are_scoped_to_data_dir(data_rel: str, message: str) -> None:
+    """完整 argv 不得夹带路径；特殊路径和消息必须各自保留为单个原样参数。"""
+    add, commit, push = build_sync_commands(data_rel, message)
+    assert add == ["git", "add", "-A", "--", data_rel]
+    assert commit == ["git", "commit", "--only", "-m", message, "--", data_rel]
+    assert push == ["git", "push"]
 
 
 @pytest.mark.parametrize(("detail", "expected"), [

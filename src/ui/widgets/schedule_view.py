@@ -49,6 +49,22 @@ from src.ui.widgets.schedule_slots import (
 logger = logging.getLogger(__name__)
 
 
+def _unique_slot_items(items: list[dict]) -> list[dict]:
+    """同一课程在一个时段只保留一次投影；无 ID 时按原课程对象区分。"""
+    unique = []
+    seen_courses = set()
+    for item in items:
+        if item.get("type") == "course":
+            course = item.get("course", item)
+            course_id = course.get("id")
+            key = ("id", course_id) if course_id else ("object", id(course))
+            if key in seen_courses:
+                continue
+            seen_courses.add(key)
+        unique.append(item)
+    return unique
+
+
 def _course_note_titles(course_name: str, plans: list[dict]) -> list[str]:
     """Share the displayed course-note projection with the slot fingerprint."""
     return [str(plan.get("title", "")) for plan in plans
@@ -242,7 +258,10 @@ class ScheduleView(QWidget):
 
         周视图 = `CoursePanel`（课程块 + 本周的 DDL/考试/计划"事项行"），
         解决"没课的日子一片空白，看着像这周什么都没有"。
+        非法模式或重复选择不改变状态、不刷新，也不发送通知。
         """
+        if mode not in ("day", "week") or mode == self._view_mode:
+            return
         self._view_mode = mode
         day = mode == "day"
         self._stack.setCurrentIndex(0 if day else 1)
@@ -338,9 +357,9 @@ class ScheduleView(QWidget):
                 continue
             minutes = due_dt.hour * 60 + due_dt.minute
             slot = slot_for_minutes(minutes, period_count)
-            if slot is None:  # 早于第一节 / 晚于最后一节 → 就近归入
-                first_start = int(PERIOD_TIMES[0][0][:2]) * 60 + int(PERIOD_TIMES[0][0][3:])
-                slot = 1 if minutes < first_start else period_count
+            if slot is None:  # 课前、课间归下一节；课后归末节
+                slot = next((i for i, (start, _) in enumerate(PERIOD_TIMES[:period_count], 1)
+                             if minutes < int(start[:2]) * 60 + int(start[3:])), period_count)
             ddl_by_slot[slot].append(t)
         return ddl_by_slot
 
@@ -353,7 +372,8 @@ class ScheduleView(QWidget):
 
     def _add_slot_items(self, layout: QVBoxLayout, items: list[dict],
                         plans: list[dict], c: dict) -> None:
-        """时段内容：撞课提示（同一时段两门课 → 记得请假）+ 各条目。"""
+        """时段内容：按课程身份去重后提示撞课，并显示各条目。"""
+        items = _unique_slot_items(items)
         if len([i for i in items if i.get("type") == "course"]) > 1:
             warn = QLabel(tr("widget.schedule.slot_conflict"))
             warn.setStyleSheet(

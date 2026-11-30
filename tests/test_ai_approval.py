@@ -3,7 +3,7 @@
 三条必须成立的性质（论文 P5「同机 approval 可被 agent 绕过」的对策）：
 1. 没有界面 = **不执行**（不是"默认通过"）；
 2. 拒绝 / 超时 / 关窗口 = **不执行**；
-3. 审批手势 id 只能由 UI 侧签发，模型自编的 id 一律无效。
+3. 未由当前 broker 签发的样本及已消费令牌被拒绝；不据此推断 UI 独占签发或请求隔离。
 """
 
 import time
@@ -59,11 +59,19 @@ def test_approve_returns_the_ui_gesture() -> None:
 def test_deny_returns_no_gesture() -> None:
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     broker.attach()
-    broker.approval_requested.connect(
-        lambda request: broker.resolve(request.request_id, False))
+    seen: list[ai_approval.ApprovalRequest] = []
+
+    def deny(request: ai_approval.ApprovalRequest) -> None:
+        seen.append(request)
+        broker.resolve(request.request_id, False)
+
+    broker.approval_requested.connect(deny)
     outcome = broker.request(_request(broker))
     assert outcome.granted is False and outcome.reason == ai_approval.DENIED
     assert outcome.gesture_id == ""
+    assert len(seen) == 1
+    assert seen[0].object_label == "布洛芬"
+    assert broker.pending == 0
 
 
 def test_deny_is_still_a_denial_when_a_gesture_is_handed_in() -> None:
@@ -86,7 +94,7 @@ def test_deny_is_still_a_denial_when_a_gesture_is_handed_in() -> None:
     assert broker._gestures == set(), "拒绝时交来的 gesture 必须作废（一次性）"
 
 
-def test_denied_high_risk_action_writes_nothing_and_is_audited(tmp_path) -> None:
+def test_denied_high_risk_action_writes_nothing_and_is_audited(sandbox) -> None:
     """⭐ 端到端（执行门 + 审计）：审批被拒绝 → **一条命令都不执行**，审计记 `denied`。
 
     这是 H1/P0 真正要保的性质：不是"弹了框"，而是**没人点允许就没有写入**；
@@ -96,10 +104,11 @@ def test_denied_high_risk_action_writes_nothing_and_is_audited(tmp_path) -> None
 
     from src.services import ai_audit, ai_guard
 
-    inventory = tmp_path / "inventory.json"
+    inventory = sandbox / "inventory.json"
     inventory.write_text(json.dumps({"items": [{"id": "i_001", "name": "布洛芬"}],
                                      "locations": []}), encoding="utf-8")
-    log = ai_audit.AuditLog(tmp_path / "ai_actions.jsonl")
+    original_bytes = inventory.read_bytes()
+    log = ai_audit.AuditLog(sandbox / "ai_actions.jsonl")
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     broker.attach()
     broker.approval_requested.connect(
@@ -112,15 +121,16 @@ def test_denied_high_risk_action_writes_nothing_and_is_audited(tmp_path) -> None
 
     batch = ai_guard.run_batch(
         ['python scripts/actions.py delete_item --id i_001'],
-        data_dir=tmp_path, broker=broker, audit=log, request_id="r1", executor=executor)
+        data_dir=sandbox, broker=broker, audit=log, request_id="r1", executor=executor)
 
     assert executed == [], "被拒绝的命令绝不能被执行"
     assert batch.runs[0].executed is False
-    assert "i_001" in inventory.read_text(encoding="utf-8"), "清单必须原样不动"
+    assert inventory.read_bytes() == original_bytes, "清单必须逐字节原样不动"
     approvals = [r for r in log.read() if r["kind"] == "approval"]
-    assert approvals, "审批结论必须进审计日志"
-    assert approvals[0]["granted"] is False
-    assert approvals[0]["reason"] == ai_approval.DENIED
+    request_approvals = [r for r in approvals if r["request_id"] == "r1"]
+    assert len(request_approvals) == len(approvals) == 1, "当前请求必须有且仅有一条审批记录，且不得有错请求记录"
+    assert request_approvals[0]["granted"] is False
+    assert request_approvals[0]["reason"] == ai_approval.DENIED
 
 
 def test_timeout_is_a_denial() -> None:
@@ -133,7 +143,7 @@ def test_timeout_is_a_denial() -> None:
 
 
 def test_forged_gesture_is_rejected() -> None:
-    """⭐ 模型/注入文本自己编一个 gesture id → 无效（只有 UI 能签发）。"""
+    """仅验证未签发的固定样本被拒绝，不证明 UI 独占签发或授权隔离。"""
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     broker.attach()
 
@@ -144,19 +154,90 @@ def test_forged_gesture_is_rejected() -> None:
     outcome = broker.request(_request(broker))
     assert outcome.granted is False
     assert outcome.reason == ai_approval.INVALID_GESTURE
+    assert outcome.gesture_id == ""
+    assert broker.pending == 0
+
+
+def test_gesture_from_another_broker_is_rejected() -> None:
+    """另一个 broker 真正签发的令牌也不能用于当前 broker。"""
+    issuer = ai_approval.ApprovalBroker(timeout_s=5)
+    gesture = issuer.issue_gesture()
+    broker = ai_approval.ApprovalBroker(timeout_s=5)
+    broker.attach()
+    broker.approval_requested.connect(
+        lambda request: broker.resolve(request.request_id, True, gesture))
+
+    outcome = broker.request(_request(broker))
+
+    assert outcome.granted is False
+    assert outcome.reason == ai_approval.INVALID_GESTURE
+    assert outcome.gesture_id == ""
+    assert gesture in issuer._gestures
+    assert broker.pending == 0
 
 
 def test_gesture_is_single_use() -> None:
+    """已批准请求消费的令牌，在另一个新请求中重放也必须被拒绝。"""
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     broker.attach()
     gesture = broker.issue_gesture()
 
     def reuse(request: ai_approval.ApprovalRequest) -> None:
         broker.resolve(request.request_id, True, gesture)
-        broker.resolve(request.request_id, True, gesture)     # 同一个 id 不能再用
 
     broker.approval_requested.connect(reuse)
-    assert broker.request(_request(broker)).granted is True
+    first_request, second_request = _request(broker), _request(broker)
+    assert first_request.request_id != second_request.request_id
+    first = broker.request(first_request)
+    second = broker.request(second_request)
+
+    assert first.granted is True and first.reason == ai_approval.APPROVED
+    assert first.gesture_id == gesture
+    assert second.granted is False
+    assert second.reason == ai_approval.INVALID_GESTURE
+    assert second.gesture_id == ""
+    assert broker.pending == 0
+
+
+def test_unconsumed_gesture_is_not_bound_to_a_request() -> None:
+    """记录当前边界：请求 A 期间签发但未消费的令牌可批准请求 B，并非请求隔离。"""
+    broker = ai_approval.ApprovalBroker(timeout_s=5)
+    broker.attach()
+    first_request, second_request = _request(broker), _request(broker)
+    issued: list[str] = []
+
+    def decide(request: ai_approval.ApprovalRequest) -> None:
+        if request.request_id == first_request.request_id:
+            issued.append(broker.issue_gesture())
+            broker.resolve(request.request_id, False)
+        else:
+            broker.resolve(request.request_id, True, issued[0])
+
+    broker.approval_requested.connect(decide)
+    assert first_request.request_id != second_request.request_id
+    first = broker.request(first_request)
+    second = broker.request(second_request)
+
+    assert first.granted is False and first.reason == ai_approval.DENIED
+    assert first.gesture_id == ""
+    assert len(issued) == 1
+    assert second.granted is True and second.reason == ai_approval.APPROVED
+    assert second.gesture_id == issued[0]
+    assert broker.pending == 0
+
+
+def test_issue_gesture_is_callable_without_ui_attached() -> None:
+    """受控的直接 API 调用无需 UI 即可签发；这不是 UI 独占或进程隔离证明。"""
+    broker = ai_approval.ApprovalBroker(timeout_s=5)
+
+    gesture = broker.issue_gesture()
+    outcome = broker.request(_request(broker))
+
+    assert len(gesture) == 16
+    assert gesture in broker._gestures
+    assert outcome.granted is False and outcome.reason == ai_approval.NO_UI
+    assert outcome.gesture_id == ""
+    assert broker.pending == 0
 
 
 # ── 离屏弹窗（QDialog 不出屏，直接调出口）──────────────────
