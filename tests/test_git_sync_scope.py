@@ -29,19 +29,40 @@ from src.services.git_sync import (
 )
 
 
+def _model_sync_owners(rel: str) -> tuple[bool, bool]:
+    """Return whether a relative model path belongs to sync or private data."""
+    sync_file = rel in DATA_FILES
+    sync_directory = any(rel.startswith(f"{directory}/") for directory in DATA_DIRS)
+    private_file = rel in PRIVATE_FILES
+    return sync_file or sync_directory, private_file
+
+
 def test_manifest_covers_every_model(tmp_path, qapp) -> None:
     """每个模型文件要么在**同步清单**里、要么在**私有清单**里（不能"谁都没登记"）。
 
     漏登记比报错更糟：该同步的会**悄悄**不同步，该私有的会**悄悄**被推上 GitHub。
     """
     dm = DataManager(tmp_path)
-    covered = set(DATA_FILES) | set(DATA_DIRS) | set(PRIVATE_FILES)
     for model, name in dm._models():
         rel = model.file_path.relative_to(tmp_path).as_posix()
-        top = rel.split("/")[0]
-        assert rel in covered or top in covered, (
+        is_synced, is_private = _model_sync_owners(rel)
+        assert is_synced != is_private, (
+            f"{name}（{rel}）必须且只能属于同步清单或私有清单，不能两边重叠")
+        assert is_synced or is_private, (
             f"{name}（{rel}）不在清单里 —— 该同步的加进 `git_sync.DATA_FILES`/`DATA_DIRS`，"
             f"私有的加进 `PRIVATE_FILES`")
+
+
+@pytest.mark.parametrize(("rel", "expected"), [
+    ("daily_logs.json", (True, False)),
+    ("daily_logs.json/nested.json", (False, False)),
+    ("semesters/2026/tasks.json", (True, False)),
+    ("private/memberships.json", (False, True)),
+])
+def test_manifest_distinguishes_files_directories_and_private_paths(
+    rel: str, expected: tuple[bool, bool]
+) -> None:
+    assert _model_sync_owners(rel) == expected
 
 
 def test_private_files_are_gitignored() -> None:

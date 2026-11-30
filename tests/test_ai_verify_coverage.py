@@ -25,9 +25,14 @@ def test_add_item_reports_name_but_not_quantity() -> None:
     assert fields == ("name",)
 
 
-def test_fields_that_were_not_passed_are_not_counted_in_the_denominator() -> None:
-    """没传的字段不会被改，也就不该出现在分母里（否则覆盖率永远难看）。"""
+def test_coverage_denominator_uses_only_explicit_argument_fields() -> None:
+    """分母按传入的参数计，不据此推断执行器是否会应用默认值或改变状态。"""
     assert coverage.coverage_of("add_item", {"name": "纸巾"}) == (1, 1, ("name",))
+    assert coverage.coverage_of("add_item", {"name": "纸巾", "quantity": 1}) == (
+        1, 2, ("name",))
+    assert coverage.coverage_of("update_item", {}) == (0, 0, ())
+    assert coverage.coverage_of("update_item", {"notes": ""}) == (
+        1, 1, ("notes",))
 
 
 def test_implicit_effects_are_counted_even_without_arguments() -> None:

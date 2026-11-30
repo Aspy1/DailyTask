@@ -20,21 +20,64 @@ import pytest
 import scripts.perf_bench as bench
 
 
-def test_measure_can_restore_real_mutation_before_each_iteration() -> None:
+def test_measure_can_restore_real_mutation_before_each_iteration(monkeypatch) -> None:
     states = []
+    clock_ns = 0
 
     def prepare() -> None:
+        nonlocal clock_ns
         states.append("pending")
+        clock_ns += 50_000_000
 
     def complete() -> None:
+        nonlocal clock_ns
         assert states[-1] == "pending"
         states[-1] = "completed"
+        clock_ns += 2_000_000
 
+    monkeypatch.setattr(bench.time, "perf_counter_ns", lambda: clock_ns)
     sample = bench.measure(complete, label="complete", repeat=3, warmup=2,
                            before_each=prepare)
     assert states == ["completed"] * 5
-    assert len(sample.durations_ms) == 3
+    assert sample.durations_ms == [2.0] * 3
     assert sample.failures == 0
+
+
+@pytest.mark.parametrize(
+    ("warmup", "failed_attempts", "expected_attempts", "expected_failures"),
+    [(0, (1, 3), 4, 2), (2, (1,), 5, 0)],
+)
+def test_measure_recovers_after_failures(
+    monkeypatch, warmup, failed_attempts, expected_attempts, expected_failures,
+) -> None:
+    state = "completed"
+    starts = []
+    clock_ns = 0
+
+    def prepare() -> None:
+        nonlocal state, clock_ns
+        state = "pending"
+        clock_ns += 50_000_000
+
+    def complete() -> None:
+        nonlocal state, clock_ns
+        starts.append(state)
+        assert state == "pending"
+        clock_ns += 2_000_000
+        if len(starts) in failed_attempts:
+            state = "failed"
+            raise RuntimeError("injected operation failure")
+        state = "completed"
+
+    monkeypatch.setattr(bench.time, "perf_counter_ns", lambda: clock_ns)
+    sample = bench.measure(complete, label="complete", repeat=4, warmup=warmup,
+                           before_each=prepare)
+
+    assert starts == ["pending"] * expected_attempts
+    assert state == "completed"
+    assert sample.failures == expected_failures
+    assert sample.durations_ms == [2.0] * (4 - expected_failures)
+
 
 PERF_DATA = Path(__file__).resolve().parent.parent / "dev-logs" / "perf-data"
 

@@ -86,7 +86,7 @@ class DailyLogModel(BaseJsonModel):
 
     def get_log(self, day: str | None = None) -> dict:
         if day is None:
-            day = date.today().isoformat()
+            day = schedule_date().isoformat()
         return self._data.get("logs", {}).get(day, {})
 
     def set_log(self, day: str, log: dict) -> None:

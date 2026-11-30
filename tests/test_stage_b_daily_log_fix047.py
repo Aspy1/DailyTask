@@ -32,3 +32,14 @@ def test_valid_plan_category_overrides_inference(sandbox, plan, category) -> Non
 
     assert model.set_plan_category(day, 0, category) is True
     assert plan_category(model.get_plans(day)[0]) == category
+
+
+def test_get_log_defaults_to_logical_schedule_date(sandbox, monkeypatch) -> None:
+    from datetime import date
+
+    from src.models import daily_log as daily_log_module
+
+    monkeypatch.setattr(daily_log_module, "schedule_date", lambda: date(2026, 11, 30))
+    model = DailyLogModel(sandbox / "daily_logs.json")
+    model.set_log("2026-11-30", {"note": "late night belongs to the logical day"})
+    assert model.get_log()["note"].startswith("late night")

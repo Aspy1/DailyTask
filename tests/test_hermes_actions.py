@@ -209,7 +209,13 @@ def test_update_course_preserves_omitted_fields_and_creates_backup(sandbox) -> N
     assert run('add_course --name "机器学习" --day 2 --weeks 2-14 '
                '--slots 2-3 --location A201 --teacher "王老师" '
                '--parity even').startswith("OK")
-    original = read_json(sandbox, "courses.json")["courses"][0]
+    original_document = read_json(sandbox, "courses.json")
+    original = original_document["courses"][0]
+    backup_dir = sandbox / "backup" / "actions"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    old_backup = backup_dir / "courses.json.preexisting.json"
+    old_backup.write_text(json.dumps(original_document), encoding="utf-8")
+    backups_before = set(backup_dir.glob("courses.json.*.json"))
 
     result = _dispatch(sandbox, "update_course", id=original["id"], location="B302")
 
@@ -219,7 +225,8 @@ def test_update_course_preserves_omitted_fields_and_creates_backup(sandbox) -> N
     assert course["time_slots"][0] == {"start": 2, "end": 3, "location": "B302"}
     for field in ("id", "name", "day_of_week", "weeks", "teacher", "week_parity"):
         assert course[field] == original[field], field
-    backups = list((sandbox / "backup" / "actions").glob("courses.json.*.json"))
+    backups = set(backup_dir.glob("courses.json.*.json")) - backups_before
+    assert backups, "Course update did not create a new backup"
     assert any(json.loads(path.read_text(encoding="utf-8"))["courses"][0] == original
                for path in backups)
 

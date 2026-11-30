@@ -208,20 +208,61 @@ def test_ui_token_baseline_guards_against_new_debt() -> None:
         assert not grown, f"这些文件的 {kind} 新增了：{grown}"
 
 
-def test_dialog_shell_caps_height_and_scrolls(qapp) -> None:
+def test_dialog_shell_caps_height_and_scrolls(qapp, monkeypatch) -> None:
     """⚠ U9 回归：长弹窗要**限高 + 中间滚动**，否则屏幕不够高时底部按钮够不着。"""
-    from PySide6.QtWidgets import QScrollArea
+    from types import SimpleNamespace
 
-    from src.ui.widgets.dialog_shell import MAX_HEIGHT_RATIO, DialogShell
+    from PySide6.QtCore import QPoint, QRect
+    from PySide6.QtWidgets import QAbstractButton, QLabel, QScrollArea, QWidget
 
+    from src.ui.widgets.dialog_shell import DialogShell
+
+    screen_height = 600
+    screen = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 800, screen_height))
+    monkeypatch.setattr(DialogShell, "screen", lambda _self: screen)
     dlg = DialogShell(title="测试", min_width=320)
-    assert dlg.findChild(QScrollArea) is not None, "内容区必须可滚动"
-    assert dlg.buttons is not None, "按钮行固定在外壳上"
+    tall_content = QWidget()
+    tall_content.setMinimumHeight(screen_height * 3)
+    bottom_label = QLabel("内容底部")
+    dlg.body.addWidget(tall_content)
+    dlg.body.addWidget(bottom_label)
+    dlg.resize(360, screen_height)
+    dlg.show()
+    qapp.processEvents()
 
-    screen = qapp.primaryScreen()
-    assert screen is not None
-    cap = int(screen.availableGeometry().height() * MAX_HEIGHT_RATIO)
-    assert dlg.maximumHeight() <= cap + 1, "必须限高"
+    # 固定屏幕 600 × 85%，不从生产常量推导期望，避免错误比例同步蒙混过关。
+    assert dlg.maximumHeight() == 510, "必须按可用屏幕高度限高"
+    assert 0 < dlg.height() <= 510
+    scroll = dlg.findChild(QScrollArea)
+    assert scroll is not None, "内容区必须可滚动"
+    assert dlg.buttons is not None, "必须有固定按钮行"
+    assert scroll.isAncestorOf(bottom_label), "长内容必须放在滚动区内"
+    assert not scroll.isAncestorOf(dlg.buttons), "按钮行不能随内容滚动"
+    buttons = dlg.buttons.findChildren(QAbstractButton)
+    assert len(buttons) == 2, "确认和取消按钮都必须可达"
+    button_rects = [QRect(btn.mapTo(dlg, QPoint()), btn.size()) for btn in buttons]
+    bar = scroll.verticalScrollBar()
+    assert bar.isVisible() and bar.isEnabled(), "长内容必须允许用户滚动"
+    assert bar.maximum() > bar.minimum(), "必须实际产生滚动范围"
+
+    for position in (bar.minimum(), bar.maximum()):
+        bar.setValue(position)
+        qapp.processEvents()
+        assert bar.value() == position
+        row_rect = QRect(dlg.buttons.mapTo(dlg, QPoint()), dlg.buttons.size())
+        scroll_rect = QRect(scroll.mapTo(dlg, QPoint()), scroll.size())
+        assert dlg.rect().contains(row_rect), "按钮行必须完整位于弹窗内"
+        assert row_rect.top() > scroll_rect.bottom(), "按钮行必须位于滚动区下方"
+        current_rects = [QRect(btn.mapTo(dlg, QPoint()), btn.size()) for btn in buttons]
+        assert current_rects == button_rects, "滚动不得移动按钮"
+        for btn, rect in zip(buttons, current_rects, strict=True):
+            assert btn.isVisibleTo(dlg) and btn.isEnabled()
+            assert not rect.isEmpty() and row_rect.contains(rect), "按钮不能被裁切"
+        bottom_rect = QRect(bottom_label.mapTo(scroll.viewport(), QPoint()), bottom_label.size())
+        if position == bar.minimum():
+            assert bottom_rect.top() >= scroll.viewport().height(), "起点必须有屏外内容"
+        else:
+            assert scroll.viewport().rect().contains(bottom_rect), "终点必须能看到底部内容"
 
 
 def test_flow_grid_reports_height_for_width(qapp) -> None:

@@ -38,16 +38,21 @@ def test_approve_returns_the_ui_gesture() -> None:
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     broker.attach()
     seen: list[ai_approval.ApprovalRequest] = []
+    issued: list[str] = []
 
     def approve(request: ai_approval.ApprovalRequest) -> None:
         seen.append(request)
-        broker.resolve(request.request_id, True, broker.issue_gesture())
+        gesture = broker.issue_gesture()
+        issued.append(gesture)
+        broker.resolve(request.request_id, True, gesture)
 
     broker.approval_requested.connect(approve)
     outcome = broker.request(_request(broker))
     assert outcome.granted is True and outcome.reason == ai_approval.APPROVED
     assert len(outcome.gesture_id) == 16
-    assert seen and seen[0].object_label == "布洛芬"
+    assert issued == [outcome.gesture_id]
+    assert len(seen) == 1
+    assert seen[0].object_label == "布洛芬"
     assert broker.pending == 0
 
 
