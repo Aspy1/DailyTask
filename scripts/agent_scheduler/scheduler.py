@@ -59,7 +59,7 @@ class Scheduler:
                  dry_run: bool = False, ratio_alert: bool = True,
                  dashboard_port: int = 0,
                  idle_probe: bool = False, probe_interval: int = 300,
-                 probe_timeout: int = 180) -> None:
+                 probe_timeout: int = 180, runner: Path | None = None) -> None:
         self.manifest = manifest
         self.state_path = state
         self.log_path = log_path
@@ -75,6 +75,7 @@ class Scheduler:
         self.dry_run = dry_run
         self.ratio_alert = ratio_alert
         self.dashboard_port = dashboard_port
+        self.runner = runner or RUNNER
         self.idle_probe = idle_probe
         self.probe_interval = max(30, probe_interval)
         self.probe_timeout = probe_timeout
@@ -307,7 +308,7 @@ class Scheduler:
         env = os.environ.copy()
         env["RELAY_KEY"] = self.key
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-               "-File", str(RUNNER), "-JobDir", job["dir"], "-Name", f"xj{job['id']}"]
+               "-File", str(self.runner), "-JobDir", job["dir"], "-Name", f"xj{job['id']}"]
         proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=CREATE_NO_WINDOW)
@@ -459,6 +460,7 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-ratio-alert", action="store_true")
     parser.add_argument("--dashboard-port", type=int, default=0)
+    parser.add_argument("--runner", type=Path, default=RUNNER)
     parser.add_argument("--idle-probe", action="store_true",
                         help="闲置时先心跳探测，通过才派活；连续零产出自动进入闲置")
     parser.add_argument("--probe-interval", type=int, default=300,
@@ -472,7 +474,7 @@ def main() -> None:
               args.remind_every, args.remind_dir, args.alert_file,
               args.pause_file, args.dry_run, not args.no_ratio_alert,
               args.dashboard_port, args.idle_probe, args.probe_interval,
-              args.probe_timeout).run()
+              args.probe_timeout, args.runner).run()
 
 
 if __name__ == "__main__":
