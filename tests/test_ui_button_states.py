@@ -1,3 +1,4 @@
+# ruff: noqa: B905, PLR0915, RUF005, RUF007, S314
 """UI 审查 U1 / U4 的回归守卫（`dev-logs/2026-10-18-UI审查整改第一批.md`）。
 
 - **U1**：自绘按钮的伪状态必须从**选择器**里读。原来正则把选择器丢掉，于是每个块都落进
@@ -105,48 +106,124 @@ def test_markdown_escapes_user_html() -> None:
     """⚠ U3 的一半：用户正文里的 `<b>` 不能被当成标签渲染。"""
     from src.ui.components.ai_panel import _md_to_html
 
-    assert "&lt;b&gt;" in _md_to_html("<b>不是标签</b>")
+    rendered = _md_to_html("<b>不是标签</b>")
+    assert "&lt;b&gt;不是标签&lt;/b&gt;" in rendered
+    assert "<b>" not in rendered
+    assert "</b>" not in rendered
     assert "<b>粗</b>" in _md_to_html("**粗**")
 
 
-def test_instance_thresholds_use_or_semantics() -> None:
-    """⚠ 用户用例表第 4 条：分件阈值是 **or** —— 任意一件到下限，整条就告急。
+class TestInventoryThresholds:
+    """库存阈值的纯模型回归，与 UI 控件测试隔离。"""
 
-    "0.5 的笔芯还有 12 根、0.4 的还有 4 根，任意一种剩 2 根时提醒我补货"。
-    """
-    from src.models.inventory import InventoryModel
+    @pytest.fixture(autouse=True)
+    def _drop_widgets_created_here(self) -> None:
+        """覆盖模块 UI 清理夹具：模型用例不造控件，也不应隐式创建 qapp。"""
 
-    item = {"id": "i_001", "name": "笔芯", "quantity": 16, "min_quantity": 1,
-            "instances": [{"tags": ["0.5"], "quantity": 12, "min_doses": 2},
-                          {"tags": ["0.4"], "quantity": 4, "min_doses": 2}]}
-    assert InventoryModel.derive_status(item) == "充足", "12 / 4 都在下限之上"
+    @pytest.mark.parametrize("reverse_instances", [False, True], ids=["forward", "reversed"])
+    @pytest.mark.parametrize(
+        ("quantity", "min_quantity", "part_quantity", "expected"),
+        [
+            pytest.param(16, 1, 4, "充足", id="all-healthy"),
+            pytest.param(16, 1, 2, "不足", id="part-at-threshold"),
+            pytest.param(16, 1, 0, "需购", id="empty-part"),
+            pytest.param(1, 2, 4, "不足", id="low-total-healthy-parts"),
+            pytest.param(0, 1, 4, "需购", id="empty-total-healthy-parts"),
+            pytest.param(1, 2, 0, "需购", id="empty-part-beats-low-total"),
+            pytest.param(0, 1, 2, "需购", id="empty-total-beats-low-part"),
+        ],
+    )
+    def test_instance_thresholds_use_or_semantics(
+        self, reverse_instances: bool, quantity: int, min_quantity: int,
+        part_quantity: int, expected: str,
+    ) -> None:
+        """任意位置的分件到下限即告急；整条与分件冲突时取更严重的状态。
 
-    item["instances"][1]["quantity"] = 2
-    assert InventoryModel.derive_status(item) == "不足", "任意一件告急 → 整条告急"
+        保留分件恰等于 2 的边界，并交换顺序，防止只检查最后一个分件。
+        整条数量故意独立给定，确保充足分件不能掩盖整条告急，反之亦然。
+        """
+        from src.models.inventory import InventoryModel
 
-    item["instances"][1]["quantity"] = 0
-    assert InventoryModel.derive_status(item) == "需购"
+        instances = [{"tags": ["0.5"], "quantity": 12, "min_doses": 2},
+                     {"tags": ["0.4"], "quantity": part_quantity, "min_doses": 2}]
+        if reverse_instances:
+            instances.reverse()
+        item = {"id": "i_001", "name": "笔芯", "quantity": quantity,
+                "min_quantity": min_quantity, "instances": instances}
+        assert InventoryModel.derive_status(item) == expected
 
+    @pytest.mark.parametrize(
+        "instance_quantities",
+        [
+            pytest.param(None, id="instances-absent"),
+            pytest.param((), id="instances-empty"),
+            pytest.param((None, None), id="quantities-absent"),
+            pytest.param((None, 4), id="missing-before-healthy"),
+            pytest.param((4, None), id="healthy-before-missing"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("quantity", "min_quantity", "min_doses", "expected"),
+        [
+            pytest.param(2, 1, None, "充足", id="above-unit-threshold"),
+            pytest.param(1, 1, None, "充足", id="at-unit-threshold"),
+            pytest.param(1, 2, None, "不足", id="below-unit-threshold"),
+            pytest.param(0, 1, None, "需购", id="empty-total"),
+            pytest.param(1, 1, 1, "不足", id="at-dose-threshold"),
+            pytest.param(2, 1, 1, "充足", id="above-dose-threshold"),
+        ],
+    )
+    def test_instance_without_quantity_follows_the_item(
+        self, instance_quantities: tuple[int | None, ...] | None,
+        quantity: int, min_quantity: int, min_doses: int | None, expected: str,
+    ) -> None:
+        """缺数量、缺 instances 和混合健康分件都不能改变整条状态。
 
-def test_instance_without_quantity_follows_the_item() -> None:
-    """没写数量的件跟整条一致（老数据/普通 instances 不受影响）。"""
-    from src.models.inventory import InventoryModel
+        单位级下限是严格小于；片级下限则包含相等，分别守住两种边界。
+        """
+        from src.models.inventory import InventoryModel
 
-    item = {"id": "i_001", "name": "充电线", "quantity": 2, "min_quantity": 1,
-            "instances": [{"tags": ["Type-C"]}, {"tags": ["Lightning"]}]}
-    assert InventoryModel.derive_status(item) == "充足"
+        item = {"id": "i_001", "name": "充电线", "quantity": quantity,
+                "min_quantity": min_quantity}
+        if min_doses is not None:
+            item["min_doses"] = min_doses
+        if instance_quantities is not None:
+            item["instances"] = [
+                {"tags": [tag], **({"quantity": count} if count is not None else {})}
+                for tag, count in zip(("Type-C", "Lightning"), instance_quantities)
+            ]
+        assert InventoryModel.derive_status(item) == expected
 
-    item["quantity"] = 0
-    assert InventoryModel.derive_status(item) == "需购"
+    @pytest.mark.parametrize("reverse_instances", [False, True], ids=["forward", "reversed"])
+    @pytest.mark.parametrize(
+        ("quantity", "min_quantity"),
+        [
+            pytest.param(2, 1, id="above-unit-threshold"),
+            pytest.param(1, 1, id="at-unit-threshold"),
+            pytest.param(1, 2, id="below-unit-threshold"),
+            pytest.param(0, 1, id="empty-total"),
+        ],
+    )
+    def test_instance_explicit_zero_is_not_missing_quantity(
+        self, reverse_instances: bool, quantity: int, min_quantity: int,
+    ) -> None:
+        """显式零与缺数量不同；即使整条充足或恰达下限，也必须需购。"""
+        from src.models.inventory import InventoryModel
 
+        instances = [{"tags": ["Type-C"]}, {"tags": ["Lightning"], "quantity": 0}]
+        if reverse_instances:
+            instances.reverse()
+        item = {"id": "i_001", "name": "充电线", "quantity": quantity,
+                "min_quantity": min_quantity, "instances": instances}
+        assert InventoryModel.derive_status(item) == "需购"
 
-def test_instance_remainder_does_not_leak_from_the_item() -> None:
-    """⚠ 单件算状态时不能被整条的 `remaining_doses` 串味。"""
-    from src.models.inventory import InventoryModel
+    def test_instance_remainder_does_not_leak_from_the_item(self) -> None:
+        """⚠ 单件算状态时不能被整条的 `remaining_doses` 串味。"""
+        from src.models.inventory import InventoryModel
 
-    item = {"id": "i_001", "name": "笔芯", "quantity": 1, "remaining_doses": 99,
-            "instances": [{"tags": ["0.5"], "quantity": 1, "min_doses": 2}]}
-    assert InventoryModel.derive_status(item) == "不足", "按单件自己的 1 算，不是整条的 99"
+        item = {"id": "i_001", "name": "笔芯", "quantity": 1, "remaining_doses": 99,
+                "instances": [{"tags": ["0.5"], "quantity": 1, "min_doses": 2}]}
+        assert InventoryModel.derive_status(item) == "不足", "按单件自己的 1 算，不是整条的 99"
 
 
 def test_control_specs_live_in_tokens() -> None:
@@ -436,59 +513,192 @@ def test_course_table_columns_have_a_readable_minimum(qapp) -> None:
 
 
 def test_habit_card_grows_instead_of_clipping(qapp) -> None:
-    """⚠ U6 回归：习惯卡是**最小**高度（原来固定 135 → 长标题/多标签被硬裁）。"""
+    """⚠ U6 回归：窄宽度下长内容必须实际长高，标题、描述和状态标签均不可裁切。"""
+    from PySide6.QtCore import QPoint, QRect, Qt
+    from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+
     from src.ui.panels.habit_panel import CARD_MIN_HEIGHT, _HabitCard
 
-    card = _HabitCard({"id": "h1", "name": "很长很长很长的习惯名字" * 4,
-                       "schedule": {"type": "daily"}}, active=True, done=False)
-    assert card.minimumHeight() == CARD_MIN_HEIGHT
-    assert card.maximumHeight() > CARD_MIN_HEIGHT, "不能再是固定高度"
+    short_name = "阅读"
+    long_name = "很长很长很长的习惯名字" * 8
+    task_names = ["阅读并整理本章重点内容" * 4, "记录练习中的疑问和心得" * 4]
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    width = 320
+    host.setFixedWidth(width)
+    cards = []
+    for hid, name, tasks in (("h_short", short_name, []),
+                             ("h_long", long_name, task_names)):
+        card = _HabitCard({"id": hid, "name": name, "schedule": {"type": "daily"},
+                           "attached_tasks": [{"name": task} for task in tasks]},
+                          active=True, done=False)
+        layout.addWidget(card)
+        cards.append(card)
+    host.ensurePolished()
+    required_height = layout.heightForWidth(width)
+    assert required_height > 0, "布局必须按受控宽度计算长文本所需高度"
+    host.resize(width, required_height)
+    host.show()
+    qapp.processEvents()
+
+    short_card, long_card = cards
+    assert long_card.height() > short_card.height() >= 135, "长内容必须实际长高且保留有效下限"
+    for card, name in zip(cards, (short_name, long_name), strict=True):
+        assert card.minimumHeight() == CARD_MIN_HEIGHT
+        assert card.maximumHeight() > CARD_MIN_HEIGHT, "不能再是固定高度"
+        assert card.isVisibleTo(host) and card.width() == width
+        labels = [label for label in card.findChildren(QLabel) if label.isVisibleTo(card)]
+        title = next(label for label in labels if label.text() == name)
+        assert title.wordWrap(), "长标题必须允许换行，而不是靠加宽或省略隐藏内容"
+        assert len(labels) >= 3, "标题、描述和状态标签都必须可见"
+        for label in labels:
+            label_rect = QRect(label.mapTo(card, QPoint()), label.size())
+            assert not label_rect.isEmpty() and card.contentsRect().contains(label_rect), (
+                f"文本子控件超出卡片：{label.text()!r}")
+            flags = int(label.alignment())
+            if label.wordWrap():
+                flags |= int(Qt.TextFlag.TextWordWrap)
+                assert label.height() >= label.heightForWidth(label.width()), (
+                    f"换行文本高度不足：{label.text()!r}")
+            text_rect = label.fontMetrics().boundingRect(label.contentsRect(), flags, label.text())
+            assert label.contentsRect().contains(text_rect), (
+                f"文字被裁切：{label.text()!r}，需要 {text_rect}，实际 {label.contentsRect()}")
+
+    long_labels = long_card.findChildren(QLabel)
+    assert any(all(task in label.text() for task in task_names) for label in long_labels), (
+        "长描述必须保留两个关联任务的完整内容")
 
 
-def test_flow_grid_divides_available_width(qapp) -> None:
-    """⚠ U6 回归：流式网格按可用宽度**均分**（原来每项固定宽 → 右侧留一大片空白）。"""
+@pytest.mark.parametrize("spacing", [0, 12, 19])
+def test_flow_grid_divides_available_width(qapp, spacing) -> None:
+    """⚠ U6 回归：真实 resize 后均分余宽，坐标、间距、整数余数和边界必须精确。"""
     from PySide6.QtWidgets import QWidget
 
     from src.ui.widgets.flow_grid import FlowGrid
 
     grid = FlowGrid(min_item_width=200)
-    grid.resize(900, 400)
+    grid.setSpacing(spacing)
+    children = []
     for _ in range(3):
         child = QWidget(grid)
         child.setMinimumHeight(100)
         child.show()
-    grid._layout_children()
+        children.append(child)
+    grid.resize(750, 400)
+    grid.show()
+    qapp.processEvents()
+    assert grid.isVisible()
 
-    kids = [c for c in grid.children() if isinstance(c, QWidget)]
-    widths = {c.width() for c in kids}
-    assert len(widths) == 1, "同一行应等宽"
-    assert widths.pop() > 200, "余宽要摊开，不是每项固定 200"
+    # 列数由独立的 200px 下限手算；不调用私有布局或从生产 metrics 取期望。
+    # 750~752px 在这些间距下恰为三列；覆盖除以 3 的全部余数，再跨换行阈值收窄并恢复。
+    for width, columns in (
+        (750, 3), (751, 3), (752, 3),
+        (600 + 2 * spacing, 3), (600 + 2 * spacing - 1, 2),
+        (400 + spacing, 2), (400 + spacing - 1, 1),
+        (200, 1), (750, 3),
+    ):
+        grid.resize(width, 400)
+        qapp.processEvents()
+        assert grid.width() == width, "用例必须实际到达目标宽度"
+        item_width, remainder = divmod(width - (columns - 1) * spacing, columns)
+        rects = [child.geometry() for child in children]
+        for index, (child, rect) in enumerate(zip(children, rects, strict=True)):
+            row, column = divmod(index, columns)
+            assert child.isVisibleTo(grid)
+            assert rect.width() == item_width >= 200, f"width={width}, spacing={spacing}: {rect}"
+            assert rect.height() == 100
+            assert (rect.x(), rect.y()) == (
+                column * (item_width + spacing), row * (100 + spacing)
+            ), f"width={width}, spacing={spacing}: 子项位置错误 {rect}"
+            assert grid.contentsRect().contains(rect), f"子项不能溢出或被裁切：{rect}"
+
+        first_row = rects[:columns]
+        assert len({rect.y() for rect in first_row}) == 1, "整行子项必须处于同一行"
+        for left, right in zip(first_row, first_row[1:]):
+            assert right.left() - left.right() - 1 == spacing, "间距必须精确且不能重叠"
+        assert sum(rect.width() for rect in first_row) + (columns - 1) * spacing == width - remainder
+        # 所有列同宽、向下取整；右边只允许留下不足一列数的整数余数。
+        assert width - (first_row[-1].right() + 1) == remainder
+        assert 0 <= remainder < columns
+        rows = (len(children) + columns - 1) // columns
+        assert grid.minimumHeight() == rows * (100 + spacing), "行高和底部留白必须精确"
 
 
 def test_toggle_switch_is_keyboard_operable(qapp) -> None:
-    """⚠ U7 回归：开关不能只有鼠标路径（原来是 `QWidget` + 默认 `NoFocus`）。
+    """⚠ U7 回归：真实 Tab 导航及键盘投递必须能切换，禁用/无关按键不能切换。
 
-    顺带钉住另一条：`setChecked()` 是程序性赋值，**不发** `toggled`
-    —— 否则"从数据刷新界面"会反过来触发写回（`R-008` 那类回环）。
+    `setChecked()` 必须实际赋值且不发 `toggled`，避免刷新界面触发写回（R-008）。
     """
     from PySide6.QtCore import Qt
-    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QLineEdit, QVBoxLayout, QWidget
 
     from src.ui.widgets.toggle_switch import ToggleSwitch
 
-    sw = ToggleSwitch()
+    window = QWidget()
+    layout = QVBoxLayout(window)
+    before = QLineEdit(window)
+    sw = ToggleSwitch(window)
+    after = QLineEdit(window)
+    for widget in (before, sw, after):
+        layout.addWidget(widget)
+    QWidget.setTabOrder(before, sw)
+    QWidget.setTabOrder(sw, after)
     assert sw.focusPolicy() == Qt.FocusPolicy.StrongFocus, "Tab 必须能到"
     assert sw.accessibleName(), "至少有个无障碍名字"
+    assert sw.isChecked() is False
 
     seen: list[bool] = []
     sw.toggled.connect(seen.append)
-    sw.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Space,
-                               Qt.KeyboardModifier.NoModifier))
+    window.show()
+    window.activateWindow()
+    before.setFocus(Qt.FocusReason.TabFocusReason)
+    qapp.processEvents()
+    assert qapp.focusWidget() is before
+    QTest.keyClick(before, Qt.Key.Key_Tab)
+    qapp.processEvents()
+    assert qapp.focusWidget() is sw and sw.hasFocus(), "必须能通过真实 Tab 获得焦点"
+    assert sw.isChecked() is False and seen == [], "仅聚焦不能触发切换"
+
+    # 通过 Qt 分发按下/释放事件，不直接调用 keyPressEvent。
+    QTest.keyClick(qapp.focusWidget(), Qt.Key.Key_Space)
+    qapp.processEvents()
     assert sw.isChecked() is True
-    assert seen == [True], "用户操作要发信号"
+    assert seen == [True], "一次用户操作必须恰好发一次信号"
 
     sw.setChecked(False)
+    assert sw.isChecked() is False, "程序性赋值必须真正复位，空实现不能通过"
     assert seen == [True], "程序性 setChecked 不该发信号"
+    sw.setChecked(True)
+    assert sw.isChecked() is True, "程序性赋值也必须能置为开启"
+    assert seen == [True], "程序性置为开启也不该发信号"
+
+    QTest.keyClick(qapp.focusWidget(), Qt.Key.Key_Space)
+    qapp.processEvents()
+    assert sw.isChecked() is False, "第二次 Space 必须能从开启切回关闭"
+    assert seen == [True, False], "信号必须逐次记录用户切换后的状态"
+
+    QTest.keyClick(qapp.focusWidget(), Qt.Key.Key_A)
+    qapp.processEvents()
+    assert sw.isChecked() is False
+    assert seen == [True, False], "无关按键不得切换或发信号"
+
+    sw.setEnabled(False)
+    qapp.processEvents()
+    assert not sw.isEnabled()
+    QTest.keyClick(sw, Qt.Key.Key_Space)
+    qapp.processEvents()
+    assert sw.isChecked() is False
+    assert seen == [True, False], "禁用时即使投递 Space 也不得切换或发信号"
+
+    before.setFocus(Qt.FocusReason.TabFocusReason)
+    qapp.processEvents()
+    assert qapp.focusWidget() is before
+    QTest.keyClick(before, Qt.Key.Key_Tab)
+    qapp.processEvents()
+    assert qapp.focusWidget() is after, "Tab 应跳过禁用开关"
+    assert sw.isChecked() is False and seen == [True, False]
 
 
 def test_qt_standard_buttons_are_localized(qapp) -> None:
@@ -524,36 +734,88 @@ def test_font_factory_uses_pixels_not_points() -> None:
     assert f.pointSize() == -1, "不该同时设 point（两套单位会打架）"
 
 
-def test_ai_history_is_rebuilt_on_theme_change(qapp) -> None:
-    """⚠ U3 回归：历史消息的配色写在 HTML 里，换主题必须重画。
+@pytest.fixture
+def _ai_history_light_theme(qapp) -> Iterator[None]:
+    """只供历史重绘用例使用；初始化或断言失败也恢复调用前的主题。"""
+    from src.ui.styles import theme
 
-    原实现把颜色烤进 HTML 就丢了原文，`refresh_theme` 只改外壳 QSS →
-    浅色下建的消息切到深色后仍是深色字。
-    """
+    original_mode = theme.get_mode()
+    try:
+        theme.switch_theme("light")
+        yield
+    finally:
+        theme.switch_theme(original_mode)
+
+
+def test_ai_history_is_rebuilt_on_theme_change(qapp, _ai_history_light_theme) -> None:
+    """⚠ U3 回归：逐轮保留各角色历史，并在对应消息块上替换旧配色。"""
+    from xml.etree import ElementTree
+
     from src.ui.components.ai_panel import AIPanel
     from src.ui.styles import theme
 
     panel = AIPanel()
-    panel.append_message("user", "你好")
-    assert "你好" in panel._chat_label.text()
+    panel.append_message("user", "你好，保留用户历史")
+    panel.append_message("ai", "这是已经收到的回复")
+    panel.append_message("ai", "正在等待下一条回复", is_placeholder=True)
+    expected_messages = (
+        ("你好，保留用户历史", {"background-color": "accent", "color": "fg_on_fill"}),
+        ("这是已经收到的回复", {"color": "fg_primary", "border-left": "border"}),
+        ("正在等待下一条回复", {"color": "fg_hint", "border-left": "accent"}),
+    )
 
-    theme.switch_theme("dark")
-    panel.refresh_theme()
-    # 断言用的是**当前**主题的色 —— 修之前这里还是浅色那份（原文被丢了）
-    assert theme.get_colors()["accent"] in panel._chat_label.text()
-    theme.switch_theme("light")
-    panel.refresh_theme()
-    assert theme.get_colors()["accent"] in panel._chat_label.text()
+    previous_colors = None
+    for mode in ("light", "dark", "light"):
+        if theme.get_mode() != mode:
+            theme.switch_theme(mode)
+            panel.refresh_theme()
+        assert theme.get_mode() == mode
+        colors = theme.get_colors().copy()
+        # 样本正文无 HTML 标签；解析真实输出，不用生产渲染函数构造期望。
+        history = ElementTree.fromstring(f"<history>{panel._chat_label.text()}</history>")
+        assert len(history) == len(expected_messages), "历史不能被清空、遗漏或重复"
+        for block, (text, properties) in zip(history, expected_messages, strict=True):
+            message = block.find("div")
+            assert message is not None, "必须保留独立的消息块"
+            assert "".join(message.itertext()) == text, f"{mode} 下历史正文或顺序丢失"
+            declarations = [
+                tuple(part.strip().lower() for part in item.split(":", 1))
+                for item in message.attrib["style"].split(";") if item.strip()
+            ]
+            for property_name, token in properties.items():
+                values = [value for name, value in declarations if name == property_name]
+                color = colors[token].lower()
+                expected = f"2px solid {color}" if property_name == "border-left" else color
+                assert values == [expected], f"{mode} 下 {text!r} 的 {property_name} 未更新"
+                if previous_colors is not None and previous_colors[token] != colors[token]:
+                    assert all(previous_colors[token].lower() not in value for value in values), (
+                        f"{text!r} 的 {property_name} 仍含旧主题颜色")
+        previous_colors = colors
 
 
 def test_ai_placeholder_is_replaced_by_the_real_reply(qapp) -> None:
-    """占位消息在真回复到达时被替换（原来是拿 `<!--ph-->` 做字符串手术）。"""
+    """真回复只替换占位，独立历史消息及其顺序必须保留。"""
     from src.ui.components.ai_panel import AIPanel
 
     panel = AIPanel()
+    history = [
+        {"role": "user", "text": "之前的问题", "placeholder": False},
+        {"role": "ai", "text": "之前的回答", "placeholder": False},
+    ]
+    for message in history:
+        panel.append_message(message["role"], message["text"])
     panel.append_message("ai", "正在思考", is_placeholder=True)
-    assert "正在思考" in panel._chat_label.text()
+    before = panel._chat_label.text()
+    assert all(message["text"] in before for message in history)
+    assert "正在思考" in before
+    assert panel._messages == history + [
+        {"role": "ai", "text": "正在思考", "placeholder": True},
+    ]
 
     panel.append_message("ai", "答案")
     text = panel._chat_label.text()
     assert "答案" in text and "正在思考" not in text
+    assert text.index("之前的问题") < text.index("之前的回答") < text.index("答案")
+    assert panel._messages == history + [
+        {"role": "ai", "text": "答案", "placeholder": False},
+    ]

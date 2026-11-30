@@ -509,6 +509,16 @@ def test_worker_retries_on_empty_reply(qapp, sandbox) -> None:
     assert "好的，已经记上了" in results[-1][2]
     assert read_json(sandbox, "tasks.json")["tasks"][0]["title"] == "背包问题"
 
+    assert len(results) == 1, "重试期间不能提前报错或重复完成"
+    assert results[0][1] == [TASK_CMD]
+    assert len(read_json(sandbox, "tasks.json")["tasks"]) == 1
+    retry_messages = json.loads(provider.calls[1]["messages_snapshot"])
+    assert retry_messages[:-2] == [{"role": "user", "content": "记个作业"}]
+    assert retry_messages[-2] == {"role": "assistant", "content": ""}
+    assert retry_messages[-1]["role"] == "user"
+    assert "```sh 命令块" in retry_messages[-1]["content"]
+    assert "每轮最多 8 条" in retry_messages[-1]["content"]
+
 
 def test_worker_stops_after_repeated_empty_replies(qapp, sandbox) -> None:
     """一直空回复不能空转：**只重试一次**，然后**明确报错**（不是"完成"）。
@@ -522,17 +532,65 @@ def test_worker_stops_after_repeated_empty_replies(qapp, sandbox) -> None:
     assert len(provider.calls) == 2, "空回复只允许重试一次"
     assert results[-1][0] == "error", "连续空回复是失败，不是完成"
     assert "max_tokens" in results[-1][1], "报错要给出可操作的建议"
+    assert results == [("error", results[-1][1])], "不能先完成或重复报错"
+
+
+@pytest.mark.parametrize(("duration", "expected_calls"), [(90.0, 2), (91.0, 1)])
+def test_worker_empty_reply_obeys_soft_deadline(qapp, sandbox, monkeypatch,
+                                               duration: float, expected_calls: int) -> None:
+    """注入慢调用后的时钟；只检验软时限，旧例中的历史秒数不是当前性能数据。"""
+    from types import SimpleNamespace
+
+    from src.services import ai_service
+
+    elapsed = [0.0]
+    original_chat = _StubProvider.chat
+
+    def delayed_chat(provider: _StubProvider, *args: object, **kwargs: object) -> str:
+        reply = original_chat(provider, *args, **kwargs)
+        elapsed[0] += duration
+        return reply
+
+    monkeypatch.setattr(ai_service, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(_StubProvider, "chat", delayed_chat)
+    provider, events = _run(["", ""])
+    assert len(provider.calls) == expected_calls
+    assert len(events) == 1 and events[0][0] == "error"
+    assert "max_tokens" in events[0][1]
 
 
 # ── 截断 → 分批继续 ─────────────────────────────────────────
 
 def test_worker_asks_to_batch_when_truncated(qapp, sandbox) -> None:
-    """被截断的块：完整行先执行，然后要求模型分批继续。"""
-    provider, results = _run([f"```sh\n{TASK_CMD}", f"```sh\n{TASK_CMD}\n```", "都记上了"])
+    """无完整命令的截断触发分批提示，随后两批不同任务均须执行。"""
+    truncated_reply = "```sh\n"
+    first_batch = f"```sh\n{TASK_CMD}"
+    second_cmd = 'python scripts/actions.py add_task --title "拓扑排序" --due 2026-10-21'
+    second_batch = f"```sh\n{second_cmd}\n```"
+    # 先走无命令的截断续问；下一轮仍用未闭合块，保留完整命令行先执行的覆盖。
+    provider, results = _run([truncated_reply, first_batch, second_batch, "都记上了"])
 
-    assert len(provider.calls) == 3
-    assert results[-1][0] == "instr"
-    assert len(read_json(sandbox, "tasks.json")["tasks"]) == 2
+    assert len(provider.calls) == 4, "截断续问、两批命令及最终收尾各调用一次"
+    retry_messages = json.loads(provider.calls[1]["messages_snapshot"])
+    assert retry_messages[:-2] == json.loads(provider.calls[0]["messages_snapshot"])
+    assert retry_messages[-2] == {"role": "assistant", "content": truncated_reply}
+    assert retry_messages[-1]["role"] == "user"
+    nudge = retry_messages[-1]["content"]
+    assert "被输出上限截断" in nudge
+    assert "分批" in nudge
+    assert "每轮最多 8 条命令" in nudge
+
+    for call, reply in zip(provider.calls[2:], (first_batch, second_batch), strict=True):
+        messages = json.loads(call["messages_snapshot"])
+        assert messages[-2] == {"role": "assistant", "content": reply}
+        assert messages[-1]["role"] == "user"
+        assert messages[-1]["content"].startswith("[工具执行结果]\nOK")
+
+    assert len(results) == 1, "分批期间不能提前完成、重复完成或同时报错"
+    assert results[0][:2] == ("instr", [TASK_CMD, second_cmd])
+    assert "都记上了" in results[0][2]
+    tasks = read_json(sandbox, "tasks.json")["tasks"]
+    assert sorted(task["title"] for task in tasks) == sorted(["背包问题", "拓扑排序"])
 
 
 # ── 输出预算 ────────────────────────────────────────────────
@@ -587,13 +645,13 @@ def test_update_item_keeps_quantity(sandbox) -> None:
 # ── Provider：推理内容抢救 / 少想多做 ───────────────────────
 
 class _FakeMessage:
-    def __init__(self, content: str, reasoning: str = "") -> None:
+    def __init__(self, content: str | None, reasoning: str | None = "") -> None:
         self.content = content
         self.reasoning_content = reasoning
 
 
 class _FakeResponse:
-    def __init__(self, content: str, reasoning: str = "") -> None:
+    def __init__(self, content: str | None, reasoning: str | None = "") -> None:
         self.choices = [type("C", (), {
             "message": _FakeMessage(content, reasoning), "finish_reason": "stop"})()]
         self.usage = None
@@ -637,6 +695,38 @@ def test_content_empty_does_not_leak_reasoning() -> None:
     out = p.chat("sys", [{"role": "user", "content": "x"}], "m", 100, 0.3)
     assert out == "", "空 content 必须返回空，不得回落到推理文本"
     assert InstructionParser.parse(out) == [], "推理文本不得进入执行通道"
+
+
+@pytest.mark.parametrize("content", [None, "", " \n\t ", "正常正文。",
+                                     f"```sh\n{TASK_CMD}\n```"])
+@pytest.mark.parametrize("reasoning", [None, "", f"```sh\n{BAD_CMD}\n```"])
+def test_content_and_reasoning_remain_separate(content: str | None,
+                                               reasoning: str | None) -> None:
+    """空白正文保持原样；只允许正文中的命令进入解析器。"""
+    from src.services.ai_service import InstructionParser
+
+    p, calls = _provider([_FakeResponse(content, reasoning)])
+    out = p.chat("sys", [{"role": "user", "content": "x"}], "m", 100, 0.3)
+
+    assert out == (content or "")
+    assert len(calls.calls) == 1
+    expected = [TASK_CMD] if content and TASK_CMD in content else []
+    assert InstructionParser.parse(out) == expected
+
+
+@pytest.mark.parametrize("content", [None, "", " \n\t ", "正常正文。"])
+def test_content_without_reasoning_attribute(content: str | None) -> None:
+    from src.services.ai_service import InstructionParser
+
+    response = _FakeResponse(content)
+    del response.choices[0].message.reasoning_content
+    p, calls = _provider([response])
+
+    out = p.chat("sys", [], "m", 100, 0.3)
+
+    assert out == (content or "")
+    assert InstructionParser.parse(out) == []
+    assert len(calls.calls) == 1
 
 
 def test_worker_reports_empty_reply_as_error(qapp) -> None:

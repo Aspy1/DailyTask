@@ -1,4 +1,4 @@
-# ruff: noqa: ANN001, ANN201, S603, S607
+# ruff: noqa: S603
 """Keep the Claude proxy listening on 8787; restart it if it dies."""
 
 import contextlib
@@ -13,9 +13,8 @@ HOST, PORT = "127.0.0.1", 8787
 
 
 def alive() -> bool:
-    with contextlib.suppress(OSError):
-        with socket.create_connection((HOST, PORT), timeout=2):
-            return True
+    with contextlib.suppress(OSError), socket.create_connection((HOST, PORT), timeout=2):
+        return True
     return False
 
 

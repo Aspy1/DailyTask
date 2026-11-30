@@ -13,6 +13,7 @@ import json
 import re
 from copy import deepcopy
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -192,57 +193,180 @@ def test_add_course_rejects_each_wrong_field(sandbox, changes, slot, label) -> N
 
 
 def test_add_plan_verifies_the_date_it_wrote_to(sandbox) -> None:
-    """计划按**日期**分组：验收必须读 `--date` 那天，而不是"任何计划列表"。"""
-    tomorrow = (datetime.now() + timedelta(days=1)).date().isoformat()
-    command = (f'python scripts/actions.py add_plan --date {tomorrow} '
-               f'--title 背单词 --slot 2')
-
-    state, detail = _check(sandbox, command)
-
-    assert state == ai_verify.VERIFIED, detail
-    assert tomorrow in detail, detail
-
-
-def test_add_plan_reports_mismatch_when_written_to_another_day(sandbox) -> None:
-    tomorrow = (datetime.now() + timedelta(days=1)).date().isoformat()
-    command = f'python scripts/actions.py add_plan --date {tomorrow} --title 背单词 --slot 2'
+    """固定日期，精确核对 slot=2；异日同标题、不同节次的计划不得干扰。"""
+    day, other_day = "2026-12-02", "2026-12-03"
+    _run(f'python scripts/actions.py add_plan --date {other_day} --title 背单词 --slot 1')
+    other_plans = deepcopy(read_json(sandbox, "daily_logs.json")["plans"][other_day])
+    command = f'python scripts/actions.py add_plan --date {day} --title 背单词 --slot 2'
     before = ai_verify.observe(command, sandbox)
-    _run(command)
-    _move_plans(sandbox, tomorrow, "2001-01-01")
+    assert before == {"count": 0}, before
 
-    state, detail = ai_verify.check(command, before, "OK add_plan 背单词", sandbox)
-
-    assert state == ai_verify.MISMATCH, detail
-
-
-def test_add_habit_verifies_schedule_and_duration(sandbox) -> None:
-    command = 'python scripts/actions.py add_habit --name 跑步 --schedule "daily/2" --duration 30'
-    state, detail = _check(sandbox, command)
-
-    assert state == ai_verify.VERIFIED, detail
-    assert "daily" in detail and "30" in detail, detail
-
-
-def test_add_habit_reports_a_wrong_schedule(sandbox) -> None:
-    """周期写错必须报出来（原来只核名称）。"""
-    command = 'python scripts/actions.py add_habit --name 跑步 --schedule "daily/2"'
-    before = ai_verify.observe(command, sandbox)
     out = _run(command)
-    habit_id = out.partition(" | ")[0].split()[2]
-    _rewrite_habit(sandbox, habit_id, {"schedule": {"type": "weekly", "days": [1, 3]}})
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert out == f"OK add_plan | {day} | slot=2 | 背单词", out
+    assert state == ai_verify.VERIFIED, detail
+    assert detail == f"{day} 的计划「背单词」已写入（第 2 节）", detail
+    plans = read_json(sandbox, "daily_logs.json")["plans"]
+    assert set(plans) == {day, other_day}
+    assert [(plan["title"], plan["time_slot"]) for plan in plans[day]] == [("背单词", 2)]
+    assert plans[other_day] == other_plans
+
+
+@pytest.mark.parametrize("corruption", ["wrong_date", "wrong_slot", "other_day_only"])
+def test_add_plan_reports_mismatch_when_written_to_another_day(sandbox, corruption) -> None:
+    """异日同名计划不得掩盖本次实际回执对应日期的写入错误。"""
+    day, other_day = "2026-12-02", "2026-12-03"
+    _run(f'python scripts/actions.py add_plan --date {other_day} --title 背单词 --slot 2')
+    other_plans = deepcopy(read_json(sandbox, "daily_logs.json")["plans"][other_day])
+    command = f'python scripts/actions.py add_plan --date {day} --title 背单词 --slot 2'
+    before = ai_verify.observe(command, sandbox)
+    assert before == {"count": 0}, before
+    out = _run(command)
+    assert out == f"OK add_plan | {day} | slot=2 | 背单词", out
+    state, detail = ai_verify.check(command, before, out, sandbox)
+    assert state == ai_verify.VERIFIED, detail
+
+    payload = read_json(sandbox, "daily_logs.json")
+    plans = payload["plans"]
+    if corruption == "wrong_date":
+        plans["2026-12-04"] = plans.pop(day)
+    elif corruption == "wrong_slot":
+        plans[day][0]["time_slot"] = 3
+    else:
+        # 目标日期仍有新增项，防止仅凭条数检查就掩盖跨日误匹配。
+        plans[day][0]["title"] = "其他计划"
+    (sandbox / "daily_logs.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     state, detail = ai_verify.check(command, before, out, sandbox)
 
     assert state == ai_verify.MISMATCH, detail
+    assert day in detail, detail
+    if corruption == "wrong_slot":
+        assert "节次" in detail, detail
+    assert read_json(sandbox, "daily_logs.json")["plans"][other_day] == other_plans
+
+
+def test_add_habit_verifies_schedule_and_duration(sandbox) -> None:
+    command = 'python scripts/actions.py add_habit --name 跑步 --schedule "daily/2" --duration 30'
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert state == ai_verify.VERIFIED, detail
+    habit_id = out.partition(" | ")[0].split()[2]
+    habits = [habit for habit in read_json(sandbox, "habits.json")["habits"]
+              if habit["id"] == habit_id]
+    assert len(habits) == 1
+    assert habits[0]["schedule"] == {"type": "daily", "times_per_day": 2}
+    assert habits[0]["duration_minutes"] == 30
+    assert detail == "习惯「跑步」已写入（周期 daily/2 · 30 分钟）", detail
+
+
+@pytest.mark.parametrize(("changes", "label"), [
+    ({"schedule": {"type": "daily", "times_per_day": 1}}, "周期"),
+    ({"duration_minutes": 45}, "时长"),
+    ({"duration_minutes": 130}, "时长"),
+])
+def test_add_habit_rejects_each_wrong_schedule_or_duration(sandbox, changes, label) -> None:
+    """daily/1、错误时长不能被名称或其他数字中的 30 掩盖。"""
+    command = 'python scripts/actions.py add_habit --name 跑步30 --schedule "daily/2" --duration 30'
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    state, detail = ai_verify.check(command, before, out, sandbox)
+    assert state == ai_verify.VERIFIED, detail
+    assert detail == "习惯「跑步30」已写入（周期 daily/2 · 30 分钟）", detail
+    habit_id = out.partition(" | ")[0].split()[2]
+    _rewrite_habit(sandbox, habit_id, changes)
+
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert state == ai_verify.MISMATCH, detail
+    assert label in detail, detail
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+@pytest.mark.parametrize(("changes", "expected_detail"), [
+    pytest.param({"schedule": {"type": "weekly", "days": [1, 3]}}, "周期是 weekly/1,3",
+                 id="wrong-schedule-type"),
+    pytest.param({"schedule": {"type": "daily", "times_per_day": 1}}, "周期是 daily/1",
+                 id="wrong-daily-interval"),
+    pytest.param({"duration_minutes": 45}, "时长是 45", id="wrong-duration"),
+])
+def test_add_habit_reports_a_wrong_schedule(sandbox, changes, expected_detail, reverse_order) -> None:
+    """真实回执定位目标习惯；非目标错误及其他字段的 MISMATCH 不得冒充。"""
+    other_out = _run('python scripts/actions.py add_habit --name 散步 '
+                     '--schedule "daily/9" --duration 90')
+    other_id = other_out.partition(" | ")[0].split()[2]
+    command = 'python scripts/actions.py add_habit --name 跑步 --schedule "daily/2" --duration 30'
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    habit_id = out.partition(" | ")[0].split()[2]
+    assert habit_id != other_id
+    expected = deepcopy(read_json(sandbox, "habits.json"))
+    assert {habit["id"] for habit in expected["habits"]} == {other_id, habit_id}
+    if reverse_order:
+        expected["habits"].reverse()
+        (sandbox / "habits.json").write_text(
+            json.dumps(expected, ensure_ascii=False, indent=2), encoding="utf-8")
+    state, detail = ai_verify.check(command, before, out, sandbox)
+    assert state == ai_verify.VERIFIED, detail
+    assert detail == "习惯「跑步」已写入（周期 daily/2 · 30 分钟）", detail
+    other = next(habit for habit in expected["habits"] if habit["id"] == other_id)
+    assert other["schedule"] == {"type": "daily", "times_per_day": 9}
+    assert other["duration_minutes"] == 90
+    habit = next(habit for habit in expected["habits"] if habit["id"] == habit_id)
+    assert habit["name"] == "跑步"
+    assert habit["schedule"] == {"type": "daily", "times_per_day": 2}
+    assert habit["duration_minutes"] == 30
+    habit.update(changes)
+    _rewrite_habit(sandbox, habit_id, changes)
+    assert read_json(sandbox, "habits.json") == expected
+
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert state == ai_verify.MISMATCH, detail
+    assert detail == expected_detail, detail
 
 
 def test_add_expense_verifies_amount_before_the_write(sandbox) -> None:
-    """金额是**钱**：写错就必须报出来（原来只核分类/链式比对）。"""
+    """金额是**钱**：回执必须是精确金额，不能只匹配数字子串。"""
     command = 'python scripts/actions.py add_expense --amount 25.5 --category food'
     state, detail = _check(sandbox, command)
 
     assert state == ai_verify.VERIFIED, detail
-    assert "25.5" in detail or "25.50" in detail
+    match = re.fullmatch(r"支出 ¥([0-9]+(?:\.[0-9]+)?)（\d{4}-\d{2}-\d{2}）已写入", detail)
+    assert match is not None, detail
+    assert Decimal(match.group(1)) == Decimal("25.5"), detail
+
+
+def test_add_expense_reports_mismatch_when_only_amount_is_wrong(sandbox) -> None:
+    """125.50 也含 25.5 子串，但仅金额错误就必须报 MISMATCH。"""
+    command = 'python scripts/actions.py add_expense --amount 25.5 --category food'
+    before = ai_verify.observe(command, sandbox)
+    out = _run(command)
+    state, detail = ai_verify.check(command, before, out, sandbox)
+    assert state == ai_verify.VERIFIED, detail
+
+    expense_id = out.partition(" | ")[0].split()[2]
+    payload = read_json(sandbox, "expenses.json")
+    original = deepcopy(payload)
+    records = [record for record in payload["records"] if record["id"] == expense_id]
+    assert len(records) == 1, expense_id
+    assert Decimal(str(records[0]["amount"])) == Decimal("25.5")
+    records[0]["amount"] = 125.5
+    (sandbox / "expenses.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert read_json(sandbox, "expenses.json") == payload
+
+    state, detail = ai_verify.check(command, before, out, sandbox)
+
+    assert state == ai_verify.MISMATCH, detail
+    assert detail == "支出记录里找不到这一笔", detail
+    assert read_json(sandbox, "expenses.json") == payload
+    records[0]["amount"] = 25.5
+    assert payload == original
 
 
 # ── 辅助：在磁盘上把刚写的值改坏，模拟"写入路径与验收口径不一致" ──
@@ -360,11 +484,121 @@ def test_rewrite_course_rejects_invalid_target_without_writing(sandbox, missing)
     assert path.read_bytes() == before
 
 
-def _move_plans(sandbox, source: str, target: str) -> None:
+def _move_plans(sandbox, source: str, target: str, plan_id: str) -> None:
     path = sandbox / "daily_logs.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
-    payload.setdefault("plans", {})[target] = payload.get("plans", {}).pop(source, [])
+    plans = payload.get("plans", {})
+    assert source in plans, source
+    source_plans = plans[source]
+    matches = [plan for plan in source_plans if plan.get("id") == plan_id]
+    assert len(matches) == 1, plan_id
+    if source == target:
+        return
+    assert all(plan.get("id") != plan_id for plan in plans.get(target, [])), plan_id
+
+    moved = matches[0]
+    source_plans.remove(moved)
+    if not source_plans:
+        del plans[source]
+    plans.setdefault(target, []).append(moved)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_move_plans_preserves_unrelated_records(tmp_path, reverse_order) -> None:
+    source, target, other_day = "2026-12-02", "2026-12-03", "2026-12-04"
+    selected = {"id": "p_selected", "title": "同名计划", "time_slot": 2}
+    payload = {
+        "_version": 1,
+        "plans": {
+            source: [selected, {"id": "p_source", "title": "同名计划", "time_slot": 2},
+                     {"title": "无ID源计划", "time_slot": 3}],
+            target: [{"id": "p_target", "title": "同名计划", "time_slot": 2},
+                     {"id": "p_other_target", "title": "其他计划", "time_slot": 1},
+                     {"title": "无ID目标计划", "time_slot": 3}],
+            other_day: [{"id": "p_other_day", "title": "同名计划", "time_slot": 2}],
+        },
+        "logs": {source: {"notes": "保留日志"}},
+    }
+    if reverse_order:
+        payload["plans"][source].reverse()
+        payload["plans"][target].reverse()
+    expected = deepcopy(payload)
+    expected["plans"][source] = [plan for plan in expected["plans"][source]
+                                  if plan.get("id") != selected["id"]]
+    expected["plans"][target].append(deepcopy(selected))
+    path = tmp_path / "daily_logs.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    _move_plans(tmp_path, source, target, selected["id"])
+
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_move_plans_removes_only_the_empty_source_date(tmp_path, target_exists) -> None:
+    source, target = "2026-12-02", "2026-12-03"
+    selected = {"id": "p_selected", "title": "计划", "time_slot": 2}
+    payload = {"plans": {source: [selected]}, "logs": {source: {"notes": "保留日志"}}}
+    if target_exists:
+        payload["plans"][target] = []
+    path = tmp_path / "daily_logs.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    _move_plans(tmp_path, source, target, selected["id"])
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "plans": {target: [selected]}, "logs": payload["logs"],
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    "missing_plans", "missing_source", "empty_source", "missing_id",
+    "duplicate_source_id", "duplicate_target_id",
+])
+def test_move_plans_rejects_invalid_record_without_writing(tmp_path, invalid) -> None:
+    source, target = "2026-12-02", "2026-12-03"
+    selected = {"id": "p_selected", "title": "计划", "time_slot": 2}
+    payload = {"plans": {
+        source: [selected],
+        target: [{"id": "p_target", "title": "已有计划", "time_slot": 1}],
+    }}
+    if invalid == "missing_plans":
+        del payload["plans"]
+    elif invalid == "missing_source":
+        del payload["plans"][source]
+    elif invalid == "empty_source":
+        payload["plans"][source] = []
+    elif invalid == "duplicate_source_id":
+        payload["plans"][source].append(deepcopy(selected))
+    elif invalid == "duplicate_target_id":
+        payload["plans"][target].append(deepcopy(selected))
+    path = tmp_path / "daily_logs.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    before = path.read_bytes()
+
+    with pytest.raises(AssertionError):
+        _move_plans(tmp_path, source, target,
+                    "p_missing" if invalid == "missing_id" else selected["id"])
+
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("plan_id", ["p_selected", "p_missing"])
+def test_move_plans_validates_same_day_without_writing(tmp_path, plan_id) -> None:
+    day = "2026-12-02"
+    payload = {"plans": {day: [{"id": "p_selected", "title": "计划", "time_slot": 2}]}}
+    path = tmp_path / "daily_logs.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    before = path.read_bytes()
+
+    if plan_id == "p_missing":
+        with pytest.raises(AssertionError):
+            _move_plans(tmp_path, day, day, plan_id)
+    else:
+        _move_plans(tmp_path, day, day, plan_id)
+
+    assert path.read_bytes() == before
 
 
 def _rewrite_habit(sandbox, habit_id: str, changes: dict) -> None:

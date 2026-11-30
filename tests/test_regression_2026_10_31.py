@@ -1,4 +1,4 @@
-# ruff: noqa: PLR0913
+# ruff: noqa: ANN202, PLR0913, PLR0915
 """2026-10-31 审查的回归测试（核心数据 + UI 接线）。"""
 
 import copy
@@ -284,56 +284,83 @@ def test_ai_service_rejects_concurrent_message(qapp, tmp_path, monkeypatch) -> N
     worker_factory.assert_not_called()
 
 
-def test_prompt_cache_invalidates_when_content_changes(qapp, tmp_path) -> None:
-    """⭐ 缓存键必须是内容指纹：只改标题/金额（长度不变）也要重建提示词。"""
-    dm = DataManager(tmp_path)
-    settings = SettingsManager(tmp_path / "settings.ini")
+def test_prompt_cache_invalidates_when_content_changes(qapp, sandbox: Path,
+                                                       monkeypatch) -> None:
+    """同内容须命中缓存；等长改名须重建且不能残留旧文案。"""
+    from src.services import ai_service as ai_service_module
+
+    now = datetime(2026, 10, 31, 12)
+    monkeypatch.setattr(time, "time", lambda: now.timestamp())
+    clock = Mock(wraps=ai_service_module.date)
+    clock.today.return_value = now.date()
+    monkeypatch.setattr(ai_service_module, "date", clock)
+    monkeypatch.setattr("src.services.ai_prompts.date", clock)
+
+    dm = DataManager(sandbox)
+    settings = SettingsManager(sandbox / "settings.ini")
     settings.load()
     svc = AIService(settings, dm)
     svc._weather_cache = {"value": "  晴 20°C", "fetched_at": time.time()}
     svc._ds_balance_cache = {"value": "", "fetched_at": time.time()}
+    # 本测试只验证提示词缓存，不启动后台联网预热。
+    monkeypatch.setattr(svc, "_warm_context_cache", Mock())
+    render_habits = Mock(wraps=ai_service_module._habit_list)
+    monkeypatch.setattr(ai_service_module, "_habit_list", render_habits)
 
     dm.habits.add_habit({"name": "跑步"})
     first = svc._build_system_prompt()
     assert "跑步" in first
+    assert "游泳" not in first
+    render_habits.assert_called_once_with(dm)
+    assert svc._build_system_prompt() is first
+    render_habits.assert_called_once_with(dm)
 
     dm.habits.habits[0]["name"] = "游泳"   # 长度相同
     second = svc._build_system_prompt()
     assert second != first
     assert "游泳" in second
+    assert "跑步" not in second
+    assert render_habits.call_count == 2
+    assert svc._build_system_prompt() is second
+    assert render_habits.call_count == 2
 
 
 # ── 日程视图 ────────────────────────────────────────────────
 
-class _FakeHabits:
-    @staticmethod
-    def is_done_today(_hid: str) -> bool:
-        return True
-
-    @staticmethod
-    def is_active_today(_hid: str) -> bool:
-        return True
-
-
-class _FakeDM:
-    habits = _FakeHabits()
-
-
-def test_course_slot_uses_slot_location() -> None:
-    """教室存在 `time_slots[].location`，日视图必须显示它（旧实现只读 course["location"]）。"""
+@pytest.mark.parametrize("course_location", [
+    pytest.param("", id="empty-course-location"),
+    pytest.param("22楼201", id="conflicting-course-location"),
+])
+def test_course_slot_uses_slot_location(course_location: str) -> None:
+    """节次地点必须优先于课程地点，包括课程地点非空且冲突的情况。"""
     slots = {i: [] for i in range(1, 7)}
     add_course_to_slots(slots, {
-        "name": "算法", "location": "",
+        "name": "算法", "location": course_location,
         "time_slots": [{"start": 2, "end": 2, "location": "33楼310"}],
     })
     assert slots[2][0]["location"] == "33楼310"
 
 
-def test_habit_slot_carries_done_status() -> None:
+@pytest.mark.parametrize(("habit_id", "expected_done"), [
+    pytest.param("h_completed", True, id="completed"),
+    pytest.param("h_pending", False, id="pending"),
+])
+def test_habit_slot_carries_done_status(habit_id: str, expected_done: bool) -> None:
+    dm = Mock(spec=["habits"])
+    dm.habits = Mock(spec=["is_active_today", "is_done_today"])
+    dm.habits.is_active_today.return_value = True
+    dm.habits.is_done_today.side_effect = {
+        "h_completed": True, "h_pending": False,
+    }.__getitem__
     slots = {i: [] for i in range(1, 7)}
-    add_habit_to_slots(slots, {"id": "h_001", "name": "跑步", "reminder_time": "07:00"},
-                       _FakeDM())
-    assert slots[1][0]["done"] is True
+    habit = {"id": habit_id, "name": "跑步", "reminder_time": "07:00"}
+
+    add_habit_to_slots(slots, habit, dm)
+
+    assert len(slots[1]) == 1
+    assert slots[1][0]["done"] is expected_done
+    dm.habits.is_active_today.assert_called_once_with(habit_id)
+    dm.habits.is_done_today.assert_called_once_with(habit_id)
 
 
 def test_day_view_hash_includes_done() -> None:
@@ -346,35 +373,173 @@ def test_day_view_hash_includes_done() -> None:
     assert base_hash != done_hash
 
 
-def test_schedule_view_tasks_opens_course_details(qapp, tmp_path, monkeypatch) -> None:
-    from types import SimpleNamespace
+@pytest.mark.parametrize("entry_point", ["dispatch", "menu"])
+def test_schedule_view_tasks_opens_course_details(qapp, tmp_path, monkeypatch,
+                                                 entry_point: str) -> None:
+    """详情须使用当前管理器和日程视图；真实菜单载荷也须走同一分派路径。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QWidget
 
     from src.ui.widgets import course_detail_dialog
+    from src.ui.widgets import schedule_view as schedule_view_module
 
     dm = DataManager(tmp_path)
     view = ScheduleView(dm)
-    seen: list[str] = []
-    monkeypatch.setattr(course_detail_dialog, "CourseDetailDialog",
-                        lambda _dm, name, _parent: SimpleNamespace(exec=lambda: seen.append(name)))
-    view._handle_course_action("view_tasks", "算法", {"course": {"id": "c_001"}})
-    assert seen == ["算法"]
+    course_name = "算法"
+    item = {"course": {"id": "c_001", "name": course_name}}
+    dialog = Mock(spec=["exec"])
+    dialog_factory = Mock(return_value=dialog)
+    monkeypatch.setattr(course_detail_dialog, "CourseDetailDialog", dialog_factory)
+
+    if entry_point == "dispatch":
+        view._handle_course_action("view_tasks", course_name, item)
+    else:
+        def choose_view_tasks(menu):
+            actions = [action for action in menu.actions()
+                       if action.data() and action.data()[0] == "view_tasks"]
+            assert len(actions) == 1
+            assert tuple(actions[0].data()) == ("view_tasks", course_name)
+            return actions[0]
+
+        show_menu = Mock(side_effect=choose_view_tasks)
+        monkeypatch.setattr(schedule_view_module, "show_at_cursor", show_menu)
+        dispatch = Mock(wraps=view._handle_course_action)
+        monkeypatch.setattr(view, "_handle_course_action", dispatch)
+        # 菜单所属卡片与详情父窗口不同，不能把卡片误传给详情对话框。
+        course_card = QWidget(view)
+        view._course_menu(QPoint(), item, course_card)
+        show_menu.assert_called_once()
+        dispatch.assert_called_once_with("view_tasks", course_name, item)
+
+    dialog_factory.assert_called_once_with(dm, course_name, view)
+    assert dialog_factory.call_args.args[0] is dm
+    assert dialog_factory.call_args.args[2] is view
+    dialog.exec.assert_called_once_with()
 
 
 def test_task_filter_by_course_refreshes_table(qapp, tmp_path) -> None:
     """⭐ 从课程表点「查看事项」后，任务面板要真的筛过（旧实现只改了筛选状态）。"""
+    from src.ui.panels.task_cells import COURSE_COL, TITLE_COL
+
     dm = DataManager(tmp_path)
     dm.tasks.add({"title": "算法作业", "course_name": "算法", "due_date": "2026-12-01"})
     dm.tasks.add({"title": "物理作业", "course_name": "物理", "due_date": "2026-12-02"})
     panel = TaskPanel(dm)
+    table = panel._table
+    assert table.rowCount() == 2
+    assert {
+        (table.item(row, COURSE_COL).text(), table.item(row, TITLE_COL).text())
+        for row in range(table.rowCount())
+    } == {("算法", "算法作业"), ("物理", "物理作业")}
 
     panel.filter_by_course("算法")
-    assert panel._table.rowCount() == 1
+    assert table.rowCount() == 1
+    assert table.item(0, COURSE_COL).text() == "算法"
+    assert table.item(0, TITLE_COL).text() == "算法作业"
 
 
-def test_attached_task_dialog_no_longer_crashes(qapp) -> None:
-    """⭐ 旧实现复制了父类的「关联物品」UI，却调用不存在的方法 → 打开即 AttributeError。"""
-    from src.ui.panels.habit_dialogs import _AttachedTaskDialog
+@pytest.mark.parametrize(("save_template", "confirm"), [
+    pytest.param(False, True, id="confirm-without-template"),
+    pytest.param(True, True, id="confirm-and-save-template"),
+    pytest.param(False, False, id="cancel-without-template"),
+    pytest.param(True, False, id="cancel-after-requesting-template"),
+])
+def test_attached_task_dialog_no_longer_crashes(
+        qapp, tmp_path: Path, monkeypatch, save_template: bool, confirm: bool) -> None:
+    """附属事项控件可用；只有请求存模板且确认后，父弹窗才真正保存模板。"""
+    from PySide6.QtWidgets import (
+        QComboBox,
+        QDialog,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QPushButton,
+    )
 
-    dlg = _AttachedTaskDialog()
-    assert dlg._save_template is False
-    assert not hasattr(dlg, "_refresh_linked")
+    from src.i18n.loader import tr
+    from src.ui.panels import habit_dialogs
+
+    def field(dialog, label_key, widget_type):
+        labels = [label for label in dialog.findChildren(QLabel)
+                  if label.text() == tr(label_key)]
+        assert len(labels) == 1, label_key
+        widgets = labels[0].parentWidget().findChildren(widget_type)
+        assert len(widgets) == 1, label_key
+        widget = widgets[0]
+        assert widget.isVisibleTo(dialog) and widget.isEnabled(), label_key
+        return widget
+
+    def button(dialog, text_key):
+        buttons = [btn for btn in dialog.findChildren(QPushButton)
+                   if btn.text() == tr(text_key) and btn.isVisibleTo(dialog)]
+        assert len(buttons) == 1, text_key
+        assert buttons[0].isVisibleTo(dialog) and buttons[0].isEnabled(), text_key
+        return buttons[0]
+
+    dm = DataManager(tmp_path)
+    dm.habits.add_template({
+        "name": "保留旧模板", "delay_hours": 48, "duration_minutes": 30,
+    })
+    assert dm.habits.save() is True
+    path = dm.habits.file_path
+    before = json.loads(path.read_text(encoding="utf-8"))
+    templates_before = copy.deepcopy(dm.habits.attached_task_templates)
+    expected = {"name": "复习卡片", "delay_hours": 6, "duration_minutes": 20}
+    outcomes = []
+    expected_code = (QDialog.DialogCode.Accepted if confirm
+                     else QDialog.DialogCode.Rejected)
+
+    def interact(dialog):
+        # 仅代替阻塞的模态事件循环；控件、信号、校验和保存均使用真实实现。
+        dialog.show()
+        try:
+            name = field(dialog, "panel.habit.label_name", QLineEdit)
+            delay = field(dialog, "panel.habit.label_delay", QComboBox)
+            duration = field(dialog, "panel.habit.label_duration", QComboBox)
+            assert delay.isEditable() and duration.isEditable()
+            assert (delay.currentText(), duration.currentText()) == ("24", "15")
+            name.setText("  复习卡片  ")
+            delay.setCurrentText("6")
+            duration.setCurrentText("20")
+            save = button(dialog, "panel.habit.btn_save_template")
+            accept = button(dialog, "widget.dialog.btn_confirm")
+            cancel = button(dialog, "widget.dialog.btn_cancel")
+            if save_template:
+                save.click()
+            # 请求存模板不能提前接受对话框或写盘，取消后也不得留下模板。
+            assert QDialog.result(dialog) == QDialog.DialogCode.Rejected
+            assert dm.habits.attached_task_templates == templates_before
+            assert json.loads(path.read_text(encoding="utf-8")) == before
+            (accept if confirm else cancel).click()
+            code = QDialog.result(dialog)
+            assert code == expected_code
+            outcomes.append(code)
+            return code
+        finally:
+            dialog.hide()
+
+    monkeypatch.setattr(habit_dialogs._AttachedTaskDialog, "exec", interact)
+    parent = habit_dialogs.HabitDialog(dm)
+    field(parent, "panel.habit.label_name", QLineEdit).setText("学习")
+    button(parent, "panel.habit.btn_add_attached").click()
+    # Qt 信号回调可能吞掉异常，必须确认交互确实完成（取消分支也一样）。
+    assert outcomes == [expected_code]
+    attached_texts = [lst.item(i).text()
+                      for lst in parent.findChildren(QListWidget)
+                      for i in range(lst.count())]
+    assert attached_texts == ([tr("panel.habit.item_attached", name=expected["name"],
+                                 delay=6, duration=20)] if confirm else [])
+    button(parent, "widget.dialog.btn_confirm").click()
+    assert QDialog.result(parent) == QDialog.DialogCode.Accepted
+    assert parent.result_data["attached_tasks"] == ([expected] if confirm else [])
+
+    templates = dm.habits.attached_task_templates
+    expected_templates = copy.deepcopy(templates_before)
+    if save_template and confirm:
+        assert len(templates) == len(templates_before) + 1
+        assert templates[-1]["id"]
+        expected_templates.append({**expected, "id": templates[-1]["id"]})
+    assert templates == expected_templates
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        **before, "attached_task_templates": expected_templates,
+    }

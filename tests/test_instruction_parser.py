@@ -4,6 +4,8 @@
 数据重载与信号由主线程的 AIService 负责；若签名被改回，本测试会立刻失败。
 """
 
+import pytest
+
 from src.services.ai_service import InstructionParser
 
 
@@ -23,30 +25,114 @@ def test_execute_isolates_errors_per_command(sandbox) -> None:
     assert "tasks=" in out[1]          # 前一条失败不影响后一条
 
 
+def test_execute_isolates_raised_errors_per_command(sandbox, monkeypatch) -> None:
+    commands = [
+        "python scripts/actions.py definitely_not_a_command",
+        "python scripts/actions.py status",
+    ]
+    calls: list[str] = []
+
+    def fake_run_in_process(command: str) -> str:
+        calls.append(command)
+        if command == commands[0]:
+            raise RuntimeError("controlled executor failure")
+        return "controlled status success"
+
+    monkeypatch.setattr("scripts.actions.run_in_process", fake_run_in_process)
+
+    out = InstructionParser.execute(commands)
+
+    assert calls == commands
+    assert len(out) == 2
+    assert "error" in out[0].lower()
+    assert "controlled executor failure" in out[0]
+    assert out[1] == "controlled status success"
+
+
 # ── 回复解析：截断容忍（2026-10-16 实测踩到）─────────────────
 
 def test_parse_reads_complete_block() -> None:
+    """同一允许块保留所有合法行的顺序与引号，不执行 argparse。"""
     text = ("好的，我来导入。\n```sh\n"
-            'python scripts/actions.py add_course --name "算法" --day 1 --weeks "1-16" --slots "1-2"\n'
-            "```\n")
-    assert InstructionParser.parse(text) == [
-        'python scripts/actions.py add_course --name "算法" --day 1 --weeks "1-16" --slots "1-2"',
+            'python scripts/actions.py add_course --name "算法 导论" --day 1 --weeks "1-16" --slots "1-2"\n'
+            "\n"
+            "# 接下来导入第二门课程。\n"
+            "下面是第二门课程。\n"
+            'python scripts/actions.py add_course --name "线性 代数" --day 2 --weeks "1-16" --slots "3-4"\n'
+            "最后检查导入结果。\n"
+            "python scripts/actions.py status\n"
+            "```\n导入命令已列出。\n")
+    expected = [
+        'python scripts/actions.py add_course --name "算法 导论" --day 1 --weeks "1-16" --slots "1-2"',
+        'python scripts/actions.py add_course --name "线性 代数" --day 2 --weeks "1-16" --slots "3-4"',
+        "python scripts/actions.py status",
     ]
+    assert InstructionParser.parse(text) == expected
+    result = InstructionParser.parse_result(text)
+    assert result.commands == expected
+    assert result.dropped_invalid == ["下面是第二门课程。", "最后检查导入结果。"]
 
 
-def test_parse_keeps_complete_lines_when_reply_is_truncated() -> None:
-    """被输出上限截断（没有收尾 ```）时，已经写完的完整命令**仍然要执行**。
+def test_parse_ignores_later_blocks() -> None:
+    """当前合同每轮只接受第一个允许块，不合并后续合法块。"""
+    text = ("```sh\n"
+            "python scripts/actions.py status\n"
+            "```\n另一个代码块不属于本轮允许范围。\n"
+            "```bash\n"
+            'python scripts/actions.py lookup_item --name "笔记本"\n'
+            "```\n")
+    assert InstructionParser.parse(text) == ["python scripts/actions.py status"]
+    result = InstructionParser.parse_result(text)
+    assert result.commands == ["python scripts/actions.py status"]
+    assert result.blocks == 2
+    assert result.dropped_blocks == 1
+    assert result.dropped_invalid == []
 
-    旧实现要求必须有收尾围栏 → 整段丢弃 → 用户看到"AI 没反应"、数据一条没变，
-    而且没有任何提示（真实故障）。
+
+@pytest.mark.parametrize(
+    ("tail", "keep_tail"),
+    [
+        pytest.param(
+            'python scripts/actions.py add_course --name "课程3" --day 3 --weeks "1-16" --slots "5-6"',
+            True,
+            id="complete-tail",
+        ),
+        pytest.param(
+            'python scripts/actions.py add_course --name "课程3" --day 3 --weeks "1-16" --slots "5-',
+            True,
+            id="unclosed-quote-tail",
+        ),
+        pytest.param(
+            'python scripts/actions.py add_course --name "课程3" --day 3 --weeks "1-16" --slots',
+            True,
+            id="missing-argument-value-tail",
+        ),
+        pytest.param(
+            "python scripts/actions.py",
+            False,
+            id="missing-action-tail",
+        ),
+    ],
+)
+def test_parse_keeps_complete_lines_when_reply_is_truncated(
+    tail: str, keep_tail: bool,
+) -> None:
+    """没有收尾围栏时，完整前缀的顺序、引号和所有参数必须原样保留。
+
+    解析层只检查命令形态，不运行 shlex/argparse：未闭引号或缺参数值的尾行
+    仍原样交给执行层校验；缺少动作名的尾行则由解析层拒绝。
     """
-    truncated = ("```sh\n"
-                 'python scripts/actions.py add_course --name "课程1" --day 1 --weeks "1-16" --slots "1-2"\n'
-                 'python scripts/actions.py add_course --name "课程2" --day 2 --weeks "1-16" --slots "3-4"\n'
-                 "python scripts/actions.py add_course --name \"课程3\" --day 3 --weeks \"1-16\" --slots \"5-6\"")
-    cmds = InstructionParser.parse(truncated)
-    assert len(cmds) == 3, cmds
-    assert all("scripts/actions.py add_course" in c for c in cmds)
+    complete_prefix = [
+        'python scripts/actions.py add_course --name "课程1" --day 1 --weeks "1-16" --slots "1-2"',
+        'python scripts/actions.py add_course --name "课程2" --day 2 --weeks "1-16" --slots "3-4"',
+    ]
+    truncated = "```sh\n" + "\n".join([*complete_prefix, tail])
+    expected = [*complete_prefix, tail] if keep_tail else complete_prefix
+
+    assert InstructionParser.parse(truncated) == expected
+    result = InstructionParser.parse_result(truncated)
+    assert result.commands == expected
+    assert result.dropped_invalid == ([] if keep_tail else [tail])
 
 
 def test_parse_ignores_prose_without_script_call() -> None:

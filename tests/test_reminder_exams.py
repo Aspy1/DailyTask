@@ -106,14 +106,30 @@ def test_legacy_task_based_exam_still_works(
     assert "还有 5 天" in trays[0][1]
 
 
-def test_same_exam_in_both_sources_notified_once(env) -> None:
-    """authored twice（exams.json + 同名 task）只提醒一次。"""
-    dm, rem, mails, _ = env
-    day = (date.today() + timedelta(days=4)).isoformat()
-    dm.tasks.add({"title": "大学物理", "tags": ["考试"], "due_date": day})
-    dm.exams.add_exam({"course_name": "大学物理", "exam_date": day})
+@pytest.mark.parametrize(("include_exam", "include_task"), [
+    (True, False),
+    (False, True),
+    (True, True),
+], ids=["exams-only", "tasks-only", "both-sources"])
+def test_same_exam_in_both_sources_notified_once(
+    env, monkeypatch, include_exam, include_task,
+) -> None:
+    """同一固定日、考试身份及提醒阶段：两个单来源与合并均只通知一次。"""
+    today = date(2026, 1, 2)
+    monkeypatch.setattr("src.services.reminder_service.schedule_date", lambda: today)
+    dm, rem, mails, trays = env
+    day = (today + timedelta(days=4)).isoformat()
+    name = "大学物理"
+    key = f"{name}@{day}"
+    if include_task:
+        dm.tasks.add({"title": name, "tags": ["考试"], "due_date": day})
+    if include_exam:
+        dm.exams.add_exam({"course_name": name, "exam_date": day})
+    assert rem._collect_exam_items() == [{"key": key, "name": name, "date": day}]
     _run(rem)
-    assert len(mails) == 1, mails
+    assert mails == [(f"考试提醒 - {name}", f"「{name}」还有 4 天考试\n日期: {day}")]
+    assert trays == [("考试提醒", f"「{name}」还有 4 天")]
+    assert rem._exam_emailed == {key: {14, 7}}
 
 
 # ── 不重复轰炸 ──────────────────────────────────────────────
@@ -136,14 +152,32 @@ def test_repeated_checks_do_not_resend(env) -> None:
     assert len(mails) == 1, mails
 
 
-def test_thresholds_advance_over_days(env) -> None:
-    """14 天提醒过之后，到 7 天、3 天时应各再提醒一次（每天最多一封）。"""
-    dm, rem, mails, _ = env
-    _add_exam(dm, "数据结构", 14)
-    _run(rem)                     # 14 天
-    assert len(mails) == 1
-    item = rem._collect_exam_items()[0]
-    for days, expect_total in ((7, 2), (3, 3)):
-        item["date"] = (date.today() + timedelta(days=days)).isoformat()
-        rem._check_exam_item(item, date.today())
-        assert len(mails) == expect_total, (days, mails)
+def test_thresholds_advance_over_days(env, monkeypatch) -> None:
+    """固定考试日期，逐日走收集入口；只在 14/7/3 天提醒且同日不重发。"""
+    dm, rem, mails, trays = env
+    today = date(2026, 1, 1)
+    monkeypatch.setattr("src.services.reminder_service.schedule_date", lambda: today)
+    name = "数据结构"
+    exam_day = date(2026, 1, 16)
+    exam_date = exam_day.isoformat()
+    key = f"{name}@{exam_date}"
+    dm.exams.add_exam({"course_name": name, "exam_date": exam_date})
+    dm.exams.save()
+
+    expected_mails: list[tuple[str, str]] = []
+    expected_trays: list[tuple[str, str]] = []
+    expected_stages: set[int] = set()
+    for days_left in range(15, -1, -1):
+        today = exam_day - timedelta(days=days_left)
+        if days_left in (14, 7, 3):
+            expected_mails.append((
+                f"考试提醒 - {name}",
+                f"「{name}」还有 {days_left} 天考试\n日期: {exam_date}",
+            ))
+            expected_trays.append(("考试提醒", f"「{name}」还有 {days_left} 天"))
+            expected_stages.add(days_left)
+        for _ in range(3):
+            _run(rem)
+            assert mails == expected_mails, (today, mails)
+            assert trays == expected_trays, (today, trays)
+            assert rem._exam_emailed == {key: expected_stages}, today

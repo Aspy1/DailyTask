@@ -9,6 +9,8 @@
 import time
 from typing import TYPE_CHECKING
 
+import pytest
+
 from src.services import ai_approval
 
 if TYPE_CHECKING:
@@ -252,26 +254,80 @@ def _dialog(qapp, broker=None,
 
 
 def test_dialog_shows_command_object_diff_and_target(qapp) -> None:
-    """⭐ 用户点按钮之前必须能看到：命令 / 对象 / 改前改后 / 将写文件。"""
-    from PySide6.QtWidgets import QLabel
+    """离屏显示后逐项检查审批信息可见且可滚动到；不证明真实渲染或可访问性。"""
+    from PySide6.QtWidgets import QLabel, QScrollArea
 
     _broker, dialog = _dialog(qapp)
-    texts = "\n".join(label.text() for label in dialog.findChildren(QLabel))
-    assert "python scripts/actions.py delete_item --id i_001" in texts
-    assert "布洛芬" in texts
-    assert "inventory.json" in texts
-    assert "exists: True → False" in texts
-    assert dialog.windowTitle()
+    try:
+        dialog.show()
+        qapp.processEvents()
+        assert dialog.isVisible()
+        assert dialog.windowTitle()
+        scroll_areas = dialog.findChildren(QScrollArea)
+        assert len(scroll_areas) == 1
+        scroll = scroll_areas[0]
+        viewport = scroll.viewport()
+        assert viewport.isVisible()
+        labels = dialog.findChildren(QLabel)
+        for expected in (
+            "python scripts/actions.py delete_item --id i_001",
+            "布洛芬",
+            "inventory.json",
+            "exists: True → False",
+        ):
+            matches = [label for label in labels if expected in label.text()]
+            assert len(matches) == 1, f"审批信息须有独立且唯一的标签：{expected}"
+            label = matches[0]
+            labels.remove(label)
+            assert label.isVisible(), f"审批信息被隐藏：{expected}"
+            assert not label.rect().isEmpty(), f"审批信息没有布局空间：{expected}"
+            scroll.ensureWidgetVisible(label)
+            qapp.processEvents()
+            assert not label.visibleRegion().isEmpty(), f"审批信息被裁剪：{expected}"
+            bounds = label.rect().translated(label.mapTo(viewport, label.rect().topLeft()))
+            assert viewport.rect().contains(bounds), f"审批信息无法完整滚动到视口内：{expected}"
+    finally:
+        dialog.close()
 
 
 def test_dialog_approve_issues_a_ui_gesture(qapp) -> None:
-    broker, dialog = _dialog(qapp)
+    """真实点击允许按钮，并通过 broker 的公开接口验证签发结果。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QDialog, QPushButton
+
+    from src.i18n.loader import tr
+
+    broker, dialog = _dialog(qapp, timeout_s=5.0)
     seen: list[bool] = []
     dialog.decided.connect(seen.append)
-    dialog._on_approve()
-    assert seen == [True]
-    assert len(dialog.gesture_id) == 16
-    assert dialog.gesture_id in broker._gestures        # 由 UI 侧签发
+    try:
+        dialog.show()
+        qapp.processEvents()
+        approve_buttons = [
+            button for button in dialog.findChildren(QPushButton)
+            if button.text() == tr("dialog.ai_approval.btn_approve")
+        ]
+        assert len(approve_buttons) == 1
+        approve_button = approve_buttons[0]
+        assert approve_button.isVisible() and approve_button.isEnabled()
+        QTest.mouseClick(approve_button, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+
+        assert seen == [True]
+        assert dialog.result() == QDialog.DialogCode.Accepted
+        assert len(dialog.gesture_id) == 16
+
+        broker.attach()
+        broker.approval_requested.connect(
+            lambda request: broker.resolve(request.request_id, True, dialog.gesture_id))
+        outcome = broker.request(dialog.request)
+        assert outcome.granted is True and outcome.reason == ai_approval.APPROVED
+        assert outcome.gesture_id == dialog.gesture_id
+        assert broker.pending == 0
+    finally:
+        dialog.close()
+        broker.detach()
 
 
 def test_dialog_deny_has_no_gesture(qapp) -> None:
@@ -283,35 +339,117 @@ def test_dialog_deny_has_no_gesture(qapp) -> None:
     assert dialog.gesture_id == "" and dialog.timed_out is False
 
 
-def test_dialog_timeout_counts_as_deny(qapp) -> None:
-    _broker, dialog = _dialog(qapp, timeout_s=0.0)
-    seen: list[bool] = []
-    dialog.decided.connect(seen.append)
-    dialog._tick()
-    assert seen == [False]
-    assert dialog.timed_out is True and dialog.gesture_id == ""
+def test_dialog_timeout_counts_as_deny(qapp, monkeypatch) -> None:
+    """冻结请求时刻并手动发送定时节拍，覆盖正剩余时间、归零及重复通知。"""
+    from datetime import datetime
 
-
-def test_dialog_countdown_text_is_visible(qapp) -> None:
-    _broker, dialog = _dialog(qapp, timeout_s=9.0)
-    assert "9" in dialog._countdown.text()
-
-
-def test_prompt_timeout_is_recorded_as_timeout(qapp, monkeypatch) -> None:
-    """⭐ 适配器层：弹窗超时不能被记成"用户拒绝"（审计要能区分两者）。"""
     from PySide6.QtWidgets import QDialog
 
     from src.ui.widgets import ai_approval_dialog
 
-    class _TimeoutDialog:
+    broker = ai_approval.ApprovalBroker(timeout_s=2.0)
+    request = _request(broker)
+    created_at = datetime.fromisoformat(request.created_at)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return created_at.astimezone(tz)
+
+    monkeypatch.setattr(ai_approval_dialog, "datetime", FrozenDateTime)
+    dialog = ai_approval_dialog.ApprovalDialog(request, broker, None, 2.0)
+    seen: list[bool] = []
+    finished: list[int] = []
+    dialog.decided.connect(seen.append)
+    dialog.finished.connect(finished.append)
+    try:
+        dialog.show()
+        assert dialog._remaining == 2.0
+        assert dialog._timer.isActive()
+        assert dialog._timer.interval() == 1000
+
+        # 走真实 QTimer 的信号接线，不直接调用 _tick 掩盖漏接信号。
+        dialog._timer.timeout.emit()
+        assert dialog._remaining == 1.0
+        assert seen == [] and finished == []
+        assert dialog.isVisible() and dialog._timer.isActive()
+        assert dialog.timed_out is False and dialog.gesture_id == ""
+
+        dialog._timer.timeout.emit()
+        assert dialog._remaining == 0.0
+        assert seen == [False]
+        assert finished == [QDialog.DialogCode.Rejected]
+        assert dialog.result() == QDialog.DialogCode.Rejected
+        assert not dialog.isVisible() and not dialog._timer.isActive()
+        assert dialog.timed_out is True and dialog.gesture_id == ""
+
+        for _ in range(3):
+            dialog._timer.timeout.emit()
+        assert seen == [False]
+        assert finished == [QDialog.DialogCode.Rejected]
+        assert dialog._remaining == 0.0
+        assert dialog.timed_out is True and dialog.gesture_id == ""
+        assert not dialog._timer.isActive()
+    finally:
+        dialog._timer.stop()
+        dialog.close()
+
+
+def test_dialog_countdown_text_is_visible(qapp, monkeypatch) -> None:
+    """离屏检查完整秒数文案、逐秒更新及归零关闭；不证明实际渲染。"""
+    from src.i18n.loader import tr
+    from src.ui.widgets import ai_approval_dialog
+
+    # 隔离请求创建耗时，停止真实计时后由测试逐次发送节拍。
+    monkeypatch.setattr(ai_approval_dialog, "_remaining_timeout", lambda *_args: 9.0)
+    _broker, dialog = _dialog(qapp, timeout_s=9.0)
+    dialog._timer.stop()
+    try:
+        dialog.show()
+        qapp.processEvents()
+        hint = tr("dialog.ai_approval.hint")
+        for seconds in range(9, 0, -1):
+            assert dialog._remaining == float(seconds)
+            assert dialog._countdown.text() == (
+                f"{hint}\n剩余 {seconds} 秒，超时按拒绝处理。"
+            )
+            assert dialog.isVisible()
+            assert dialog._countdown.isVisible()
+            assert not dialog._countdown.rect().isEmpty()
+            dialog._timer.timeout.emit()
+
+        # 当前实现归零时关闭弹窗，不要求关闭后的标签显示“0 秒”。
+        assert dialog._remaining == 0.0
+        assert dialog.timed_out is True
+        assert dialog.gesture_id == ""
+        assert not dialog.isVisible()
+    finally:
+        dialog._timer.stop()
+        dialog.close()
+
+
+@pytest.mark.parametrize(
+    ("timed_out", "expected_reason"),
+    [(True, ai_approval.TIMEOUT), (False, ai_approval.DENIED)],
+    ids=["timeout", "user-denied"],
+)
+def test_prompt_timeout_is_recorded_as_timeout(
+    qapp, monkeypatch, timed_out: bool, expected_reason: str,
+) -> None:
+    """相同 Rejected 返回码下，超时与用户拒绝必须由 timed_out 标志区分。"""
+    from PySide6.QtWidgets import QDialog
+
+    from src.ui.widgets import ai_approval_dialog
+
+    class _RejectedDialog:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
             self.gesture_id = ""
-            self.timed_out = True
+            self.timed_out = timed_out
 
         def exec(self) -> QDialog.DialogCode:
             return QDialog.DialogCode.Rejected
 
-    monkeypatch.setattr(ai_approval_dialog, "ApprovalDialog", _TimeoutDialog)
+    monkeypatch.setattr(ai_approval_dialog, "ApprovalDialog", _RejectedDialog)
     broker = ai_approval.ApprovalBroker(timeout_s=5)
     prompt = ai_approval_dialog.ApprovalPrompt(broker, None)   # attach + connect
     try:
@@ -319,4 +457,6 @@ def test_prompt_timeout_is_recorded_as_timeout(qapp, monkeypatch) -> None:
     finally:
         prompt.shutdown()
     assert outcome.granted is False
-    assert outcome.reason == ai_approval.TIMEOUT
+    assert outcome.reason == expected_reason
+    assert outcome.gesture_id == ""
+    assert broker.pending == 0
