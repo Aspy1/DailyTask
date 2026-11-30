@@ -15,6 +15,7 @@ import json
 import logging
 from pathlib import Path
 
+from src.models.base import BaseJsonModel
 from src.services.data_manager import DataManager
 
 
@@ -52,7 +53,26 @@ LEGACY_INVENTORY = {
     "categories": ["日常消耗品", "数码电子", "衣物", "订阅", "其他"],
     "locations": ["学校", "家", "老家"],
 }
-LEGACY_STUDY = {"_version": 1, "sessions": [], "mistakes": [], "mocks": []}
+LEGACY_STUDY = {
+    "_version": 1,
+    "daily_goal_minutes": 245,
+    "sessions": [{
+        "id": "s_0007", "date": "2026-11-01", "subject": "math",
+        "minutes": 75, "note": "复习积分错题", "created_at": "2026-11-01T19:30:00",
+    }],
+    "mistakes": [{
+        "id": "m_0003", "subject": "cs408", "topic": "进程调度",
+        "question": "时间片轮转如何计算等待时间？", "answer": "按就绪队列逐轮推演",
+        "note": "保留原题与复习进度", "created_at": "2026-11-01T20:00:00",
+        "stage": 2, "interval_days": 4, "reviewed_count": 2,
+        "next_review": "2026-11-05", "mastered": False,
+    }],
+    "mocks": [{
+        "id": "k_004", "date": "2026-11-02", "subject": "english",
+        "score": 82.5, "full_score": 100.0, "duration_minutes": 180,
+        "note": "阅读仍需提速", "created_at": "2026-11-02T17:00:00",
+    }],
+}
 
 
 def _external_edit(path: Path, mutate) -> None:
@@ -70,9 +90,11 @@ def test_flush_on_exit_does_not_overwrite_external_change(qapp, tmp_path) -> Non
 
     _external_edit(path, lambda d: d["items"].append(
         {"id": "i_ext", "name": "外部加的", "quantity": 1}))
+    external_snapshot = _read(path)
 
     dm.flush_on_exit()
 
+    assert _read(path) == external_snapshot
     names = [it["name"] for it in json.loads(path.read_text(encoding="utf-8"))["items"]]
     assert "外部加的" in names, "外部改动被覆盖了"
 
@@ -82,16 +104,22 @@ def test_flush_on_exit_keeps_our_version_as_conflict_copy(qapp, tmp_path) -> Non
     path = tmp_path / "inventory.json"
     dm.inventory.add_item({"name": "纸巾", "quantity": 3})
     dm.save_all()
+    our_snapshot = _read(path)
 
     conflicts: list[tuple[str, str]] = []
     dm.save_conflict.connect(lambda name, p: conflicts.append((name, p)))
     _external_edit(path, lambda d: d["items"].append(
         {"id": "i_ext", "name": "外部加的", "quantity": 1}))
+    external_snapshot = _read(path)
 
     dm.flush_on_exit()
 
+    assert len(conflicts) == 1
     assert conflicts and conflicts[0][0] == "inventory"
     saved = json.loads(Path(conflicts[0][1]).read_text(encoding="utf-8"))
+    assert saved == our_snapshot
+    assert _read(path) == external_snapshot
+    assert _conflict_copies(tmp_path) == [Path(conflicts[0][1])]
     assert [it["name"] for it in saved["items"]] == ["纸巾"], "冲突副本应是我方版本"
 
 
@@ -125,12 +153,13 @@ def test_startup_self_heal_is_not_reported_as_external_change(
 
     dm = DataManager(tmp_path)
     conflicts = _collect_conflicts(dm)
+    log_start = len(caplog.records)
     with caplog.at_level(logging.WARNING, logger="src.services.data_manager"):
         dm.flush_on_exit()
 
     assert conflicts == [], f"启动自愈被误判成外部改动：{conflicts}"
     assert _conflict_copies(tmp_path) == []
-    assert not [r for r in caplog.records if "退出时" in r.getMessage()]
+    assert not [r for r in caplog.records[log_start:] if "退出时" in r.getMessage()]
 
     expenses = _read(tmp_path / "expenses.json")
     assert [r["id"] for r in expenses["records"]] == ["e_001"]
@@ -140,11 +169,20 @@ def test_startup_self_heal_is_not_reported_as_external_change(
     inventory = _read(tmp_path / "inventory.json")
     assert [it["id"] for it in inventory["items"]] == ["i_001"]
     assert inventory["items"][0]["quantity"] == 3, "物品数量不许被自愈改掉"
-    assert isinstance(inventory.get("item_seq"), int), "自愈应落盘"
+    assert type(inventory.get("item_seq")) is int, "item_seq 应为整数而非 bool"
+    assert inventory["item_seq"] == 1, "自愈应从现有最大物品 id 续上序号"
 
 
-def test_new_install_first_exit_has_no_conflict(qapp, tmp_path) -> None:
+def test_new_install_first_exit_has_no_conflict(qapp, tmp_path, monkeypatch) -> None:
     """⭐ 空数据目录（新装）首次打开→退出：`study` 的默认目标日也不许误报。"""
+    from datetime import date
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            return cls(2026, 11, 30)
+
+    monkeypatch.setattr("src.models.study.date", FixedDate)
     dm = DataManager(tmp_path)
     conflicts = _collect_conflicts(dm)
 
@@ -152,12 +190,26 @@ def test_new_install_first_exit_has_no_conflict(qapp, tmp_path) -> None:
 
     assert conflicts == []
     assert _conflict_copies(tmp_path) == []
-    assert _read(tmp_path / "study.json")["target_date"], "默认目标日应落盘"
+    target_date = _read(tmp_path / "study.json")["target_date"]
+    assert isinstance(target_date, str), "默认目标日应以字符串落盘"
+    assert target_date == "2026-12-25", "默认目标日应为固定当天之后的 12 月 25 日"
+    assert date.fromisoformat(target_date) == date(2026, 12, 25)
 
 
-def test_study_defaults_self_heal_is_persisted_without_conflict(qapp, tmp_path) -> None:
-    """旧 `study.json` 缺 subjects / target_date → 退出时补齐落盘，不报冲突。"""
-    _write(tmp_path / "study.json", LEGACY_STUDY)
+def test_study_defaults_self_heal_is_persisted_without_conflict(
+        qapp, tmp_path, monkeypatch) -> None:
+    """旧学习记录完整保留；补齐科目和精确目标日，退出不报冲突。"""
+    from copy import deepcopy
+    from datetime import date
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            return cls(2026, 12, 26)
+
+    monkeypatch.setattr("src.models.study.date", FixedDate)
+    legacy_study = deepcopy(LEGACY_STUDY)
+    _write(tmp_path / "study.json", legacy_study)
     dm = DataManager(tmp_path)
     conflicts = _collect_conflicts(dm)
 
@@ -166,57 +218,88 @@ def test_study_defaults_self_heal_is_persisted_without_conflict(qapp, tmp_path) 
     assert conflicts == []
     assert _conflict_copies(tmp_path) == []
     study = _read(tmp_path / "study.json")
-    assert [s["id"] for s in study["subjects"]] == ["math", "english", "politics", "cs408"]
-    assert study["target_date"]
+    for field, expected in legacy_study.items():
+        assert study[field] == expected, f"自愈不得修改旧学习数据：{field}"
+    assert study["subjects"] == [
+        {"id": "math", "name": "数学一", "target_minutes": 120},
+        {"id": "english", "name": "英语一", "target_minutes": 60},
+        {"id": "politics", "name": "政治", "target_minutes": 40},
+        {"id": "cs408", "name": "408", "target_minutes": 140},
+    ]
+    target_date = study["target_date"]
+    assert isinstance(target_date, str), "默认目标日应以字符串落盘"
+    assert target_date == "2027-12-25", "12 月 25 日之后应自愈为次年目标日"
+    assert date.fromisoformat(target_date) == date(2027, 12, 25)
 
 
 def test_every_model_self_heal_is_saved_without_conflict(qapp, tmp_path) -> None:
-    """⭐ `_models()` 全部模型：内存领先磁盘（自愈）→ 安全落盘，零冲突。
+    """全部持久化模型：登记完整，内存领先磁盘（自愈）→ 安全落盘，零冲突。
 
-    修复必须落在统一退出判定上，而不是只特判 expenses / inventory ——
-    以后新增模型也自动享受同一语义。
+    独立从实例属性发现模型，不能用待校验的 `_models()` 同时决定注入与回读范围，
+    否则漏登记的模型会在两边一起消失。新增模型也必须登记并享受同一退出语义。
     """
     dm = DataManager(tmp_path)
+    expected_models = {
+        name: model for name, model in vars(dm).items()
+        if isinstance(model, BaseJsonModel)
+    }
+    assert expected_models, "应能独立发现持久化模型"
+    registered = dm._models()
+    assert len(registered) == len(expected_models), "持久化模型登记数量不符"
+    assert {name: model for model, name in registered} == expected_models, (
+        "_models() 必须完整登记所有持久化模型及其对应名称"
+    )
+
     conflicts = _collect_conflicts(dm)
-    for model, name in dm._models():
+    for name, model in expected_models.items():
         model.data["_exit_flush_probe"] = name
 
     dm.flush_on_exit()
 
     assert conflicts == []
-    for model, name in dm._models():
+    assert _conflict_copies(tmp_path) == []
+    for name, model in expected_models.items():
         assert _read(model.file_path)["_exit_flush_probe"] == name
 
 
 def test_external_change_to_healed_file_still_conflicts(qapp, tmp_path) -> None:
     """同一文件既有启动自愈、又被外部改过 → 仍按真实冲突处理，不覆盖外部内容。"""
+    from copy import deepcopy
+
     _write(tmp_path / "expenses.json", LEGACY_EXPENSES)
     dm = DataManager(tmp_path)
+    our_snapshot = deepcopy(dm.expenses.data)
     path = tmp_path / "expenses.json"
     external = _read(path)
+    external["records"][0]["amount"] = 37.5
     external["records"].append({"id": "e_ext", "amount": 99, "category": "food",
                                 "date": "2026-11-02"})
     _write(path, external)
+    external_snapshot = _read(path)
 
     conflicts = _collect_conflicts(dm)
     dm.flush_on_exit()
 
     assert [name for name, _ in conflicts] == ["expenses"]
-    on_disk = _read(path)
-    assert [r["id"] for r in on_disk["records"]] == ["e_001", "e_ext"], "外部改动必须保留"
+    assert _read(path) == external_snapshot, "外部文件的完整内容必须保留"
     copies = _conflict_copies(tmp_path)
     assert len(copies) == 1
-    ours = _read(copies[0])
-    assert [r["id"] for r in ours["records"]] == ["e_001"], "副本是我们内存里的版本"
+    conflict_path = Path(conflicts[0][1])
+    assert copies == [conflict_path], "信号路径必须指向唯一的冲突副本"
+    ours = _read(conflict_path)
+    assert ours == our_snapshot, "冲突副本必须完整保留退出前的我方内存快照"
     assert any(c["id"] == "subscription" for c in ours["categories"])
 
 
 def test_corrupt_file_is_never_overwritten_on_exit(qapp, tmp_path) -> None:
     """运行期间文件被写坏 → 退出仍拒绝覆盖，现场保留并留冲突副本。"""
+    from copy import deepcopy
+
     dm = DataManager(tmp_path)
     path = tmp_path / "inventory.json"
     dm.inventory.add_item({"name": "纸巾", "quantity": 1})
     dm.inventory.save()
+    our_snapshot = deepcopy(dm.inventory.data)
     path.write_text("{ 这不是 JSON", encoding="utf-8")
 
     conflicts = _collect_conflicts(dm)
@@ -224,23 +307,38 @@ def test_corrupt_file_is_never_overwritten_on_exit(qapp, tmp_path) -> None:
 
     assert path.read_text(encoding="utf-8") == "{ 这不是 JSON", "损坏现场必须保留"
     assert [name for name, _ in conflicts] == ["inventory"]
-    assert _conflict_copies(tmp_path)
+    copies = _conflict_copies(tmp_path)
+    assert len(copies) == 1
+    conflict_path = Path(conflicts[0][1])
+    assert copies == [conflict_path], "信号路径必须指向唯一的冲突副本"
+    assert _read(conflict_path) == our_snapshot, "冲突副本必须完整保留退出前的我方内存快照"
 
 
 def test_no_disk_baseline_is_treated_as_conflict(qapp, tmp_path) -> None:
-    """没有磁盘基线（`_disk_fingerprint is None`）而文件存在 → 禁止直接覆盖。"""
+    """没有磁盘基线而文件存在 → 保留原文件和包含未保存新增的我方副本。"""
+    from copy import deepcopy
+
     dm = DataManager(tmp_path)
     path = tmp_path / "inventory.json"
     dm.inventory.add_item({"name": "纸巾"})
     dm.inventory.save()
+    disk_snapshot = _read(path)
     dm.inventory._disk_fingerprint = None          # 模拟基线丢失
     dm.inventory.add_item({"name": "我方加的"})
+    our_snapshot = deepcopy(dm.inventory.data)
 
     conflicts = _collect_conflicts(dm)
     dm.flush_on_exit()
 
-    assert [it["name"] for it in _read(path)["items"]] == ["纸巾"], "没有基线时禁止覆盖"
+    assert _read(path) == disk_snapshot, "没有基线时必须保留磁盘完整快照"
     assert [name for name, _ in conflicts] == ["inventory"]
+    copies = _conflict_copies(tmp_path)
+    assert len(copies) == 1
+    conflict_path = Path(conflicts[0][1])
+    assert copies == [conflict_path], "信号路径必须指向唯一的冲突副本"
+    ours = _read(conflict_path)
+    assert ours == our_snapshot, "冲突副本必须完整保留退出前的我方内存快照"
+    assert [it["name"] for it in ours["items"]] == ["纸巾", "我方加的"]
 
 
 def test_offscreen_mainwindow_quit_with_legacy_files_is_silent(
