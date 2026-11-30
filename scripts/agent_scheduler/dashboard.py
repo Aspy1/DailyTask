@@ -80,7 +80,8 @@ def _elapsed(started: str) -> str:
 
 
 def collect(state_path: Path) -> dict:
-    jobs = (_read_json(state_path, {}) or {}).get("jobs", {})
+    state = _read_json(state_path, {}) or {}
+    jobs = state.get("jobs", {})
     counts = {"pending": 0, "running": 0, "done": 0, "failed": 0}
     totals = {"fixed": 0, "blocked": 0, "skip": 0}
     running, pending = [], []
@@ -121,7 +122,8 @@ def collect(state_path: Path) -> dict:
             "state": state_path.name, "counts": counts, "totals": totals,
             "running": sorted(running, key=lambda item: item["id"]),
             "pending": sorted(pending)[:12], "pending_total": len(pending),
-            "ledger": ledger, "waves": waves, "metrics": metrics}
+            "ledger": ledger, "waves": waves, "metrics": metrics,
+            "idle": bool(state.get("idle")), "probe": state.get("probe") or {}}
 
 
 def _metric_html(metrics: dict | None) -> str:
@@ -152,6 +154,16 @@ def _metric_html(metrics: dict | None) -> str:
 {reasons}</div>
 <div class="sub" style="margin-bottom:10px">本次累计：{(metrics.get('run') or {}).get('turns', 0)} turn · {(metrics.get('run') or {}).get('output_tokens', 0)} 输出 token · 重连 {(metrics.get('run') or {}).get('reconnects', 0)}（并发上限 {(metrics.get('run') or {}).get('concurrency_limit', 0)}）</div>
 <table><tr><th>重连原因</th><th>次数</th></tr>{top or "<tr><td colspan=2 class='muted'>窗口内没有重连</td></tr>"}</table>"""
+
+
+def _idle_html(data: dict) -> str:
+    if not data.get("idle"):
+        return ""
+    probe = data.get("probe") or {}
+    reason = probe.get("reason") or "等待首次探测"
+    when = probe.get("time") or "—"
+    return ("<div class='card' style='margin:12px 0'><b>闲置探测中</b> · 上次 "
+            f"{when} · {reason}</div>")
 
 
 def _html(data: dict) -> str:
@@ -185,6 +197,7 @@ h2{{font-size:14px;margin:22px 0 8px;color:#c8cfdb}} .muted{{color:#8b93a1;font-
 </style></head><body><div class="wrap">
 <h1>调度看板 <span class="pill">{data['state']}</span></h1>
 <div class="sub">更新于 {data['time']} · 每 10 秒刷新 · 只读</div>
+{_idle_html(data)}
 <div class="cards">
 <div class="card"><div class="n">{data['counts']['running']}</div><div class="k">并行中</div></div>
 <div class="card"><div class="n">{data['counts']['pending']}</div><div class="k">排队</div></div>

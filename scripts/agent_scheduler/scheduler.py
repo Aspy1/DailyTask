@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 import decisions
+import probe
 
 ROOT = Path(r"D:\ClaudeCoding\星驰docker")
 WORKSPACE = ROOT / "workspace" / "日程规划"
@@ -56,7 +57,9 @@ class Scheduler:
                  remind_every: int, remind_dir: Path | None,
                  alert_file: Path | None, pause_file: Path | None,
                  dry_run: bool = False, ratio_alert: bool = True,
-                 dashboard_port: int = 0) -> None:
+                 dashboard_port: int = 0,
+                 idle_probe: bool = False, probe_interval: int = 300,
+                 probe_timeout: int = 180) -> None:
         self.manifest = manifest
         self.state_path = state
         self.log_path = log_path
@@ -72,6 +75,13 @@ class Scheduler:
         self.dry_run = dry_run
         self.ratio_alert = ratio_alert
         self.dashboard_port = dashboard_port
+        self.idle_probe = idle_probe
+        self.probe_interval = max(30, probe_interval)
+        self.probe_timeout = probe_timeout
+        self.idle = idle_probe
+        self.last_probe = 0.0
+        self.zero_outputs = 0
+        self.probe_info: dict = {}
         self.procs: dict[str, subprocess.Popen] = {}
         self.key = self._load_key()
         self.order = self._load_manifest()
@@ -116,7 +126,9 @@ class Scheduler:
 
     def _save(self) -> None:
         self.state_path.write_text(
-            json.dumps({"jobs": self.jobs}, ensure_ascii=False, indent=1), encoding="utf-8")
+            json.dumps({"jobs": self.jobs, "idle": self.idle,
+                        "probe": self.probe_info}, ensure_ascii=False, indent=1),
+            encoding="utf-8")
 
     # ── 日志 / 提醒 / 告警 ────────────────────────────────
     def log(self, message: str) -> None:
@@ -248,7 +260,21 @@ class Scheduler:
         job["finished"] = now()
         if ok:
             job["status"] = "done"
-            self.log(f"{job_id} 完成（结果行 {self._result_rows(Path(job['dir']))}）")
+            rows = self._result_rows(Path(job["dir"]))
+            self.log(f"{job_id} 完成（结果行 {rows}）")
+            if self.idle_probe:
+                if rows == 0:
+                    self.zero_outputs += 1
+                    if self.zero_outputs >= 3 and not self.idle:
+                        self.idle = True
+                        self.log(f"连续 {self.zero_outputs} 个 job 零产出，进入闲置探测")
+                        self.decisions.add(
+                            "idle", "连续零产出，暂停派活",
+                            context=f"最近 {self.zero_outputs} 个完成 job 结果为空",
+                            options="心跳通过后自动恢复；也可人工检查",
+                            wave=self.wave_index)
+                else:
+                    self.zero_outputs = 0
         else:
             job["attempts"] += 1
             if job["attempts"] < 2:
@@ -339,6 +365,22 @@ class Scheduler:
         path.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
         self.log(f"波次报告 {path.name}")
 
+    def _probe_if_due(self, running: int) -> None:
+        """闲置且没有任务在跑时，按间隔探测；通过才恢复派活。"""
+        if running:
+            return
+        if time.monotonic() - self.last_probe < self.probe_interval:
+            return
+        self.last_probe = time.monotonic()
+        ok, reason = probe.run_probe(self.probe_timeout, self.key)
+        self.probe_info = {"time": now(), "ok": ok, "reason": reason}
+        self.log(("心跳通过：" if ok else "心跳失败：") + reason)
+        self._save()
+        if ok:
+            self.idle = False
+            self.zero_outputs = 0
+            self.log("心跳恢复，继续派活")
+
     def run(self) -> int:
         if self.dashboard_port:
             import dashboard
@@ -358,9 +400,12 @@ class Scheduler:
         self.wave_launched = len(self.wave_members)
         while True:
             self._reap()
+            running = sum(1 for j in self.jobs.values() if j["status"] == "running")
             if self.pause_file and self.pause_file.exists():
                 self.paused = True
-            if not self.paused:
+            if self.idle and not self.paused:
+                self._probe_if_due(running)
+            if not self.paused and not self.idle:
                 picked = self._pick()
                 for job in picked:
                     if self.dry_run:
@@ -414,13 +459,20 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-ratio-alert", action="store_true")
     parser.add_argument("--dashboard-port", type=int, default=0)
+    parser.add_argument("--idle-probe", action="store_true",
+                        help="闲置时先心跳探测，通过才派活；连续零产出自动进入闲置")
+    parser.add_argument("--probe-interval", type=int, default=300,
+                        help="心跳间隔秒数（默认 300）")
+    parser.add_argument("--probe-timeout", type=int, default=180,
+                        help="单次心跳超时秒数（默认 240）")
     args = parser.parse_args()
     args.log.parent.mkdir(parents=True, exist_ok=True)
     Scheduler(args.manifest, args.state, args.log, args.lo, args.hi,
               args.wave, args.wave_size, args.gate_cmd,
               args.remind_every, args.remind_dir, args.alert_file,
               args.pause_file, args.dry_run, not args.no_ratio_alert,
-              args.dashboard_port).run()
+              args.dashboard_port, args.idle_probe, args.probe_interval,
+              args.probe_timeout).run()
 
 
 if __name__ == "__main__":
