@@ -15,5 +15,6 @@ $k = ConvertTo-SecureString -String $env:RELAY_KEY -AsPlainText -Force
     -MaxSteps 20 `
     -MaxRounds 1 `
     -NamePrefix 'xjprobe' `
+    -OneShotPrompt 'Run pwd, then run echo CODEX_PROBE_OK, then reply with both outputs.' `
     -ApiKey $k
 exit $LASTEXITCODE
