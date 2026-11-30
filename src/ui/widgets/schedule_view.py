@@ -49,23 +49,29 @@ from src.ui.widgets.schedule_slots import (
 logger = logging.getLogger(__name__)
 
 
-def slot_content_hash(items: list[dict], ddls: list[dict], is_current: bool) -> str:
+def _course_note_titles(course_name: str, plans: list[dict]) -> list[str]:
+    """Share the displayed course-note projection with the slot fingerprint."""
+    return [str(plan.get("title", "")) for plan in plans
+            if plan.get("course_name") == course_name and plan.get("type") == "course_note"]
+
+
+def slot_content_hash(items: list[dict], ddls: list[dict], is_current: bool,
+                      plans: list[dict] | None = None) -> str:
     """时段内容指纹，用于增量刷新时跳过未变的卡片。
 
     ⚠ 完成状态（`done`）必须参与指纹：不参与时打卡后卡片不会重建，
     显示仍是 ○ / 未划线 —— 这是 hash 增量刷新的经典漏项。
+    原始条目也参与指纹，覆盖菜单回调依赖的 ID/属性；课程备注使用渲染的同一投影。
     """
     import hashlib
     import json
 
     content_key = json.dumps({
-        'items': [{'t': i['type'], 'n': i.get('name', '') or i.get('title', ''),
-                   'nt': i.get('note', ''), 'd': i.get('duration', 0),
-                   'l': i.get('location', ''), 'rt': i.get('reminder_time', ''),
-                   'pt': i.get('plan_type', ''), 'cn': i.get('course_name', ''),
-                   'done': bool(i.get('done'))}
-                  for i in items],
-        'ddls': [{'t': d.get('title', ''), 'd': d.get('due_date', '')[:16]} for d in ddls],
+        'items': items,
+        'course_notes': [_course_note_titles(i['name'], plans or [])
+                         for i in items if i['type'] == 'course'],
+        'ddls': [{'t': d.get('title', ''), 'd': d.get('due_date', '')[:16],
+                  'cn': d.get('course_name', '') or ''} for d in ddls],
         'cur': is_current,
     }, sort_keys=True).encode()
     return hashlib.md5(content_key, usedforsecurity=False).hexdigest()
@@ -99,7 +105,7 @@ def _stage_day_cards(view, target: date, force: bool, colors: dict) -> tuple[int
             items = slot_data.get(period, [])
             ddls = ddl_by_slot.get(period, [])
             is_current = (period == current_slot and view._day_offset == 0)
-            new_hash = slot_content_hash(items, ddls, is_current)
+            new_hash = slot_content_hash(items, ddls, is_current, plans)
             if not force and period in view._slot_cards and view._slot_hashes.get(period) == new_hash:
                 continue
             staged[period] = (
@@ -423,12 +429,11 @@ class ScheduleView(QWidget):
             loc_lbl = QLabel(loc)
             loc_lbl.setStyleSheet(f"color: {c['fg_hint']}; font-size: {SIZE_BODY_S}px;")
             ccl.addWidget(loc_lbl)
-        for plan in plans:
-            if plan.get("course_name") == item["name"] and plan.get("type") == "course_note":
-                note_lbl = QLabel(f"📌 {plan.get('title', '')}")
-                note_lbl.setStyleSheet(f"color: {c['accent_text']}; font-size: {SIZE_BODY_L}px; font-weight: 600;")
-                note_lbl.setWordWrap(True)
-                ccl.addWidget(note_lbl)
+        for title in _course_note_titles(item["name"], plans):
+            note_lbl = QLabel(f"📌 {title}")
+            note_lbl.setStyleSheet(f"color: {c['accent_text']}; font-size: {SIZE_BODY_L}px; font-weight: 600;")
+            note_lbl.setWordWrap(True)
+            ccl.addWidget(note_lbl)
         return course_card
 
     def _create_plan_item(self, item: dict, c: dict) -> QWidget:

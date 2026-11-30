@@ -263,7 +263,6 @@ def test_toggle_habit_rolls_back_on_save_failure(qapp, monkeypatch) -> None:
     emitted: list[str] = []
     model = HabitModel.__new__(HabitModel)
     model.data = {"habits": [], "logs": {}}
-    model._rebuild_index()
     model.add_habit({"id": "h1", "name": "walk", "streak": 2, "longest_streak": 2,
                      "attached_tasks": [{"name": "stretch", "delay_hours": 1}]})
     model.add_habit({"id": "h2", "name": "read", "streak": 7})

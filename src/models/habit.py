@@ -3,7 +3,7 @@
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from src.models.base import BaseJsonModel, next_id
 
@@ -27,20 +27,11 @@ class HabitModel(BaseJsonModel):
 
     def __init__(self, file_path: Path) -> None:
         super().__init__(file_path, DEFAULT_HABITS)
-        self._rebuild_index()
 
-    def load(self) -> dict[str, Any]:
-        data = super().load()
-        self._rebuild_index()
-        return data
-
-    def reload(self) -> None:
-        super().reload()
-        self._rebuild_index()
-
-    def _rebuild_index(self) -> None:
-        # 坏数据（缺 id）不能让模型加载直接 KeyError；跳过即可（其余习惯照常工作）
-        self._habit_by_id = {h["id"]: h for h in self.habits if h.get("id")}
+    @property
+    def _habit_by_id(self) -> dict[str, dict]:
+        # habits 暴露可变列表；动态构建映射，避免外部改动 id 后留下过期索引。
+        return {h["id"]: h for h in self.habits if h.get("id")}
 
     @property
     def habits(self) -> list[dict]:
@@ -74,10 +65,11 @@ class HabitModel(BaseJsonModel):
         habit.setdefault("canceled_on", [])
         habit.setdefault("created_at", datetime.now().isoformat())
         habits.append(habit)
-        self._habit_by_id[hid] = habit
         return hid
 
     def update_habit(self, habit_id: str, changes: dict) -> bool:
+        if "id" in changes:
+            return False
         habit = self._habit_by_id.get(habit_id)
         if habit:
             habit.update(changes)
@@ -264,6 +256,5 @@ class HabitModel(BaseJsonModel):
         for i, h in enumerate(habits):
             if h.get("id") and h.get("id") == habit_id:
                 habits.pop(i)
-                self._habit_by_id.pop(habit_id, None)
                 return True
         return False

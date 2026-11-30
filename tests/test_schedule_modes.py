@@ -273,3 +273,11 @@ def test_course_panel_is_reachable_from_workspace(qapp, tmp_path) -> None:
     assert "courses" not in ws._panel_map          # 独立面板已取消
     assert ws.course_panel is ws._schedule_view.course_panel
     assert ws.course_panel.table is not None
+
+
+def test_course_note_is_rendered_on_slot_card(qapp, tmp_path) -> None:
+    sv, _dm = _view(tmp_path)
+    plans = [{"course_name": "高等数学", "type": "course_note", "title": "带计算器"}]
+    card = sv._create_course_item({"name": "高等数学"}, plans, theme.get_colors())
+    texts = [label.text() for label in card.findChildren(QLabel)]
+    assert any("📌 带计算器" in text for text in texts)
