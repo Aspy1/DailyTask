@@ -94,10 +94,10 @@ class _FakeSettings:
 
 
 def test_balance_skipped_for_custom_endpoint(qapp, monkeypatch) -> None:
-    from src.services import ai_service
+    from src.services import ai_context, ai_service
 
     calls: list[str] = []
-    monkeypatch.setattr(ai_service.deepseek, "balance_text",
+    monkeypatch.setattr(ai_context.deepseek, "balance_text",
                         lambda key: calls.append(key) or "¥1")
 
     custom = ai_service.AIService(_FakeSettings("deepseek", "https://api.openai.com/v1"), None)

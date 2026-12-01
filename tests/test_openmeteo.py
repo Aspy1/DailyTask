@@ -42,10 +42,8 @@ def test_format_for_ai_tolerates_empty_payload() -> None:
 
 
 def test_fetch_text_for_ai_never_raises_on_http_error(monkeypatch) -> None:
-    import requests
-
     def boom(*_a: object, **_kw: object) -> None:
-        raise requests.HTTPError("500")
+        raise openmeteo.requests.HTTPError("500")
 
     monkeypatch.setattr(openmeteo, "_request", boom)
     assert openmeteo.fetch_text_for_ai() == "  天气查询失败"
@@ -78,7 +76,8 @@ def test_open_meteo_endpoint_defined_once() -> None:
 
 def test_ai_service_delegates_to_shared_adapter() -> None:
     """AI 侧不得再自带天气码映射 / 内联 Open-Meteo / 内联余额解析。"""
-    src = (ROOT / "src/services/ai_service.py").read_text(encoding="utf-8")
+    src = "".join((ROOT / path).read_text(encoding="utf-8") for path in (
+        "src/services/ai_service.py", "src/services/ai_context.py"))
     assert "openmeteo.fetch_text_for_ai" in src
     # 余额的请求与格式化都在共享适配器里（2026-10-16 收拢成 deepseek.balance_text）
     assert "deepseek.balance_text" in src

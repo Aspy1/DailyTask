@@ -2,8 +2,7 @@
   "bare_except": [],
   "network": [
     "tests/test_hermes_edges.py::test_bridge_delegates_to_running_application_receiver",
-    "tests/test_hermes_gateway_control.py::test_settings_buttons_dispatch_without_creating_the_old_assistant",
-    "tests/test_openmeteo.py::test_fetch_text_for_ai_never_raises_on_http_error"
+    "tests/test_hermes_gateway_control.py::test_settings_buttons_dispatch_without_creating_the_old_assistant"
   ],
   "no_assert": [
     "tests/test_ai_verify.py::test_all_write_commands_verify_against_real_data"

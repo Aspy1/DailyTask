@@ -14,14 +14,15 @@ import pytest
 
 from src.models import semester_paths
 from src.services.data_manager import DataManager
-from src.ui.panels import task_panel as tp
+from src.ui.panels import task_cells
 from src.ui.panels.task_panel import TaskPanel
 
 
 @pytest.fixture(autouse=True)
 def _no_modal(monkeypatch) -> None:
     """弹窗是模态的：离屏跑测试会一直等关闭。项目里同类测试都这样打桩。"""
-    monkeypatch.setattr(tp.QMessageBox, "warning", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(task_cells.QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: None))
 
 
 def _seed(dm: DataManager, title: str = "算法实验报告") -> str:
