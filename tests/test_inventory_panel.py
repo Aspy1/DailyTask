@@ -1,3 +1,4 @@
+# ruff: noqa: B905
 """`inventory_panel` 的卡片渲染守卫。
 
 这个面板此前**没有任何测试覆盖**。这一批把它的 5 张卡从"内联 QSS 的 QWidget"
@@ -14,8 +15,9 @@
 """
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
+from src.i18n.loader import tr
 from src.models.inventory import InventoryModel
 from src.ui.styles.cards import Card
 from src.ui.styles.theme import SPACING
@@ -48,35 +50,79 @@ def _flush_deletes() -> None:
 
 
 def test_refresh_does_not_accumulate_cards(qapp, tmp_path) -> None:
-    panel = _panel(qapp, [ITEM], tmp_path)
-    first = len(panel.findChildren(Card))
+    panel = _panel(qapp, [dict(ITEM)], tmp_path)
+    inventory = panel._dm.inventory
+    original_categories = list(dict.fromkeys([*inventory.categories, ITEM["category"]]))
+    cards = panel.findChildren(Card)
+    first = len(cards)
     assert first > 0, "分类视图至少应渲染出一张卡片"
 
-    for _ in range(3):
+    for refresh_index in range(3):
+        previous_cards = cards
+        previous_categories = list(inventory.categories)
+        categories = [f"刷新{refresh_index}-{name}" for name in original_categories]
+        inventory.data["categories"] = categories
+        inventory.data["items"] = [
+            {**ITEM, "id": f"i_refresh_{refresh_index}_{index}", "category": categories[0]}
+            for index in range(refresh_index + 2)
+        ]
         panel._refresh()
         _flush_deletes()
+        qapp.processEvents()
 
-    assert len(panel.findChildren(Card)) == first, "刷新不应累积旧卡片"
+        cards = panel.findChildren(Card)
+        assert len(cards) == first, "每次刷新都不应累积或漏建卡片"
+        assert all(
+            card is not old_card for card in cards for old_card in previous_cards
+        ), "刷新应替换旧卡片，不能仅保留相同数量的旧卡"
+        for card, category in zip(cards, categories):
+            texts = {label.text() for label in card.findChildren(QLabel)}
+            assert category in texts, "卡片应展示本次刷新的分类名称"
+            count = refresh_index + 2 if category == categories[0] else 0
+            assert tr("panel.inventory.count_pieces", n=count) in texts, "卡片应展示最新数量"
+            assert texts.isdisjoint(previous_categories), "卡片不应残留上次的分类名称"
 
 
 def test_instance_cards_are_indented_via_wrapper(qapp, tmp_path) -> None:
-    panel = _panel(qapp, [ITEM], tmp_path)
-    # 直接摆到"组视图 + 已展开"，省去逐级点击
-    panel._current_category = "药品"
-    panel._current_group = "急救"
-    panel._expanded_items = {"i_001"}
-    panel._refresh()
+    instances = [
+        {"tags": ["随身"], "status": "充足", "notes": "随身备用"},
+        {"tags": ["替换"], "status": "不足", "notes": "剩余一片"},
+        {"tags": ["补充"], "status": "需购", "notes": "用完补货"},
+    ]
+    item = {**ITEM, "quantity": len(instances), "instances": instances}
+    panel = _panel(qapp, [item], tmp_path)
+    # 通过入口方法准备布局状态；点击交互不在本测试中断言。
+    panel._enter_category(item["category"])
+    panel._enter_group(item["group"])
+    panel._toggle_expand(item["id"])
+    _flush_deletes()
     qapp.processEvents()
 
     cards = panel.findChildren(Card)
-    subs = [w for w in cards if w.variant == "sub"]
-    assert subs, "展开的实例卡应使用 `sub` 变体"
-    parent_card = next((w for w in cards if w.variant == "item"), None)
-    assert parent_card is not None, "组视图应有一张 `item` 变体的类型卡"
+    parent_cards = [card for card in cards if card.variant == "item"]
+    subs = [card for card in cards if card.variant == "sub"]
+    assert len(parent_cards) == 1, "组视图应有且仅有一张类型卡"
+    assert len(subs) == len(instances), "每个真实实例都应渲染为一张子卡"
+    parent_card = parent_cards[0]
+    assert panel._card_layout.count() == len(instances) + 2, "类型卡、各实例行及末尾弹簧"
+    assert panel._card_layout.itemAt(0).widget() is parent_card
+    parent_x = parent_card.mapTo(panel._container, QPoint(0, 0)).x()
 
-    def x_in_container(w: QWidget) -> int:
-        return w.mapTo(panel._container, QPoint(0, 0)).x()
-
-    offset = x_in_container(subs[0]) - x_in_container(parent_card)
-    assert offset == SPACING["spacing_xxl"], (
-        f"实例卡相对类型卡应缩进 {SPACING['spacing_xxl']}px，实际 {offset}px")
+    for index, inst in enumerate(instances, start=1):
+        wrapper = panel._card_layout.itemAt(index).widget()
+        assert isinstance(wrapper, QWidget) and not isinstance(wrapper, Card), (
+            f"实例 #{index} 必须由顶层容器控件承载，不能直接插入卡片或嵌套布局")
+        assert wrapper.parentWidget() is panel._container
+        row_layout = wrapper.layout()
+        assert isinstance(row_layout, QHBoxLayout), "实例行应使用水平布局"
+        assert row_layout.count() == 1, "每个容器只应承载对应的实例卡"
+        sub = row_layout.itemAt(0).widget()
+        assert isinstance(sub, Card) and sub.variant == "sub"
+        assert sub.parentWidget() is wrapper, "子卡必须直接属于对应的容器控件"
+        assert row_layout.contentsMargins().left() == SPACING["spacing_xxl"]
+        texts = {label.text() for label in sub.findChildren(QLabel)}
+        assert {f"#{index}", inst["status"], inst["notes"], *inst["tags"]} <= texts, (
+            f"实例 #{index} 应展示自身的数据，而不是按数量生成的默认数据")
+        offset = sub.mapTo(panel._container, QPoint(0, 0)).x() - parent_x
+        assert offset == SPACING["spacing_xxl"], (
+            f"实例 #{index} 应缩进 {SPACING['spacing_xxl']}px，实际 {offset}px")

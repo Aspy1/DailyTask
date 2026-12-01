@@ -174,7 +174,99 @@ def test_update_item_can_set_runs_out(sandbox) -> None:
 
 
 def test_runs_out_item_shows_up_in_restock(sandbox) -> None:
-    """到点的东西要进 `need_restock`（→ 托盘 + 邮件提醒）。"""
-    run('add_item --name "过期鱼油" --quantity 1 --runs-out 2020-01-01')
-    assert "过期鱼油" in run("need_restock")
-    assert InventoryModel  # 模型可用（导入自检）
+    """只列出已过期和 7 天警示窗内的物品，排除第 8 天的对照。"""
+    cases = {
+        "过期鱼油": ("2020-01-01", "需购"),
+        "将用完抽纸": ("2026-01-08", "不足"),
+        "充足茶包": ("2026-01-09", "充足"),
+    }
+    added_ids = {}
+    for name, (runs_out_on, _status) in cases.items():
+        result = run(
+            f'add_item --name "{name}" --quantity 999 --runs-out {runs_out_on}'
+        )
+        fields = result.split()
+        assert fields[:2] == ["OK", "add_item"]
+        assert len(fields) >= 3
+        added_ids[name] = fields[2]
+
+    stored = read_json(sandbox, "inventory.json")["items"]
+    assert len(stored) == len(cases)
+    assert {item["name"] for item in stored} == set(cases)
+    for item in stored:
+        runs_out_on, status = cases[item["name"]]
+        assert item["id"] == added_ids[item["name"]]
+        assert item["runs_out_on"] == runs_out_on
+        assert item["quantity"] == 999
+        assert item["status"] == status
+
+    inventory = InventoryModel(sandbox / "inventory.json")
+    inventory.load()
+    assert sorted((item["id"], item["name"]) for item in inventory.need_restock) == sorted([
+        (added_ids["过期鱼油"], "过期鱼油"),
+        (added_ids["将用完抽纸"], "将用完抽纸"),
+    ])
+    output = run("need_restock")
+    assert "过期鱼油" in output
+    assert "将用完抽纸" in output
+    assert "充足茶包" not in output
+
+
+@pytest.mark.parametrize(
+    ("runs_out_on", "expected_status"),
+    [
+        ("2020-01-01", "需购"),
+        ("2026-01-08", "不足"),
+        ("2026-01-09", "充足"),
+    ],
+)
+def test_runs_out_item_reaches_tray_and_email(
+    sandbox, qapp, monkeypatch, runs_out_on: str, expected_status: str,
+) -> None:
+    """实际调用补货通知链，分别观察托盘信号和邮件出口，不连接外部服务。"""
+    from src.models import inventory
+    from src.services.data_manager import DataManager
+    from src.services.reminder_service import ReminderService
+    from src.services.settings_manager import SettingsManager
+
+    monkeypatch.setattr("src.services.reminder_rules.date", inventory.date)
+    result = run(
+        f'add_item --name "日期驱动物品" --quantity 999 --runs-out {runs_out_on}'
+    )
+    assert result.split()[:2] == ["OK", "add_item"]
+    result = run('add_item --name "充足对照物品" --quantity 999 --runs-out 2026-06-30')
+    assert result.split()[:2] == ["OK", "add_item"]
+    stored = read_json(sandbox, "inventory.json")["items"]
+    assert len(stored) == 2
+    assert {item["name"]: item["status"] for item in stored} == {
+        "日期驱动物品": expected_status,
+        "充足对照物品": "充足",
+    }
+
+    dm = DataManager(sandbox)
+    dm.inventory.load()
+    settings = SettingsManager(sandbox / "restock-notifications.ini")
+    settings.load()
+    settings.set("General", "reminder_enabled", "true")
+    reminder = ReminderService(settings, dm)
+    mails: list[tuple[str, str]] = []
+    trays: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        reminder, "_send_email", lambda subject, body: mails.append((subject, body)),
+    )
+    reminder.reminder_notify.connect(lambda title, body: trays.append((title, body)))
+
+    reminder._check_restock()
+
+    if expected_status == "充足":
+        assert trays == []
+        assert mails == []
+    else:
+        assert len(trays) == 1
+        assert len(mails) == 1
+        for title, body in (trays[0], mails[0]):
+            assert title == "续费 / 补买提醒"
+            assert "补买提醒" in body
+            assert "日期驱动物品" in body
+            assert f" · {expected_status}）" in body
+            assert "充足对照物品" not in body

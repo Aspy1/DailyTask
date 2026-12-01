@@ -135,13 +135,51 @@ def test_denied_high_risk_action_writes_nothing_and_is_audited(sandbox) -> None:
     assert request_approvals[0]["reason"] == ai_approval.DENIED
 
 
-def test_timeout_is_a_denial() -> None:
-    broker = ai_approval.ApprovalBroker(timeout_s=0.05)
+@pytest.mark.parametrize("approve_before_deadline", [False, True],
+                         ids=["timeout", "approve-before-deadline"])
+def test_timeout_is_a_denial(monkeypatch, approve_before_deadline: bool) -> None:
+    """用受控 Event.wait 推进虚拟时钟，核对截止边界、在途清理和迟到答复。"""
+    timeout_s = 0.05
+    broker = ai_approval.ApprovalBroker(timeout_s=timeout_s)
     broker.attach()
-    started = time.monotonic()
-    outcome = broker.request(_request(broker))
-    assert outcome.granted is False and outcome.reason == ai_approval.TIMEOUT
-    assert time.monotonic() - started < 3.0
+    request = _request(broker)
+    pending = ai_approval._Pending()
+    now = 0.0
+    waits: list[float] = []
+    issued: list[str] = []
+
+    def wait_until_deadline(timeout: float) -> bool:
+        nonlocal now
+        waits.append(timeout)
+        assert timeout == timeout_s, "等待预算必须完整，不能过早超时"
+        now = timeout_s - 0.001
+        assert broker.pending == 1
+        assert broker._pending[request.request_id] is pending
+        assert pending.outcome is None and not pending.event.is_set()
+        if approve_before_deadline:
+            issued.append(broker.issue_gesture())
+            assert broker.resolve(request.request_id, True, issued[0]) is True
+        else:
+            now = timeout_s
+        return pending.event.is_set()
+
+    monkeypatch.setattr(pending.event, "wait", wait_until_deadline)
+    monkeypatch.setattr(ai_approval, "_Pending", lambda: pending)
+    outcome = broker.request(request)
+
+    assert waits == [timeout_s], "请求必须实际进入且仅进入一次限时等待"
+    assert now == pytest.approx(timeout_s - 0.001 if approve_before_deadline else timeout_s)
+    assert outcome.granted is approve_before_deadline
+    expected_reason = ai_approval.APPROVED if approve_before_deadline else ai_approval.TIMEOUT
+    assert outcome.reason == expected_reason
+    assert outcome.gesture_id == (issued[0] if approve_before_deadline else "")
+    assert broker.pending == 0
+    assert request.request_id not in broker._pending
+    assert broker._gestures == set(), "超时不产生令牌，批准时签发的令牌必须已消费"
+    now = timeout_s + 0.001
+    assert broker.resolve(request.request_id, True, outcome.gesture_id) is False
+    assert broker.pending == 0 and broker._gestures == set()
+    assert pending.outcome == (outcome if approve_before_deadline else None)
 
 
 def test_forged_gesture_is_rejected() -> None:

@@ -26,7 +26,7 @@ def main() -> int:
     for key, job in state.items():
         if job["status"] != "done" or key in synced:
             continue
-        rows_path = SCHED / "jobs-wave11" / key / "结果.csv"
+        rows_path = WS / job["dir"] / "结果.csv"
         try:
             rows = list(csv.DictReader(rows_path.open(encoding="utf-8-sig")))
         except OSError:

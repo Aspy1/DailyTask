@@ -21,11 +21,39 @@ def _src(rel: str) -> str:
 
 def test_ai_markdown_avoids_list_blocks() -> None:
     """⚠ 行距回归：Qt 给 `<ul>/<li>` 加的块间距很大，回复看着像被拉开。"""
+    from html.parser import HTMLParser
+
     from src.ui.components.ai_panel import _md_to_html
 
+    class OutputParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.tags: set[str] = set()
+            self.parts: list[str] = []
+
+        def handle_starttag(self, tag, attrs) -> None:
+            self.tags.add(tag)
+            if tag == "br":
+                self.parts.append("\n")
+
+        def handle_endtag(self, tag) -> None:
+            self.tags.add(tag)
+
+        def handle_data(self, data) -> None:
+            self.parts.append(data)
+
     out = _md_to_html("- 甲\n- 乙\n\n\n丙")
-    assert "<ul" not in out and "<li>" not in out, "项目符号不该用列表块"
-    assert "•" in out, "要用 • 直接拼"
+    parsed = OutputParser()
+    parsed.feed(out)
+    parsed.close()
+    assert not parsed.tags & {"ul", "ol", "li"}, "项目符号不该用列表块（含带属性的标签）"
+
+    rendered = "".join(parsed.parts).replace("\xa0", " ")
+    for content in ("甲", "乙", "丙"):
+        assert rendered.count(content) == 1, f"正文 {content} 必须保留且仅出现一次"
+    assert rendered.count("•") == 2, "两个列表项必须各有一个 •"
+    assert rendered.index("甲") < rendered.index("乙") < rendered.index("丙"), "正文顺序不该改变"
+    assert rendered.splitlines() == ["• 甲", "• 乙", "丙"], "两个列表项和段落应分行，空行应折叠"
     assert "<br><br>" not in out, "空行要折叠掉（否则行距过大）"
 
 

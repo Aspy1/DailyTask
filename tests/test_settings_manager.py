@@ -242,9 +242,40 @@ def test_corrupt_file_is_quarantined_on_save(sandbox) -> None:
     assert SettingsManager(path).get("AI", "model") == "new-model"
 
 
-def test_load_discards_unsaved_changes(tmp_path) -> None:
+def test_load_discards_unsaved_changes(tmp_path, monkeypatch) -> None:
     path = tmp_path / "settings.ini"
     settings = SettingsManager(path)
+    settings.set("AI", "model", "persisted-model")
+    assert settings.save() is True
+    assert _read(path).get("AI", "model") == "persisted-model"
+
+    atomic_write, replace = _spy_writes(settings, monkeypatch)
     settings.set("AI", "model", "unsaved")
+    assert settings.get("AI", "model") == "unsaved"
     settings.load()
-    assert settings.get("AI", "model") == "deepseek-chat"
+    assert settings.get("AI", "model") == "persisted-model"
+
+    # load 必须清脏；否则后续 save 会把外部的新值覆盖成旧内存值。
+    parser = _read(path)
+    assert parser.get("AI", "model") == "persisted-model"
+    parser.set("AI", "model", "external-after-load")
+    with path.open("w", encoding="utf-8") as stream:
+        parser.write(stream)
+    before = path.read_bytes()
+    assert settings.save() is False
+    assert path.read_bytes() == before
+    atomic_write.assert_not_called()
+    replace.assert_not_called()
+
+    # 真正保存另一个键时，也不能让被丢弃的修改复活。
+    settings.set("General", "theme", "dark")
+    assert settings.save() is True
+    parser = _read(path)
+    assert parser.get("AI", "model") == "external-after-load"
+    assert parser.get("General", "theme") == "dark"
+    reopened = SettingsManager(path)
+    assert reopened.get("AI", "model") == "external-after-load"
+    assert reopened.get("General", "theme") == "dark"
+    assert reopened.save() is False
+    atomic_write.assert_called_once()
+    replace.assert_called_once()

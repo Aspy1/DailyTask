@@ -29,12 +29,18 @@ ROLES = ("page", "chrome", "content", "transition", "row_alt", "elevated")
 
 @pytest.fixture(autouse=True)
 def _restore_theme_mode(qapp) -> Iterator[None]:
-    """本文件会临时改 `theme._current_mode`；测完必须还原，否则后面的 UI 测试换色。"""
+    """临时切主题后还原模式、缓存和应用调色板，避免影响后续 UI 测试。"""
     from src.ui.styles import theme
 
-    before = (theme._current_mode, theme._color_cache)
-    yield
-    theme._current_mode, theme._color_cache = before
+    before = (theme.get_mode(), theme._color_cache)
+    palette = qapp.palette()
+    try:
+        yield
+    finally:
+        if theme.get_mode() != before[0]:
+            theme.switch_theme(before[0])
+        theme._color_cache = before[1]
+        qapp.setPalette(palette)
 
 
 # ── motion ──────────────────────────────────────────────────
@@ -160,14 +166,28 @@ def test_surface_roles_have_notes() -> None:
     assert not missing, f"表面角色没写用途：{missing}"
 
 
-def test_surface_color_follows_the_current_mode() -> None:
+@pytest.mark.parametrize("mode", MODES)
+def test_surface_color_resolves_an_explicit_mode(mode: str) -> None:
+    """纯角色映射与主题切换分开核对。"""
     from src.ui.styles import theme
 
-    for mode in MODES:
-        theme._current_mode = mode
-        theme._color_cache = None
+    for role, token in TOKENS["surfaces"].items():
+        assert theme.surface_color(role, mode=mode) == TOKENS["colors"][mode][token]
+
+
+@pytest.mark.parametrize(("start_mode", "other_mode"), [MODES, MODES[::-1]])
+def test_surface_color_follows_the_current_mode(start_mode: str, other_mode: str) -> None:
+    """走生产入口往返切换；每轮预热的缓存必须由下次切换自行失效。"""
+    from src.ui.styles import theme
+
+    for mode in (start_mode, other_mode, start_mode):
+        theme.switch_theme(mode)
+        assert theme.get_mode() == mode
+        # 留下真实颜色缓存给下一轮，不能在测试中手动清空。
+        assert theme.get_colors() == TOKENS["colors"][mode]
         for role, token in TOKENS["surfaces"].items():
-            assert theme.surface_color(role) == TOKENS["colors"][mode][token]
+            assert theme.surface_color(role) == TOKENS["colors"][mode][token], \
+                f"切换到 {mode} 后 surfaces.{role} 仍使用了旧主题色"
 
 
 def test_chrome_surface_is_a_distinct_layer_from_content() -> None:

@@ -1,10 +1,11 @@
+# ruff: noqa: ANN201
 """同一时段两门课（选修过多 / 重修）的检测与呈现。
 
 **回归背景**：周视图原来用 `setCellWidget` 直接放课程块 —— 同一格的第二门课
 **静默覆盖**第一门，课表看起来"只有一门课"，用户不知道撞课了、也就想不到请假。
 """
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 from PySide6.QtWidgets import QLabel
@@ -23,18 +24,77 @@ def _course(name: str, day: int = 1, start: int = 1, end: int = 1,
             "week_parity": parity, "excluded_weeks": list(excluded)}
 
 
-def _monday() -> date:
-    today = schedule_date()
+@pytest.fixture
+def freeze_clock(monkeypatch):
+    """夹具、模型和视图使用同一次固定取时，并保留凌晨业务日语义。"""
+    def freeze(frozen_now: datetime) -> date:
+        business_day = schedule_date(frozen_now)
+
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen_now if tz is None else frozen_now.astimezone(tz)
+
+        class FrozenDate(date):
+            @classmethod
+            def today(cls) -> date:
+                return business_day
+
+        monkeypatch.setattr("src.models.course.datetime", FrozenDateTime)
+        monkeypatch.setattr("src.models.semester_registry.date", FrozenDate)
+        monkeypatch.setattr("src.ui.panels.course_panel.date", FrozenDate)
+        monkeypatch.setattr("src.ui.widgets.schedule_view.datetime", FrozenDateTime)
+        return schedule_date()
+
+    return freeze
+
+
+@pytest.fixture
+def business_day(freeze_clock) -> date:
+    # 凌晨仍属于前一业务日，播种、初始化和刷新都不能再次读取真实时钟。
+    return freeze_clock(datetime(2026, 3, 19, 0, 30))
+
+
+def _monday(today: date) -> date:
     return today - timedelta(days=today.isoweekday() - 1)
 
 
-def _dm_with_semester(tmp_path) -> DataManager:
+def _dm_with_semester(tmp_path, business_day: date) -> DataManager:
     dm = DataManager(tmp_path)
-    dm.courses._data["semesters"] = [{
-        "id": "s", "name": "本学期", "start_date": _monday().isoformat(),
-        "total_weeks": 16, "period_count": 5, "exam_weeks": 1}]
-    dm.courses._data["current_semester"] = "s"
+    dm.create_semester("本学期", _monday(business_day), total_weeks=16,
+                       period_count=5, exam_weeks=1)
     return dm
+
+
+@pytest.mark.parametrize(
+    ("frozen_now", "expected_day", "expected_monday", "expected_week"), [
+        (datetime(2026, 3, 22, 23, 59), date(2026, 3, 22), date(2026, 3, 16), 1),
+        (datetime(2026, 3, 23, 0, 0), date(2026, 3, 22), date(2026, 3, 16), 1),
+        (datetime(2026, 3, 23, 0, 59), date(2026, 3, 22), date(2026, 3, 16), 1),
+        (datetime(2026, 3, 23, 1, 0), date(2026, 3, 23), date(2026, 3, 23), 2),
+    ])
+def test_frozen_business_date_and_monday_at_boundaries(
+        qapp, tmp_path, freeze_clock, frozen_now, expected_day, expected_monday,
+        expected_week) -> None:
+    from src.ui.panels.course_panel import CoursePanel
+    from src.ui.widgets.schedule_view import ScheduleView
+
+    business_day = freeze_clock(frozen_now)
+    assert business_day == expected_day
+    assert schedule_date() == expected_day
+    assert _monday(business_day) == expected_monday
+
+    dm = DataManager(tmp_path)
+    dm.create_semester("本学期", date(2026, 3, 16), total_weeks=16,
+                       period_count=5, exam_weeks=1)
+    assert dm.courses.current_week() == expected_week
+    panel = CoursePanel(dm)
+    panel._refresh()
+    assert panel._week_number == expected_week
+    assert panel._week_monday(panel._week_number) == expected_monday
+    view = ScheduleView(dm)
+    view._refresh()
+    assert view._target_date == expected_day
 
 
 # ── 纯规则 ──────────────────────────────────────────────────
@@ -160,17 +220,13 @@ def test_slots_beyond_period_count_are_ignored(
     (date(2026, 4, 1), 5),
 ])
 def test_model_find_conflicts_uses_current_week(
-        tmp_path, monkeypatch, frozen_date: date, expected_week: int) -> None:
-    """第4周才开课；默认检测须跟随真实周次，并排除相邻周。"""
+        tmp_path, freeze_clock, frozen_date: date, expected_week: int) -> None:
+    """第4周才开课；默认检测须跟随固定业务日的周次，并排除相邻周。"""
     from src.models.course import CourseModel
     from src.models.semester_registry import SemesterRegistry
 
-    class FrozenDate(date):
-        @classmethod
-        def today(cls) -> date:
-            return frozen_date
-
-    monkeypatch.setattr("src.models.semester_registry.date", FrozenDate)
+    frozen_now = datetime(frozen_date.year, frozen_date.month, frozen_date.day, 12)
+    assert freeze_clock(frozen_now) == frozen_date
     registry = SemesterRegistry(tmp_path / "semesters.json")
     registry.create_semester("本学期", date(2026, 3, 2), total_weeks=16,
                              period_count=5, exam_weeks=1)
@@ -212,11 +268,11 @@ def test_model_conflicts_empty_without_semester(tmp_path) -> None:
 
 # ── 周视图：两门课都要画出来 ────────────────────────────────
 
-def test_week_table_renders_both_courses(qapp, tmp_path) -> None:
+def test_week_table_renders_both_courses(qapp, tmp_path, business_day) -> None:
     """回归：第二门课曾被静默覆盖，现在必须两门都在。"""
     from src.ui.panels.course_panel import CoursePanel
 
-    dm = _dm_with_semester(tmp_path)
+    dm = _dm_with_semester(tmp_path, business_day)
     dm.courses.add_course({"name": "选修A", "day_of_week": 1,
                            "time_slots": [{"start": 1, "end": 1}]})
     dm.courses.add_course({"name": "重修B", "day_of_week": 1,
@@ -234,10 +290,10 @@ def test_week_table_renders_both_courses(qapp, tmp_path) -> None:
     assert any("冲突" in t for t in texts)           # ⚠ 标题
 
 
-def test_week_table_plain_course_without_conflict(qapp, tmp_path) -> None:
+def test_week_table_plain_course_without_conflict(qapp, tmp_path, business_day) -> None:
     from src.ui.panels.course_panel import CoursePanel
 
-    dm = _dm_with_semester(tmp_path)
+    dm = _dm_with_semester(tmp_path, business_day)
     dm.courses.add_course({"name": "独占", "day_of_week": 1,
                            "time_slots": [{"start": 1, "end": 1}]})
     panel = CoursePanel(dm)
@@ -251,33 +307,11 @@ def test_week_table_plain_course_without_conflict(qapp, tmp_path) -> None:
 
 # ── 日视图：提示请假 ────────────────────────────────────────
 
-def test_day_view_warns_about_conflict(qapp, tmp_path, monkeypatch) -> None:
-    from datetime import datetime
-
+def test_day_view_warns_about_conflict(qapp, tmp_path, business_day) -> None:
     from src.ui.widgets.schedule_view import ScheduleView
 
-    # 凌晨仍属于前一业务日；固定业务日期与时段时钟，避免初始化与刷新跨日。
-    frozen_now = datetime(2026, 3, 19, 0, 30)
-    business_day = date(2026, 3, 18)
-
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return frozen_now if tz is None else frozen_now.astimezone(tz)
-
-    class FrozenDate(date):
-        @classmethod
-        def today(cls) -> date:
-            return frozen_now.date()
-
-    monkeypatch.setattr("src.models.course.datetime", FrozenDateTime)
-    monkeypatch.setattr("src.ui.widgets.schedule_view.datetime", FrozenDateTime)
-    monkeypatch.setattr("src.models.semester_registry.date", FrozenDate)
     assert schedule_date() == business_day
-
-    dm = DataManager(tmp_path)
-    dm.create_semester("本学期", business_day - timedelta(days=business_day.weekday()),
-                       total_weeks=16, period_count=5, exam_weeks=1)
+    dm = _dm_with_semester(tmp_path, business_day)
     for name in ("选修A", "重修B"):
         dm.courses.add_course(_course(name, day=business_day.isoweekday()))
     # 相邻时段故意带同文案，不能冒充第 1 节的冲突提醒。
@@ -294,33 +328,11 @@ def test_day_view_warns_about_conflict(qapp, tmp_path, monkeypatch) -> None:
     assert "📖 无关课程：记得请假" in unrelated_texts, unrelated_texts
 
 
-def test_day_view_no_warning_without_conflict(qapp, tmp_path, monkeypatch) -> None:
-    from datetime import datetime
-
+def test_day_view_no_warning_without_conflict(qapp, tmp_path, business_day) -> None:
     from src.ui.widgets.schedule_view import ScheduleView
 
-    # 固定业务日和时段时钟，播种与刷新不能受真实时钟跨界影响。
-    frozen_now = datetime(2026, 3, 19, 0, 30)
-    business_day = date(2026, 3, 18)
-
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return frozen_now if tz is None else frozen_now.astimezone(tz)
-
-    class FrozenDate(date):
-        @classmethod
-        def today(cls) -> date:
-            return frozen_now.date()
-
-    monkeypatch.setattr("src.models.course.datetime", FrozenDateTime)
-    monkeypatch.setattr("src.ui.widgets.schedule_view.datetime", FrozenDateTime)
-    monkeypatch.setattr("src.models.semester_registry.date", FrozenDate)
     assert schedule_date() == business_day
-
-    dm = DataManager(tmp_path)
-    dm.create_semester("本学期", business_day - timedelta(days=business_day.weekday()),
-                       total_weeks=16, period_count=5, exam_weeks=1)
+    dm = _dm_with_semester(tmp_path, business_day)
     dm.courses.add_course(_course("独占", day=business_day.isoweekday()))
     view = ScheduleView(dm)
     view._refresh()
