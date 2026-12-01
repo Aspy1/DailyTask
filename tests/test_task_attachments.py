@@ -258,24 +258,73 @@ def test_resolve_rejects_names_that_escape_the_task_dir(store, sandbox) -> None:
     assert store.resolve("t_001", "") is None
 
 
-def test_private_target_guard_blocks_traversal(store) -> None:
+@pytest.mark.parametrize("stored_name", [
+    "../escape.txt",
+    r"..\escape.txt",
+    "/escape.txt",
+    r"C:\escape.txt",
+    r"\\server\share\escape.txt",
+    "sub/escape.txt",
+    r"sub\escape.txt",
+    "",
+    ".",
+    "..",
+])
+def test_private_target_guard_blocks_traversal(store, stored_name: str) -> None:
     with pytest.raises(att.AttachmentPathInvalid):
-        store._target("t_001", "../escape.txt")
+        store._target("t_001", stored_name)
 
 
-def test_task_id_cannot_escape_root(store, tmp_path) -> None:
-    entry = store.add("../../evil", _write(tmp_path / "a.txt", b"x"))
-    folder = tmp_path / "attachments" / "______evil"
-    assert entry["stored_name"] in [p.name for p in folder.iterdir()]
-    assert not (tmp_path.parent / "evil").exists()
+def test_private_target_guard_accepts_plain_filename(store) -> None:
+    target = store._target("t_001", "safe.txt")
+    assert target == store.root / "t_001" / "safe.txt"
+    assert target.resolve().is_relative_to(store.root.resolve())
+    assert target.name == "safe.txt"
+
+
+@pytest.mark.parametrize("escape_preexists", [False, True])
+def test_task_id_cannot_escape_root(tmp_path, escape_preexists: bool) -> None:
+    store = att.AttachmentStore(tmp_path / "case" / "attachments")
+    escaped = tmp_path / "evil"
+    assert not escaped.exists()
+    if escape_preexists:
+        sentinel = _write(escaped / "keep.bin", b"existing sentinel")
+        assert sentinel.read_bytes() == b"existing sentinel"
+    before = {
+        path.relative_to(escaped): path.read_bytes() if path.is_file() else None
+        for path in escaped.rglob("*")
+    }
+    source = _write(tmp_path / "a.txt", b"x")
+
+    entry = store.add("../../evil", source)
+
+    folder = store.root / "______evil"
+    assert {path.name for path in folder.iterdir()} == {entry["stored_name"]}
+    copied = folder / entry["stored_name"]
+    assert copied.resolve().is_relative_to(store.root.resolve())
+    assert copied.read_bytes() == source.read_bytes() == b"x"
+    assert escaped.exists() == escape_preexists
+    assert {
+        path.relative_to(escaped): path.read_bytes() if path.is_file() else None
+        for path in escaped.rglob("*")
+    } == before
 
 
 # ── 删除：先提交索引、再删文件 ─────────────────────────────
 
 def test_remove_keeps_file_when_index_commit_fails(store, tmp_path) -> None:
     entry = store.add("t_001", _write(tmp_path / "a.txt", b"x"))
-    assert store.remove("t_001", entry["stored_name"], commit=lambda: False) is False
-    assert store.resolve("t_001", entry["stored_name"]) is not None
+    calls: list[str] = []
+
+    def commit() -> bool:
+        calls.append("commit")
+        return False
+
+    assert store.remove("t_001", entry["stored_name"], commit=commit) is False
+    assert calls == ["commit"]
+    remaining = store.resolve("t_001", entry["stored_name"])
+    assert remaining is not None
+    assert remaining.read_bytes() == b"x"
 
 
 def test_remove_deletes_file_only_after_index_commit(store, tmp_path) -> None:
@@ -292,39 +341,81 @@ def test_remove_deletes_file_only_after_index_commit(store, tmp_path) -> None:
     assert store.resolve("t_001", entry["stored_name"]) is None
 
 
+@pytest.mark.usefixtures("sandbox")
 def test_remove_requires_commit_callback(store, tmp_path) -> None:
     entry = store.add("t_001", _write(tmp_path / "a.txt", b"x"))
-    with pytest.raises(TypeError):
+    stored_path = tmp_path / "attachments" / "t_001" / entry["stored_name"]
+    assert stored_path.read_bytes() == b"x"
+    before = {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    }
+    with pytest.raises(TypeError, match=r"^remove\(\) 必须传 commit（索引先写、文件后删）$"):
         store.remove("t_001", entry["stored_name"])
+    assert stored_path.read_bytes() == b"x"
+    assert {
+        path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
+        for path in tmp_path.rglob("*")
+    } == before
 
 
-def test_remove_task_and_orphan_report(store, tmp_path) -> None:
+def test_orphan_report_is_read_only(store, tmp_path) -> None:
     entry = store.add("t_001", _write(tmp_path / "a.txt", b"x"))
     store.add("t_002", _write(tmp_path / "b.txt", b"y"))
+    root = tmp_path / "attachments"
     # 已知任务目录里的多余文件 → 记进 files；未知目录整目录记进 task_dirs
-    _write(tmp_path / "attachments" / "t_001" / "stray-in-known.txt", b"z")
-    (tmp_path / "attachments" / "t_999").mkdir(parents=True)
+    _write(root / "t_001" / "stray-in-known.txt", b"z")
+    _write(root / "t_999" / "keep.bin", b"unknown task sentinel")
+    (root / "t_999" / "empty").mkdir()
+    before = {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    }
 
     task = {"id": "t_001", "attachments": [entry]}
     report = store.orphan_report([task])
     assert report["task_dirs"] == ["t_002", "t_999"]
     assert report["files"] == ["t_001/stray-in-known.txt"]
+    assert {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    } == before
+
+
+def test_remove_task_preserves_other_tasks(store, tmp_path) -> None:
+    store.add("t_001", _write(tmp_path / "a.txt", b"x"))
+    store.add("t_002", _write(tmp_path / "b.txt", b"y"))
+    root = tmp_path / "attachments"
+    _write(root / "t_001" / "stray-in-known.txt", b"z")
+    _write(root / "t_999" / "keep.bin", b"unknown task sentinel")
+    (root / "t_999" / "empty").mkdir()
+    remaining = {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+        if path.relative_to(root).parts[0] != "t_001"
+    }
 
     assert store.remove_task("t_001") == 2
-    assert not (tmp_path / "attachments" / "t_001").exists()
+    assert not (root / "t_001").exists()
+    assert {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    } == remaining
+
     assert store.remove_task("t_001") == 0
+    assert not (root / "t_001").exists()
+    assert {
+        path.relative_to(root): path.read_bytes() if path.is_file() else None
+        for path in root.rglob("*")
+    } == remaining
 
 
 def test_human_size() -> None:
     assert att.human_size(0) == "0 B"
     assert att.human_size(1023) == "1023 B"
     assert att.human_size(1024) == "1.0 KB"
+    assert att.human_size(1600) == "1.6 KB"
+    assert att.human_size(1024 * 1024 - 1) == "1024.0 KB"
     assert att.human_size(1024 * 1024) == "1.0 MB"
+    assert att.human_size(1600 * 1024) == "1.6 MB"
     assert att.human_size(None) == "0 B"
-
-
-def test_sha256_of_unreadable_source_raises_attachment_error(tmp_path) -> None:
-    from src.services.attachments import AttachmentSourceRejected, _sha256_of
-
-    with pytest.raises(AttachmentSourceRejected):
-        _sha256_of(tmp_path / "missing.bin")

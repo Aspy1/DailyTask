@@ -1,4 +1,4 @@
-# ruff: noqa: ANN003, ANN202
+# ruff: noqa: ANN003, ANN202, RUF024
 """P1：门禁必须能**证明**结论（审计 2026-11-21）。
 
 复现：把外部检查工具模拟为缺失，严格工程门禁仍然得到**零项失败**；
@@ -10,6 +10,7 @@
 输出无法解析和 Git 不可用。
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -275,15 +276,36 @@ def test_git_failure_reports_reason_and_uses_repository_cwd(monkeypatch, tmp_pat
 
 # ── 严格模式端到端 ────────────────────────────────────────
 
-def test_strict_mode_fails_when_a_tool_is_missing(monkeypatch) -> None:
-    """⭐ 审计的复现条件：把外部工具模拟为缺失 → 严格门禁必须退出非零。"""
-    monkeypatch.setattr(cq, "_console_script", lambda name: None)
-    monkeypatch.setattr(cq.shutil, "which", lambda name: None)
+def test_tool_report_identifies_the_missing_import_linter(monkeypatch) -> None:
+    """仅 lint-imports 缺失；其他工具通过，不能借无关违规蒙混过关。"""
+    monkeypatch.setattr(cq, "_console_script", lambda _name: None)
+    monkeypatch.setattr(cq, "run_tool", lambda _args: ("ok", ""))
+    rep = cq.Report()
 
-    rep = cq.evaluate(with_tools=True)
+    cq.report_tools(rep)
 
-    assert rep.has_violations or rep.unavailable_items, "缺工具不该得到零项结论"
+    assert rep.has_violations is False
+    assert rep.outcome("VULTURE") == cq.STATE_OK
+    assert rep.outcome("RADON") == cq.STATE_OK
+    assert rep.outcome("IMPORT-LINTER") == cq.UNAVAILABLE
+    assert rep.unavailable_items == ["IMPORT-LINTER 未安装"]
+
+
+def test_strict_mode_fails_when_a_tool_is_missing(monkeypatch, capsys) -> None:
+    """合成无违规但缺工具的报告，单独验证严格模式的退出映射。"""
+    rep = cq.Report()
+    rep.unavailable("IMPORT-LINTER", "未安装")
+    monkeypatch.setattr(cq, "evaluate", lambda: rep)
+    monkeypatch.setattr(cq, "_configure_stdout", lambda: None)
+
+    assert rep.has_violations is False
     assert cq.main(["--strict"]) == 1
+
+    output = capsys.readouterr().out
+    assert "IMPORT-LINTER" in output
+    assert "未安装" in output
+    assert "无法执行" in output
+    assert "全部通过" not in output
 
 
 def test_strict_mode_is_clean_when_everything_is_available() -> None:
@@ -292,19 +314,73 @@ def test_strict_mode_is_clean_when_everything_is_available() -> None:
 
 
 def test_report_lists_unavailable_checks_by_name() -> None:
+    """检查名、无法执行状态及各自原因必须出现在同一诊断行。"""
     rep = cq.Report()
     rep.unavailable("RADON", "未安装")
-    rep.unavailable("VULTURE", "未安装")
+    rep.unavailable("VULTURE", "启动失败")
 
     text = rep.render()
 
-    assert "无法执行" in text and "RADON" in text and "VULTURE" in text
+    assert [line.split(maxsplit=1) for line in text.splitlines()] == [
+        ["RADON", "无法执行（未安装）"],
+        ["VULTURE", "无法执行（启动失败）"],
+    ]
 
 
-def test_baseline_exemption_cannot_hide_a_gate_error() -> None:
-    """基线豁免只对"存量债"生效：`UNAVAILABLE` 不得被 baseline 吞掉。"""
-    rep = cq.Report()
-    rep.unavailable("SECRETS", "输出无法解析")
+@pytest.mark.parametrize("unavailable_tag", ["SIZE", "SECRETS"])
+def test_baseline_exemption_cannot_hide_a_gate_error(
+    monkeypatch, tmp_path, capsys, unavailable_tag,
+) -> None:
+    """真实汇总豁免匹配的存量债后，不可用检查仍须使严格入口失败。"""
+    baseline = {
+        "sizes": {"legacy.py:file": 900},
+        "token_names": ["legacy.py:1:primary_red"],
+        "log_sole_statement": 1,
+        "ui_chinese_literals": {"src/ui/legacy.py": 1},
+    }
+    baseline_file = tmp_path / "quality_baseline.json"
+    baseline_file.write_text(json.dumps(baseline), encoding="utf-8")
+    monkeypatch.setattr(cq, "ROOT", tmp_path)
+    monkeypatch.setattr(cq, "BASELINE_FILE", baseline_file)
+    monkeypatch.setattr(cq, "SECRETS_BASELINE", tmp_path / "missing-secrets-baseline.json")
+    checks = {
+        "check_sizes": baseline["sizes"],
+        "check_token_names": baseline["token_names"],
+        "check_log_sole_statement": ["legacy.py:2"],
+        "count_ui_chinese_literals_by_file": baseline["ui_chinese_literals"],
+        **dict.fromkeys((
+            "check_silent_swallow", "check_id_generation", "check_log_embedded",
+            "data_write_violations", "check_redlines", "magic_report",
+            "check_top_level", "check_secret_not_tracked",
+        ), []),
+    }
+    for name, result in checks.items():
+        monkeypatch.setattr(cq, name, lambda *_args, result=result: result)
 
-    assert rep.has_violations is False, "非严格下只是提示"
-    assert rep.outcome("SECRETS") == cq.UNAVAILABLE
+    def unavailable_size():
+        raise cq.ToolUnavailable("未安装")
+
+    if unavailable_tag == "SIZE":
+        monkeypatch.setattr(cq, "check_sizes", unavailable_size)
+    monkeypatch.setattr(
+        cq, "_console_script",
+        lambda name: None if unavailable_tag == "SECRETS" and name == "detect-secrets"
+        else tmp_path / name,
+    )
+    monkeypatch.setattr(cq, "run_secrets_scan", lambda: {"results": {}})
+    monkeypatch.setattr(cq, "run_tool", lambda _args: ("ok", ""))
+    monkeypatch.setattr(cq, "run_console_tool", lambda *_args: ("ok", ""))
+    monkeypatch.setattr(cq, "_configure_stdout", lambda: None)
+
+    rep = cq.evaluate()
+
+    assert rep.outcome("BASELINE") == cq.STATE_OK
+    assert rep.has_violations is False, "匹配基线的存量项应被真实豁免"
+    assert "TOKEN-NAME 违规 1 项（baseline 1）；新增 0 项" in rep.render()
+    assert rep.outcome(unavailable_tag) == cq.UNAVAILABLE
+    assert rep.unavailable_items == [f"{unavailable_tag} 未安装"]
+    assert cq.main(["--strict"]) == 1
+    output = capsys.readouterr().out
+    assert unavailable_tag in output
+    assert "无法执行" in output
+    assert "全部通过" not in output

@@ -1,3 +1,4 @@
+# ruff: noqa: ANN202
 """菜单冒烟：把**每一个**菜单都打开一遍（`exec` 用替身，不阻塞）。
 
 动机：迁移到 `menu.py` 模板时踩过两个坑，都是"运行到那一步才炸"的类型：
@@ -10,7 +11,9 @@
 
 
 from collections.abc import Callable
+from inspect import signature
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from helpers import run
@@ -53,29 +56,147 @@ def app_env(sandbox, qapp) -> tuple:
 
 @pytest.fixture
 def opened(monkeypatch) -> list:
-    """把三个 show_* 模板换成替身，记录 (函数名, menu, 参数)。"""
+    """显式声明必需入口并记录 (消费模块, 函数名, menu, 参数)。"""
     from src.ui import main_window
     from src.ui.panels import exam_panel, expense_panel, habit_panel, inventory_panel, task_panel
     from src.ui.widgets import course_table, schedule_view
 
+    required_entries = (
+        (main_window, ("show_below",)),
+        (exam_panel, ("show_at",)),
+        (expense_panel, ("show_below",)),
+        (habit_panel, ("show_at_cursor",)),
+        (inventory_panel, ("show_at_cursor", "show_below")),
+        (task_panel, ("show_below",)),
+        (course_table, ("show_at_cursor",)),
+        (schedule_view, ("show_at_cursor",)),
+    )
     calls: list[tuple] = []
 
-    def recorder(name: str) -> Callable:
-        def _rec(menu: Any, *args: Any) -> None:
-            calls.append((name, menu, *args))
+    def recorder(module: str, name: str, entry: Callable) -> Callable:
+        entry_signature = signature(entry)
+
+        def _rec(*args: Any, **kwargs: Any) -> None:
+            bound = entry_signature.bind(*args, **kwargs)
+            calls.append((module, name, *bound.arguments.values()))
             return None
         return _rec
 
-    for mod in (main_window, exam_panel, expense_panel, habit_panel,
-                inventory_panel, task_panel, course_table, schedule_view):
-        for name in ("show_at", "show_at_cursor", "show_below"):
-            if hasattr(mod, name):
-                monkeypatch.setattr(mod, name, recorder(name))
+    for mod, names in required_entries:
+        for name in names:
+            entry = getattr(mod, name)
+            monkeypatch.setattr(mod, name, recorder(mod.__name__, name, entry), raising=True)
     return calls
 
 
+def _assert_menu_opened(opened: list, module: str, name: str) -> tuple:
+    """每次调用只能由指定消费模块展示一个非空菜单。"""
+    assert len(opened) == 1, opened
+    actual_module, actual_name, menu, *args = opened.pop()
+    assert (actual_module, actual_name) == (f"src.ui.{module}", name)
+    assert menu.actions(), "空菜单说明构建逻辑被改坏了"
+    if name == "show_below":
+        assert args and hasattr(args[0], "text"), args
+    return tuple(args)
+
+
+def test_opened_requires_declared_menu_entry(monkeypatch) -> None:
+    """必需入口被移除时必须失败，不能被可选补丁掩盖。"""
+    from src.ui import main_window
+
+    monkeypatch.delattr(main_window, "show_below")
+    with pytest.raises(AttributeError, match="show_below"):
+        opened.__wrapped__(monkeypatch)
+
+
+@pytest.mark.parametrize("calls", [
+    [],
+    [("src.ui.main_window", "show_below", None)] * 2,
+    [("src.ui.panels.task_panel", "show_below", None)],
+    [("src.ui.main_window", "show_at_cursor", None)],
+])
+def test_menu_assertion_rejects_missing_extra_or_misrouted_calls(calls) -> None:
+    """总数相同也不能掩盖漏弹、重复展示或模块/入口错配。"""
+    with pytest.raises(AssertionError):
+        _assert_menu_opened(calls, "main_window", "show_below")
+
+
+@pytest.mark.parametrize(("entry_name", "arg_count"), [
+    ("show_below", 0),
+    ("show_below", 1),
+    ("show_below", 3),
+    ("show_at", 2),
+    ("show_at", 4),
+    ("show_at_cursor", 0),
+    ("show_at_cursor", 2),
+])
+def test_opened_rejects_invalid_argument_shapes(opened, entry_name, arg_count) -> None:
+    """非阻塞替身也必须遵守真实展示函数的参数形状。"""
+    from src.ui import main_window
+    from src.ui.panels import exam_panel
+    from src.ui.widgets import schedule_view
+
+    entries = {
+        "show_below": main_window.show_below,
+        "show_at": exam_panel.show_at,
+        "show_at_cursor": schedule_view.show_at_cursor,
+    }
+    with pytest.raises(TypeError):
+        entries[entry_name](*(object() for _ in range(arg_count)))
+    assert opened == []
+
+
+def test_opened_records_keyword_arguments_in_signature_order(opened) -> None:
+    """合法关键字调用不能因替身的可变参数而误报或丢失锚点。"""
+    from src.ui import main_window
+
+    menu, anchor = object(), object()
+    assert main_window.show_below(widget=anchor, menu=menu) is None
+    assert opened == [("src.ui.main_window", "show_below", menu, anchor)]
+
+
+@pytest.mark.parametrize("selected_key", [
+    "cancel", None, "today", "tomorrow", "this_week", "next_week",
+    "this_month", "overdue", "no_date",
+])
+def test_time_filter_dispatches_only_selected_action(app_env, monkeypatch, selected_key) -> None:
+    """用真实 QAction 触发信号并返回选中项；分派用替身，不改业务数据。"""
+    from PySide6.QtWidgets import QMenu
+
+    from src.ui.panels import task_panel
+
+    mw, _dm = app_env
+    panel = mw._workspace._task_panel
+    dispatch = Mock()
+    monkeypatch.setattr(panel, "_apply_time_filter", dispatch)
+    shown = []
+
+    def select_action(menu, widget):
+        assert isinstance(menu, QMenu)
+        assert widget is panel._time_btn
+        shown.append(menu)
+        if selected_key == "cancel":
+            return None
+        label = next(label for label, key in task_panel.TIME_BUCKETS if key == selected_key)
+        actions = [action for action in menu.actions() if action.text() == label]
+        assert len(actions) == 1, label
+        action = actions[0]
+        assert action.isEnabled() and action.isCheckable()
+        action.trigger()
+        return action
+
+    monkeypatch.setattr(task_panel, "show_below", select_action)
+    panel._show_time_filter()
+
+    assert len(shown) == 1
+    if selected_key == "cancel":
+        dispatch.assert_not_called()
+    else:
+        dispatch.assert_called_once_with(selected_key)
+
+
 def test_every_menu_opens_without_error(app_env, opened) -> None:
-    """逐个打开菜单：不得抛异常，且每次都要真的弹出一个菜单。"""
+    """逐个打开菜单：逐次核对展示入口及消费模块，不允许遗漏或来源错配。"""
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QContextMenuEvent
 
@@ -86,38 +207,52 @@ def test_every_menu_opens_without_error(app_env, opened) -> None:
 
     # 侧边栏「更多…」（曾被 AttributeError 打断）
     mw._show_more_menu()
+    _assert_menu_opened(opened, "main_window", "show_below")
 
     # 日程：课程 / 计划 / 日常卡片右键
     sv._course_menu(QPoint(5, 5), {"course": dm.courses.courses[0]}, sv)
+    _assert_menu_opened(opened, "widgets.schedule_view", "show_at_cursor")
     sv._plan_menu(QPoint(5, 5), {"plan": {"title": "复习"}, "title": "复习"}, sv)
+    _assert_menu_opened(opened, "widgets.schedule_view", "show_at_cursor")
     sv._habit_menu(QPoint(5, 5), {"habit": {"id": dm.habits.habits[0]["id"]},
                                   "name": "跑步"}, sv)
+    _assert_menu_opened(opened, "widgets.schedule_view", "show_at_cursor")
 
     # 课程表
     table = ws.course_panel.table
     cell = next(iter(table._cell_courses))
     table._on_context_menu(table.visualItemRect(table.item(*cell)).center())
+    _assert_menu_opened(opened, "widgets.course_table", "show_at_cursor")
 
     # 考试：锚点必须是卡片本身（曾被当成面板 → 位置偏）
     exam_panel = ws._exam_panel
     exam_panel._refresh()
     card = exam_panel._card_layout.itemAt(0).widget()
     exam_panel._context_menu(QPoint(5, 5), dm.exams.exams[0], card)
+    anchor, *_rest = _assert_menu_opened(opened, "panels.exam_panel", "show_at")
+    assert anchor is card, "考试菜单必须锚在卡片上（否则位置偏）"
 
     # 库存
     inv = ws._inventory_panel
     inv._refresh()
     inv._show_cat_filter()
+    _assert_menu_opened(opened, "panels.inventory_panel", "show_below")
     inv._show_tag_filter()
+    _assert_menu_opened(opened, "panels.inventory_panel", "show_below")
     inv._context_menu(dm.inventory.items[0])
+    _assert_menu_opened(opened, "panels.inventory_panel", "show_at_cursor")
 
     # 记账
     ws._expense_panel._show_cat_filter()
+    _assert_menu_opened(opened, "panels.expense_panel", "show_below")
     ws._expense_panel._show_time_filter()
+    _assert_menu_opened(opened, "panels.expense_panel", "show_below")
 
     # 作业筛选
     ws._task_panel._show_course_filter()
+    _assert_menu_opened(opened, "panels.task_panel", "show_below")
     ws._task_panel._show_time_filter()
+    _assert_menu_opened(opened, "panels.task_panel", "show_below")
 
     # 日常卡片（contextMenuEvent 入口）
     habit_panel = ws._habit_panel
@@ -125,25 +260,25 @@ def test_every_menu_opens_without_error(app_env, opened) -> None:
     habit_card = next(c for c in habit_panel._grid.children() if hasattr(c, "contextMenuEvent") and c.objectName() == "habitCard")
     habit_card.contextMenuEvent(
         QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(1, 1), QPoint(1, 1)))
-
-    assert len(opened) >= 13, [c[0] for c in opened]
-
-    # 锚点校验：按钮下拉锚在按钮上；考试菜单锚在卡片上
-    anchors = {name: [c[2] for c in opened if c[0] == name] for name in
-               ("show_below", "show_at")}
-    assert all(hasattr(a, "text") for a in anchors["show_below"]), anchors["show_below"]
-    assert card in anchors["show_at"], "考试菜单必须锚在卡片上（否则位置偏）"
-
-    # 每个菜单都必须有内容
-    for _name, menu, *_rest in opened:
-        assert menu.actions(), "空菜单说明构建逻辑被改坏了"
+    _assert_menu_opened(opened, "panels.habit_panel", "show_at_cursor")
 
 
-def test_more_menu_is_anchored_to_the_more_item(app_env, opened) -> None:
-    """「更多…」必须锚在侧边栏那个按钮下方（原来是写死在侧边栏右下角）。"""
+def test_more_menu_is_anchored_to_the_more_item(app_env, opened, monkeypatch) -> None:
+    """「更多…」只能通过 show_below 展示一次，并锚在对应导航项下方。
+
+    屏幕边缘翻转和实际下方偏移仍需在宿主机验证。
+    """
+    from src.ui import main_window
+
+    forbidden_entries = {name: Mock(name=name) for name in ("show_at", "show_at_cursor")}
+    for name, entry in forbidden_entries.items():
+        monkeypatch.setattr(main_window, name, entry, raising=False)
+
     mw, _dm = app_env
     mw._show_more_menu()
 
-    anchor = next(c[2] for c in opened if c[0] == "show_below")
+    anchor, *_rest = _assert_menu_opened(opened, "main_window", "show_below")
     assert anchor is mw._sidebar.nav_item("more")
     assert anchor.text() == "更多…"
+    for entry in forbidden_entries.values():
+        entry.assert_not_called()

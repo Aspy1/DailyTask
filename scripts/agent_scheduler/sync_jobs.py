@@ -1,4 +1,3 @@
-# ruff: noqa: ANN001, ANN201, S603
 """Copy fixed files from newly completed wave jobs, once per job."""
 
 import argparse
@@ -37,7 +36,7 @@ def main() -> int:
                 continue
             for item in (row.get("files_changed") or "").replace("|", ";").replace(",", ";").split(";"):
                 item = item.strip().strip("`")
-                if not item or not item.startswith("tests/") and not args.include_src:
+                if not item or (not item.startswith("tests/") and not args.include_src):
                     continue
                 src, dst = WS / item, REAL / item
                 if src.exists() and not args.mark_only:

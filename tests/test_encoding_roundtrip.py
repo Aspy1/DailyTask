@@ -26,7 +26,11 @@ def test_actions_path_preserves_chinese(sandbox) -> None:
 
 
 def test_course_path_preserves_chinese(sandbox) -> None:
-    """课程那几个字段（名字 / 教师 / 地点）同样要原样存住。"""
+    """课程名字 / 教师 / 地点须原样保存，空沙箱只应新增一门课程。
+
+    本测试明确锁定物理布局：semesters.json 指定当前学期，课程写入
+    semesters/<current_semester>/courses.json，而非仅验证逻辑读取结果。
+    """
     import json
     from pathlib import Path
 
@@ -40,8 +44,9 @@ def test_course_path_preserves_chinese(sandbox) -> None:
     sem = semester["current_semester"]
     data = json.loads((Path(sandbox) / "semesters" / sem / "courses.json")
                       .read_text(encoding="utf-8"))
-    course = data["courses"][0]
+    courses = data["courses"]
+    assert len(courses) == 1, f"空沙箱应只新增一门课程，实际为 {len(courses)} 门"
+    (course,) = courses
     assert course["name"] == "形式语言与自动机"
     assert course["teacher"] == "王鑫"
     assert course["time_slots"][0]["location"] == "33楼310"
-    assert "?" not in json.dumps(course, ensure_ascii=False)

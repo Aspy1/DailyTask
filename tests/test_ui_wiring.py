@@ -9,16 +9,55 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
 
-def test_sidebar_nav_keys_are_all_routed(qapp) -> None:
-    """每个导航键要么是面板、要么由 MainWindow 特判；不能有点了没反应的键。"""
-    from src.ui.components.sidebar import Sidebar
+def test_sidebar_nav_keys_are_all_routed(tmp_path, qapp) -> None:
+    """必需入口与正式路由一致，真实点击必须切到对应面板。"""
+    from src.services.data_manager import DataManager
+    from src.services.settings_manager import SettingsManager
+    from src.ui.main_window import MainWindow
 
-    routed_by_mainwindow = {"more"}
-    nav_keys = set(Sidebar()._nav_items)
-    panel_keys = {"schedule", "tasks", "exams", "daily", "routines",
-                  "study", "expenses", "inventory", "meals", "settings"}
+    # 独立于生产侧栏和路由表，防止两边一起漏掉合法入口仍然通过。
+    required_panels = {
+        "schedule": "_schedule_view",
+        "tasks": "_task_panel",
+        "exams": "_exam_panel",
+        "daily": "_habit_panel",
+        "routines": "_routine_panel",
+        "study": "_study_panel",
+        "expenses": "_expense_panel",
+        "inventory": "_inventory_panel",
+        "meals": "_meal_panel",
+        "settings": "_settings_panel",
+    }
+    dm = DataManager(tmp_path)
+    settings = SettingsManager(tmp_path / "settings.ini")
+    settings.load()
+    mw = MainWindow(settings, dm, None)
+    try:
+        sidebar = mw._sidebar
+        workspace = mw._workspace
+        required_keys = set(required_panels)
+        assert set(sidebar._nav_items) == required_keys | {"more"}
+        assert set(workspace._panel_map) == required_keys
+        assert len(set(workspace._panel_map.values())) == len(required_keys)
+        assert workspace._stack.count() == len(required_keys)
 
-    assert nav_keys - panel_keys == routed_by_mainwindow, nav_keys
+        switched: list[str] = []
+        workspace.panel_changed.connect(switched.append)
+        for key, attribute in required_panels.items():
+            # 先离开目标页，避免初始日程页或重复点击掩盖失效的接线。
+            other_key = "settings" if key == "schedule" else "schedule"
+            sidebar._nav_items[other_key].click()
+            assert workspace._stack.currentIndex() != workspace._panel_map[key], key
+            switched.clear()
+
+            sidebar._nav_items[key].click()
+
+            assert switched == [key], f"{key}: 未发出正确的面板切换信号"
+            assert workspace._stack.currentIndex() == workspace._panel_map[key], key
+            assert workspace._stack.currentWidget() is getattr(workspace, attribute), key
+            assert sidebar._nav_items[key].isChecked(), key
+    finally:
+        mw.deleteLater()
 
 
 def test_mainwindow_routes_more(tmp_path, qapp, monkeypatch) -> None:
@@ -50,22 +89,59 @@ def test_mainwindow_routes_more(tmp_path, qapp, monkeypatch) -> None:
 
 
 def test_theme_menu_is_reachable_from_sidebar(tmp_path, qapp, monkeypatch) -> None:
+    """沿真实更多路由构造菜单，并触发深浅主题动作验证回调。"""
     from src.services.data_manager import DataManager
     from src.services.settings_manager import SettingsManager
+    from src.ui import main_window
     from src.ui.main_window import MainWindow
 
     dm = DataManager(tmp_path)
     settings = SettingsManager(tmp_path / "settings.ini")
     settings.load()
     mw = MainWindow(settings, dm, None)
+    try:
+        opened = []
+        switched: list[str] = []
+        # 只拦截阻塞式弹出边界，保留真实路由、菜单和 QAction 接线。
+        monkeypatch.setattr(
+            main_window, "show_below",
+            lambda menu, anchor: opened.append((menu, anchor)),
+        )
+        monkeypatch.setattr(
+            main_window, "show_at_cursor",
+            lambda menu: opened.append((menu, None)),
+        )
+        monkeypatch.setattr(mw, "_switch_theme", switched.append)
 
-    opened: list[bool] = []
-    monkeypatch.setattr(mw, "_show_more_menu", lambda: opened.append(True))
+        mw._sidebar._nav_items["more"].click()
 
-    mw._sidebar._nav_items["more"].click()
-
-    assert opened, "点侧边栏「更多」应打开含主题切换的菜单"
-    assert "more" not in mw._workspace._panel_map, "more 不是面板，不该被 switch_to"
+        assert len(opened) == 1, "点侧边栏「更多」应打开真实菜单一次"
+        menu, anchor = opened[0]
+        assert anchor is mw._sidebar._nav_items["more"]
+        assert "more" not in mw._workspace._panel_map, "more 不是面板，不该被 switch_to"
+        theme_entries = [
+            action for action in menu.actions()
+            if action.menu() is not None
+            and action.text() == main_window.tr("menu.view.toggle_theme")
+        ]
+        assert len(theme_entries) == 1, "真实更多菜单必须包含主题子菜单"
+        theme_entry = theme_entries[0]
+        assert theme_entry.isEnabled() and theme_entry.isVisible()
+        theme_menu = theme_entry.menu()
+        assert switched == [], "打开菜单不应直接切换主题"
+        for mode in ("dark", "light"):
+            actions = [
+                action for action in theme_menu.actions()
+                if action.text().lstrip("● ") == main_window.tr(f"window.theme.{mode}")
+            ]
+            assert len(actions) == 1, f"主题菜单必须包含唯一的 {mode} 动作"
+            action = actions[0]
+            assert action.isEnabled() and action.isVisible(), mode
+            switched.clear()
+            action.trigger()
+            assert switched == [mode], f"{mode} 动作必须调用对应主题回调且仅调用一次"
+    finally:
+        mw.deleteLater()
 
 
 def test_theme_switch_repaints_baked_styles(tmp_path, qapp, monkeypatch) -> None:
