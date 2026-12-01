@@ -13,6 +13,8 @@
 
 import json
 
+import pytest
+
 from src.models.inventory import needs_wash_now, worn_days, worn_since_date
 from src.services.hints import wash_hints
 from tests.helpers import run
@@ -27,10 +29,10 @@ def test_worn_since_date_is_computed_by_code() -> None:
     assert worn_since_date(1, datetime.date(2024, 3, 1)) == "2024-02-29"
     assert worn_since_date(3, datetime.date(2026, 1, 2)) == "2025-12-30"
 
-    # 负值沿用日期减法契约：得到未来日期，不取绝对值或截断为 0。
-    assert worn_since_date(-3, datetime.date(2026, 10, 18)) == "2026-10-21"
-    assert worn_since_date(-1, datetime.date(2026, 4, 30)) == "2026-05-01"
-    assert worn_since_date(-1, datetime.date(2026, 12, 31)) == "2027-01-01"
+    # 负数不是"未来起始日"，而是坏输入：拒绝，不生成未来日期。
+    for bad in (-3, -1, 1.5, True, "x"):
+        with pytest.raises(ValueError):
+            worn_since_date(bad, datetime.date(2026, 10, 18))
 
 
 def test_worn_days_is_derived_not_counted() -> None:

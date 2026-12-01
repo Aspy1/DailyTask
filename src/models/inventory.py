@@ -1,10 +1,13 @@
 """Inventory model — personal item library."""
 
+import copy
 import logging
 from datetime import date, datetime, timedelta
+from datetime import date as _DateType
 from pathlib import Path
 
 from src.models.base import BaseJsonModel
+from src.models.coerce import as_int
 
 # 位置是**唯一的归属信号**（用户口径 2026-10-18）：换季把衣物寄回家、来年寄回，所以
 # "在哪一边"要能表达出来 —— 但**不单独存字段**，而是**由位置推导**：
@@ -51,16 +54,44 @@ ITEM_FIELDS = (
 )
 
 
+def _non_negative_int(value: object, default: int | None = None) -> int | None:
+    """有限非负整数；bool/小数/NaN/Inf/乱码 → default。"""
+    number = as_int(value)
+    if number is None or number < 0:
+        return default
+    return number
+
+
+def _positive_int(value: object, default: int | None = None) -> int | None:
+    number = as_int(value)
+    if number is None or number <= 0:
+        return default
+    return number
+
+
+def _as_date(value: object, fallback: date) -> date:
+    # 用导入时别名做 isinstance：测试会把模块里的 `date` 换成 FixedDate，
+    # 直接 `isinstance(value, date)` 会误判真实 date 为"不是日期"。
+    if isinstance(value, datetime):
+        return value.date()
+    return value if isinstance(value, _DateType) else fallback
+
+
 def days_until(expires_on: str, today: date | None = None) -> int | None:
     """`expires_on`（`YYYY-MM-DD`）距今还有几天；空 / 解析不了 → `None`（**不猜**）。"""
-    if not expires_on:
+    text = str(expires_on or "").strip()
+    if not text:
         return None
     try:
-        target = date.fromisoformat(str(expires_on)[:10])
+        target = date.fromisoformat(text[:10])
     except ValueError:
         logger.debug("membership.expires_on 解析失败：%r", expires_on)
         return None
-    return (target - (today or date.today())).days
+    if len(text) > 10 and text[10] not in ("T", " "):
+        logger.debug("membership.expires_on 带非法尾缀：%r", expires_on)
+        return None
+    base = _as_date(today, date.today()) if today is not None else date.today()
+    return (target - base).days
 
 DEFAULT_INVENTORY = {
     "_version": 2,
@@ -76,8 +107,12 @@ logger = logging.getLogger(__name__)
 
 
 def worn_since_date(days: int, today: date | None = None) -> str:
-    """`N` 天前 → `YYYY-MM-DD`（"这件我穿了 3 天了" → 起始日）。"""
-    return ((today or date.today()) - timedelta(days=int(days))).isoformat()
+    """`N` 天前 → `YYYY-MM-DD`；`N` 必须是非负整数。"""
+    count = _non_negative_int(days)
+    if count is None:
+        raise ValueError(f"worn days must be a non-negative integer: {days!r}")
+    base = _as_date(today, date.today()) if today is not None else date.today()
+    return (base - timedelta(days=count)).isoformat()
 
 
 def worn_days(item: dict, today: date | None = None) -> int | None:
@@ -96,13 +131,14 @@ def needs_wash_now(item: dict, today: date | None = None) -> bool:
     - 显式标了 `needs_wash` → 该洗 ✓（"我把那条床单换来用了"）
     - 或穿了 ≥ `wash_after_days` 天 → 该洗 ✓（阈值可配，跟着"穿够几天就洗"走）
     """
-    if item.get("needs_wash"):
+    flag = item.get("needs_wash")
+    if flag is True or (isinstance(flag, str) and flag.strip().lower() in ("true", "1", "yes")):
         return True
-    limit = item.get("wash_after_days")
-    if not limit:
+    limit = _positive_int(item.get("wash_after_days"))
+    if limit is None:
         return False
     days = worn_days(item, today)
-    return days is not None and days >= int(limit)
+    return days is not None and days >= limit
 
 
 def runs_out_date(months: int, today: date | None = None) -> str:
@@ -111,8 +147,11 @@ def runs_out_date(months: int, today: date | None = None) -> str:
     给"还能用半年 / 预估还能用一个月"用：**代码算日期**，不让模型做算术
     （用户用例表第 7/8 条）。
     """
-    base = today or date.today()
-    return (base + timedelta(days=int(months) * 30)).isoformat()
+    count = _non_negative_int(months)
+    if count is None:
+        raise ValueError(f"months must be a non-negative integer: {months!r}")
+    base = _as_date(today, date.today()) if today is not None else date.today()
+    return (base + timedelta(days=count * 30)).isoformat()
 
 
 def apply_consume(item: dict, amount: int = 1) -> int:
@@ -122,7 +161,10 @@ def apply_consume(item: dict, amount: int = 1) -> int:
     （审查 §6 第 6 条：CLI 与 Model 不要各写一份消耗）。老算法用整除换算盒数，
     1 盒 24 片用掉 1 片会变成 0 盒、**23 片凭空消失**（F1 / P1）。
     """
-    left = max(0, InventoryModel.remaining_doses(item) - amount)
+    count = _positive_int(amount)
+    if count is None:
+        raise ValueError(f"consume amount must be a positive integer: {amount!r}")
+    left = max(0, InventoryModel.remaining_doses(item) - count)
     item["remaining_doses"] = left
     InventoryModel.sync_units(item)
     return left
@@ -210,10 +252,12 @@ class InventoryModel(BaseJsonModel):
         为什么必须有它：原来 `consume` 用整除把余量换回"盒"，1 盒 24 片用掉 1 片 →
         `23 // 24 = 0` 盒，**23 片凭空消失**（审查 F1 / P1）。
         """
-        stored = item.get("remaining_doses")
-        if isinstance(stored, int) and stored >= 0:
+        stored = _non_negative_int(item.get("remaining_doses"))
+        if stored is not None:
             return stored
-        return int(item.get("quantity", 0)) * (item.get("doses_per_unit", 1) or 1)
+        quantity = _non_negative_int(item.get("quantity"), 0) or 0
+        per_unit = _positive_int(item.get("doses_per_unit"), 1) or 1
+        return quantity * per_unit
 
     @staticmethod
     def sync_units(item: dict) -> None:
@@ -221,7 +265,7 @@ class InventoryModel(BaseJsonModel):
 
         余量**不丢** —— 散片仍记在 `remaining_doses` 里（盒数只是展示换算）。
         """
-        dpu = item.get("doses_per_unit", 1) or 1
+        dpu = _positive_int(item.get("doses_per_unit"), 1) or 1
         item["remaining_doses"] = InventoryModel.remaining_doses(item)
         item["quantity"] = item["remaining_doses"] // dpu
 
@@ -234,7 +278,7 @@ class InventoryModel(BaseJsonModel):
         但界面 / `lookup_item` / AI 摘要各自重算 ✗ —— 1 盒 24 片扣 1 片仍显示成"0 盒"，
         用户和模型都以为没库存了 ✗）。
         """
-        dpu = int(item.get("doses_per_unit", 1) or 1)
+        dpu = _positive_int(item.get("doses_per_unit"), 1) or 1
         total = InventoryModel.remaining_doses(item)
         return (total // dpu, total % dpu, dpu)
 
@@ -259,11 +303,19 @@ class InventoryModel(BaseJsonModel):
         —— 审查 §6 第 6 条："CLI 与 Model 不要复制库存消耗"。
         """
         for it in self.items:
-            if it["id"] == iid:
+            if it.get("id") != iid:
+                continue
+            snapshot = copy.deepcopy(it)
+            try:
                 left = apply_consume(it, amount)
-                it["status"] = self.derive_status(it)
+                if not status_is_manual(it):
+                    it["status"] = self.derive_status(it)
                 it["updated_at"] = datetime.now().isoformat()
-                return left
+            except Exception:
+                it.clear()
+                it.update(snapshot)
+                raise
+            return left
         return None
 
     @property
@@ -290,39 +342,7 @@ class InventoryModel(BaseJsonModel):
         return cats
 
     def add_item(self, data: dict) -> str:
-        items = self._data.setdefault("items", [])
-        iid = next_item_id(self._data, items)
-        item = {
-            "id": iid,
-            "name": data.get("name", ""),
-            "category": data.get("category", "其他"),
-            "group": data.get("group", ""),
-            "quantity": data.get("quantity", 1),
-            "unit": data.get("unit") or "件",       # ⚠ 不能用固定值把显式 unit 盖掉（R10）
-            "min_quantity": data.get("min_quantity", 1),
-            "location": data.get("location", ""),
-            "notes": data.get("notes", ""),
-            "tags": data.get("tags", []),
-            "instances": data.get("instances", []),
-            "ignore_low_stock": data.get("ignore_low_stock", False),
-            "doses_per_unit": data.get("doses_per_unit", 1),
-            "created_at": datetime.now().isoformat(),
-            "updated_at": datetime.now().isoformat(),
-        }
-        # 上面只列了**有默认值**的字段；`ITEM_FIELDS` 里其余可写字段（`membership` /
-        # `expires_on` / `runs_out_on` / `stock_target` / `worn_since` …）原样带上
-        # —— 否则"带会员信息建一条"会**静默丢字段**（2026-10-19，见 `ITEM_FIELDS` 说明）。
-        for key, value in data.items():
-            if key in ITEM_FIELDS and key not in item:
-                item[key] = value
-        # ⚠ **默认值齐了再推导**（R10）：先算余量真值，再算状态 ——
-        # 原来拿原始 `data` 算，`add_item({'name': 'x'})` 的余量被算成 0 → 直接判"需购"。
-        item["remaining_doses"] = InventoryModel.remaining_doses(item)
-        item["status"] = data.get("status") or InventoryModel.derive_status(item)
-        if "status" in data:
-            item["status_locked"] = True    # 建的时候就给了状态 → 同样是手动覆盖
-        items.append(item)
-        return iid
+        return _add_item(self, data)
 
     @staticmethod
     def derive_status(item: dict, today: date | None = None) -> str:
@@ -364,7 +384,11 @@ class InventoryModel(BaseJsonModel):
     def _worse(a: str, b: str) -> str:
         """取更严重的状态（需购 > 不足 > 充足）—— 分件阈值是 **or** 语义。"""
         order = {"充足": 0, "不足": 1, "需购": 2}
-        return a if order.get(a, 0) >= order.get(b, 0) else b
+        if a not in order or b not in order:
+            # 未知状态不按"充足"放行：宁可按需购提示，也不静默传播坏值。
+            logger.warning("未知库存状态参与比较：%r / %r", a, b)
+            return "需购"
+        return a if order[a] >= order[b] else b
 
     @staticmethod
     def _membership_status(item: dict, today: date | None = None) -> str | None:
@@ -407,8 +431,8 @@ class InventoryModel(BaseJsonModel):
             return None
         if days < 0:
             return "需购"
-        lead = item.get("remind_before_days") or RENEW_WARNING_DAYS
-        return "不足" if days <= int(lead) else "充足"
+        lead = _non_negative_int(item.get("remind_before_days"), RENEW_WARNING_DAYS)
+        return "不足" if days <= (lead if lead is not None else RENEW_WARNING_DAYS) else "充足"
 
     @staticmethod
     def _quantity_status(item: dict) -> str:
@@ -427,9 +451,11 @@ class InventoryModel(BaseJsonModel):
         left = InventoryModel.remaining_doses(item)
         if left <= 0:
             return "需购"
-        target = item.get("stock_target") or 0
+        target = _non_negative_int(item.get("stock_target"), 0) or 0
         if target > 0:
-            return "不足" if left * 4 <= int(target) else "充足"
+            # stock_target 与 quantity 同单位（盒/件）；left 是小单位 → 统一到小单位再比。
+            per_unit = _positive_int(item.get("doses_per_unit"), 1) or 1
+            return "不足" if left * 4 <= target * per_unit else "充足"
         min_doses = item.get("min_doses", 0) or 0
         if min_doses > 0:
             return "不足" if left <= min_doses else "充足"
@@ -499,21 +525,7 @@ class InventoryModel(BaseJsonModel):
             it["status_locked"] = True      # 显式给状态 = 手动覆盖，锁住（与 CLI 同一规则）
 
     def update_item(self, iid: str, data: dict) -> bool:
-        for it in self.items:
-            if it["id"] == iid:
-                self._apply_fields(it, iid, data)
-                it["updated_at"] = datetime.now().isoformat()
-                # 数量 / 每份含量变了 → 由它们重算**精确余量**（用户填的 `quantity` 是盒数）
-                if "quantity" in data or "doses_per_unit" in data:
-                    dpu = it.get("doses_per_unit", 1) or 1
-                    it["remaining_doses"] = int(it.get("quantity", 0)) * dpu
-                self.sync_units(it)
-                # 状态自动推导（`status_is_manual()` 为真的跳过 —— 手动覆盖 / 显式豁免）。
-                # ⚠ 现在**也会回到"充足"**：补货之后不该还挂着"需购"（原来不清）
-                if not status_is_manual(it):
-                    it["status"] = self.derive_status(it)
-                return True
-        return False
+        return _update_item(self, iid, data)
 
     def delete_item(self, iid: str) -> bool:
         items = self._data.get("items", [])
@@ -553,10 +565,16 @@ class InventoryModel(BaseJsonModel):
 
     @property
     def all_tags(self) -> list[str]:
-        tags = set()
-        for it in self.items:
-            for t in it.get("tags", []):
-                tags.add(t)
+        tags: set[str] = set()
+        for item in self.items:
+            raw = item.get("tags")
+            if isinstance(raw, str):
+                raw = [raw]
+            if not isinstance(raw, (list, tuple)):
+                continue
+            for tag in raw:
+                if isinstance(tag, str) and tag.strip():
+                    tags.add(tag.strip())
         return sorted(tags)
 
     @property
@@ -598,6 +616,94 @@ def item_number(item: dict) -> int:
         return 0
 
 
+def _add_item(model, data: dict) -> str:
+    items = model._data.setdefault("items", [])
+    iid = next_item_id(model._data, items)
+    item = {
+        "id": iid,
+        "name": data.get("name", ""),
+        "category": data.get("category", "其他"),
+        "group": data.get("group", ""),
+        "quantity": data.get("quantity", 1),
+        "unit": data.get("unit") or "件",       # ⚠ 不能用固定值把显式 unit 盖掉（R10）
+        "min_quantity": data.get("min_quantity", 1),
+        "location": data.get("location", ""),
+        "notes": data.get("notes", ""),
+        "tags": copy.deepcopy(data.get("tags") or []),
+        "instances": copy.deepcopy(data.get("instances") or []),
+        "ignore_low_stock": data.get("ignore_low_stock", False),
+        "doses_per_unit": data.get("doses_per_unit", 1),
+        "created_at": datetime.now().isoformat(),
+        "updated_at": datetime.now().isoformat(),
+    }
+    # 上面只列了**有默认值**的字段；`ITEM_FIELDS` 里其余可写字段（`membership` /
+    # `expires_on` / `runs_out_on` / `stock_target` / `worn_since` …）原样带上
+    # —— 否则"带会员信息建一条"会**静默丢字段**（2026-10-19，见 `ITEM_FIELDS` 说明）。
+    for key, value in data.items():
+        if key in ITEM_FIELDS and key not in item:
+            item[key] = copy.deepcopy(value)
+    # ⚠ **默认值齐了再推导**（R10）：先算余量真值，再算状态 ——
+    # 原来拿原始 `data` 算，`add_item({'name': 'x'})` 的余量被算成 0 → 直接判"需购"。
+    item["remaining_doses"] = InventoryModel.remaining_doses(item)
+    explicit_status = data.get("status")
+    if isinstance(explicit_status, str) and explicit_status.strip():
+        item["status"] = explicit_status.strip()
+        item["status_locked"] = True    # 建的时候就给了合法状态 → 手动覆盖
+    else:
+        item["status"] = InventoryModel.derive_status(item)
+    items.append(item)
+    return iid
+
+
+def _normalize_item_patch(data: dict) -> dict | None:
+    patch = dict(data)
+    if "quantity" in patch:
+        quantity = _non_negative_int(patch["quantity"])
+        if quantity is None:
+            return None
+        patch["quantity"] = quantity
+    if "doses_per_unit" in patch:
+        per_unit = _positive_int(patch["doses_per_unit"])
+        if per_unit is None:
+            return None
+        patch["doses_per_unit"] = per_unit
+    return patch
+
+
+def _apply_item_patch(it: dict, iid: str, patch: dict) -> None:
+    InventoryModel._apply_fields(it, iid, patch)
+    it["updated_at"] = datetime.now().isoformat()
+    # 只有显式改数量才重算精确余量；只改容量时保留散件余量（23 片不能变成 0）。
+    if "quantity" in patch:
+        per_unit = _positive_int(it.get("doses_per_unit"), 1) or 1
+        it["remaining_doses"] = patch["quantity"] * per_unit
+    elif "doses_per_unit" in patch and (_non_negative_int(it.get("quantity"), 0) or 0) > 0:
+        # 有整包数时按新的容量重算；全是散件（quantity=0）则保留精确余量。
+        per_unit = _positive_int(it.get("doses_per_unit"), 1) or 1
+        it["remaining_doses"] = it["quantity"] * per_unit
+    InventoryModel.sync_units(it)
+    if not status_is_manual(it):
+        it["status"] = InventoryModel.derive_status(it)
+
+
+def _update_item(model, iid: str, data: dict) -> bool:
+    patch = _normalize_item_patch(data)
+    if patch is None:
+        return False
+    for it in model.items:
+        if it.get("id") != iid:
+            continue
+        snapshot = copy.deepcopy(it)
+        try:
+            _apply_item_patch(it, iid, patch)
+        except Exception:
+            it.clear()
+            it.update(snapshot)
+            raise
+        return True
+    return False
+
+
 def next_item_id(data: dict, items: list) -> str:
     """物品 id：**只增不复用**（2026-10-19 审查 R9）。
 
@@ -608,9 +714,11 @@ def next_item_id(data: dict, items: list) -> str:
     计数器存在数据文件里（`item_seq`）；老数据没有它时从现有 id 的最大值续上。
     放在模块级而非 `InventoryModel`：那个类已到 400 行上限（`Q-A1`）。
     """
+    highest = max((item_number(it) for it in items), default=0)
     seq = data.get("item_seq")
-    if not isinstance(seq, int) or seq < 0:
-        seq = max((item_number(it) for it in items), default=0)
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        seq = highest
+    seq = max(seq, highest)
     seq += 1
     data["item_seq"] = seq
     return f"i_{seq:03d}"
