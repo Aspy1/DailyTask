@@ -80,6 +80,22 @@ def plan_category(plan: dict) -> str:
     return STUDY if plan.get("type") in ("course", "course_note", "study") else LIFE
 
 
+def _valid_year_month(year: object, month: object) -> tuple[int, int]:
+    if not isinstance(year, int) or isinstance(year, bool) or year < 1:
+        raise ValueError(f"Invalid year: {year!r}")
+    if not isinstance(month, int) or isinstance(month, bool) or not 1 <= month <= 12:
+        raise ValueError(f"Invalid month: {month!r}")
+    return year, month
+
+
+def _parse_saving_day(day_str: object) -> date | None:
+    try:
+        return date.fromisoformat(str(day_str))
+    except ValueError:
+        logger.warning("Ignoring malformed savings date: %r", day_str)
+        return None
+
+
 class DailyLogModel(BaseJsonModel):
     def __init__(self, file_path: Path) -> None:
         super().__init__(file_path, DEFAULT_DAILY_LOGS)
@@ -104,7 +120,7 @@ class DailyLogModel(BaseJsonModel):
 
     def get_plans(self, day: str | None = None) -> list[dict]:
         if day is None:
-            day = date.today().isoformat()
+            day = schedule_date().isoformat()
         return self._data.get("plans", {}).get(day, [])
 
     def add_plan(self, plan: dict, day: str | None = None) -> None:
@@ -123,7 +139,7 @@ class DailyLogModel(BaseJsonModel):
         candidate = deepcopy(plan)
         candidate.setdefault("type", "custom")
         if day is None:
-            day = date.today().isoformat()
+            day = schedule_date().isoformat()
         self._data.setdefault("plans", {}).setdefault(day, []).append(candidate)
 
     def get_today_plans(self) -> list[dict]:
@@ -140,11 +156,16 @@ class DailyLogModel(BaseJsonModel):
         day_plans = self._data.get("plans", {}).get(day, [])
         if not (0 <= index < len(day_plans)):
             return False
-        day_plans[index]["done"] = done
+        plan = day_plans[index]
+        if not isinstance(plan, dict):
+            return False
+        plan["done"] = done
         if done:
-            day_plans[index]["completed_at"] = date.today().isoformat()
+            # 重复完成不重写首次完成日期；只有从未完成转为完成时才落日期。
+            if not plan.get("completed_at"):
+                plan["completed_at"] = schedule_date().isoformat()
         else:
-            day_plans[index].pop("completed_at", None)
+            plan.pop("completed_at", None)
         return True
 
     def complete_plan(self, day: str, index: int) -> bool:
@@ -179,13 +200,15 @@ class DailyLogModel(BaseJsonModel):
 
     def get_savings(self, day: str | None = None) -> list[dict]:
         if day is None:
-            day = date.today().isoformat()
+            day = schedule_date().isoformat()
         return self._data.get("savings", {}).get(day, [])
 
     def add_saving(self, amount: float, note: str = "", day: str | None = None) -> str:
         amount = _normalize_saving_amount(amount)
+        if amount <= 0:
+            raise ValueError("Saving amount must be positive")
         if day is None:
-            day = date.today().isoformat()
+            day = schedule_date().isoformat()
         sav = self._data.setdefault("savings", {})
         day_sav = sav.setdefault(day, [])
         sid = next_id("s", (e.get("id", "") for e in day_sav))
@@ -203,12 +226,26 @@ class DailyLogModel(BaseJsonModel):
         return False
 
     def today_savings_total(self) -> float:
-        today = date.today().isoformat()
+        today = schedule_date().isoformat()
         return _sum_savings(self.get_savings(today), today)
 
     # ── Custom Email Reminders ──────────────────────────────
 
     def add_reminder(self, item_type: str, item_name: str, item_date: str, notify_time: str) -> str:
+        if not str(item_type or "").strip():
+            raise ValueError("Reminder item_type must be non-empty")
+        if not str(item_name or "").strip():
+            raise ValueError("Reminder item_name must be non-empty")
+        try:
+            date.fromisoformat(str(item_date)[:10])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Reminder item_date must be a valid date") from exc
+        try:
+            notify = datetime.fromisoformat(str(notify_time))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Reminder notify_time must be a valid datetime") from exc
+        if notify <= datetime.now():
+            raise ValueError("Reminder notify_time must be in the future")
         reminders = self._data.setdefault("reminders", [])
         rid = next_id("rem", (r.get("id", "") for r in reminders), width=4)
         entry = {
@@ -228,7 +265,7 @@ class DailyLogModel(BaseJsonModel):
     def delete_reminder(self, reminder_id: str) -> bool:
         reminders = self._data.get("reminders", [])
         for i, r in enumerate(reminders):
-            if r.get("id") == reminder_id:
+            if isinstance(r, dict) and r.get("id") == reminder_id:
                 reminders.pop(i)
                 return True
         return False
@@ -254,13 +291,12 @@ class DailyLogModel(BaseJsonModel):
         return removed
 
     def month_savings_total(self, year: int | None = None, month: int | None = None) -> float:
-        if year is None:
-            year = date.today().year
-        if month is None:
-            month = date.today().month
-        prefix = f"{year}-{month:02d}"
+        today = date.today()                 # 单次快照，避免跨月/跨年拼出混合年月
+        year, month = _valid_year_month(today.year if year is None else year,
+                                        today.month if month is None else month)
         totals = []
         for day_str, entries in self._data.get("savings", {}).items():
-            if day_str.startswith(prefix):
+            day = _parse_saving_day(day_str)
+            if day is not None and day.year == year and day.month == month:
                 totals.append(_sum_savings(entries, day_str))
         return math.fsum(totals)

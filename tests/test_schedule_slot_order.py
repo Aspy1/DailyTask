@@ -13,10 +13,11 @@ from datetime import date
 import pytest
 from PySide6.QtWidgets import QLabel, QWidget
 
+from src.models.course import schedule_date
 from src.services.data_manager import DataManager
 from src.ui.widgets.schedule_view import ScheduleView
 
-TODAY = date.today().isoformat()
+TODAY = schedule_date().isoformat()
 
 
 def _order(view: ScheduleView) -> list[int]:

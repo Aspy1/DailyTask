@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.models.course import PERIOD_TIMES
+from src.models.course import PERIOD_TIMES, schedule_date
 from src.models.daily_log import DailyLogModel
 from src.ui.components.main_workspace import MainWorkspace
 
@@ -84,7 +84,7 @@ def test_invalid_saving_is_rejected_before_mutation(sandbox, amount) -> None:
 def test_savings_totals_tolerate_legacy_amounts_without_rewriting(sandbox, caplog) -> None:
     path = sandbox / "daily_logs.json"
     model = DailyLogModel(path)
-    today = date.today()
+    today = schedule_date()
     day = today.isoformat()
     other_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
     model._data["savings"] = {
