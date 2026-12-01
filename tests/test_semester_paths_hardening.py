@@ -16,10 +16,15 @@ def test_invalid_semester_id_is_rejected(tmp_path, bad: str) -> None:
         semester_paths.semester_dir(tmp_path, bad)
 
 
-@pytest.mark.parametrize("bad", ["../tasks.json", "a/tasks.json", "C:tasks.json", "C:/tmp/x", ""])
-def test_resolve_rejects_non_plain_names(tmp_path, bad: str) -> None:
+@pytest.mark.parametrize("bad", ["../tasks.json", "a/../tasks.json", "C:tasks.json", "C:/tmp/x", "", "a\\b.json"])
+def test_resolve_rejects_escaping_names(tmp_path, bad: str) -> None:
     with pytest.raises(ValueError):
         semester_paths.resolve(tmp_path, bad)
+
+
+def test_resolve_allows_nested_data_path(tmp_path) -> None:
+    resolved = semester_paths.resolve(tmp_path, "private/memberships.json")
+    assert resolved == tmp_path / "private" / "memberships.json"
 
 
 def test_resolve_stays_inside_data_root(tmp_path) -> None:

@@ -163,32 +163,42 @@ class SettingsManager:
 
             # 跨进程锁覆盖"重读 → 合并 → 替换"整段：两个进程各读旧版再写回会互相覆盖。
             with file_lock(self.file_path):
-                disk = self._new_parser()
-                disk_ok = (not self.file_path.exists()) or self._read_disk_into(disk)
-                if not disk_ok:
-                    # 磁盘那份坏了：先留档再重写，绝不静默覆盖现场（Q-I2 / ERRORS #041 同类）
-                    if self.file_path.exists() and self._quarantine_corrupt() is None:
-                        logger.error("settings.ini 留档失败，拒绝覆盖（脏键保留，可重试）")
-                        return False
-                    disk = self._new_parser()
-
-                changed = False
-                for section, key in sorted(self._dirty):
-                    if not self._config.has_section(section):
-                        continue
-                    value = self._config.get(section, key, fallback="", raw=True)
-                    if disk.has_option(section, key) and disk.get(section, key) == value:
-                        continue
-                    if not disk.has_section(section):
-                        disk.add_section(section)
-                    disk.set(section, key, value)
-                    changed = True
-
+                disk = self._disk_for_merge()
+                if disk is None:
+                    return False
+                changed = self._merge_dirty(disk)
                 if changed:
                     self._atomic_write(disk)
                     self._config = disk
                 self._dirty.clear()
                 return changed
+
+    def _disk_for_merge(self) -> configparser.ConfigParser | None:
+        """读磁盘副本；坏文件先留档，留档失败返回 None（拒绝覆盖）。"""
+        disk = self._new_parser()
+        if not self.file_path.exists():
+            return disk
+        if self._read_disk_into(disk):
+            return disk
+        if self._quarantine_corrupt() is None:
+            logger.error("settings.ini 留档失败，拒绝覆盖（脏键保留，可重试）")
+            return None
+        return self._new_parser()
+
+    def _merge_dirty(self, disk: configparser.ConfigParser) -> bool:
+        """把脏键合并进磁盘副本；磁盘已有的同值键跳过。"""
+        changed = False
+        for section, key in sorted(self._dirty):
+            if not self._config.has_section(section):
+                continue
+            value = self._config.get(section, key, fallback="", raw=True)
+            if disk.has_option(section, key) and disk.get(section, key) == value:
+                continue
+            if not disk.has_section(section):
+                disk.add_section(section)
+            disk.set(section, key, value)
+            changed = True
+        return changed
 
     def _atomic_write(self, config: configparser.ConfigParser) -> None:
         # 每次独立临时文件：并发进程不会互相截断/删除对方的 .tmp。

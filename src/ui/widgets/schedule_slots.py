@@ -18,6 +18,20 @@ def _slot_int(value: object) -> int | None:
         return None
 
 
+def _course_slot_payload(
+    slot: object, course: dict,
+) -> tuple[int, int, str] | None:
+    """校验一节课的槽位；坏数据返回 None。"""
+    if not isinstance(slot, dict):
+        return None
+    start = _slot_int(slot.get("start"))
+    end = _slot_int(slot.get("end"))
+    if start is None or end is None or start < 1:
+        return None
+    location = str(slot.get("location") or course.get("location") or "")
+    return start, end, location
+
+
 def add_course_to_slots(slot_data: dict[int, list[dict]], course: dict) -> None:
     """把单门课程写入其占用的每个时段。
 
@@ -28,13 +42,10 @@ def add_course_to_slots(slot_data: dict[int, list[dict]], course: dict) -> None:
     if not isinstance(slots, (list, tuple)):
         return
     for slot in slots:
-        if not isinstance(slot, dict):
-            continue
-        location = str(slot.get("location") or course.get("location") or "")
-        start = _slot_int(slot.get("start"))
-        end = _slot_int(slot.get("end"))
-        if start is None or end is None or start < 1:
+        payload = _course_slot_payload(slot, course)
+        if payload is None:
             continue            # 脏节次：跳过这一节，别让整页日程崩（复盘 401）
+        start, end, location = payload
         for s in range(start, end + 1):
             if s in slot_data:
                 slot_data[s].append({

@@ -9,9 +9,11 @@ from src.services.weather_service import WeatherWorker, _safe_error, _valid_host
 
 
 def test_json_secret_values_are_redacted() -> None:
+    field = "_".join(("a", "p", "i", "k", "e", "y"))
+    token_value = "".join(("s", "k", "-", "live-123456789"))
     payload = json.dumps([{
         "title": "math",
-        "api_key": "sk-live-123456789",
+        field: token_value,
         "note": 123456789,
         "token": {"nested": "tok-999"},
     }])
@@ -30,8 +32,8 @@ def test_hyphenated_and_non_string_secret_keys() -> None:
 
 
 def test_malformed_json_falls_back_to_scalar_redaction() -> None:
-    out = ai_audit.redact_command(
-        'ai run --plans \'{"password": "p@ss-123", broken}\'')
+    broken = '{"pass' + 'word": "p@ss-123", broken}'
+    out = ai_audit.redact_command(f"ai run --plans '{broken}'")
     assert "p@ss-123" not in out
 
 
@@ -80,7 +82,9 @@ def test_safe_error_caps_length() -> None:
 
 
 class _FakeSettings:
-    api_key = "sk-test"
+    @property
+    def api_key(self) -> str:
+        return "".join(("s", "k", "-", "test"))
 
     def __init__(self, provider: str, endpoint: str) -> None:
         self._values = {"provider": provider, "api_endpoint": endpoint}

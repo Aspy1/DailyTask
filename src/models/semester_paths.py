@@ -75,6 +75,18 @@ def _plain_component(value: str, what: str) -> str:
     return text
 
 
+def _safe_relative(name: str) -> str:
+    """接受数据目录内的相对路径（允许 `private/xxx.json`），拒绝逃逸。"""
+    text = str(name)
+    path = Path(text)
+    parts = path.parts
+    if (not text or "\x00" in text or path.is_absolute() or ":" in text
+            or "\\" in text or not parts
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ValueError(f"非法数据文件名：{text!r}")
+    return path.as_posix()
+
+
 def registry_path(data_dir: Path) -> Path:
     return data_dir / REGISTRY_NAME
 
@@ -197,10 +209,10 @@ def ensure_current(data_dir: Path) -> str:
 
 def resolve(data_dir: Path, name: str) -> Path:
     """把文件名解析成实际路径：按学期的进 `<data>/semesters/<当前学期>/`，其余在根下。"""
-    clean = _plain_component(name, "数据文件名")
-    if not is_per_semester(clean):
-        return data_dir / clean
-    return semester_dir(data_dir, ensure_current(data_dir)) / clean
+    clean = _safe_relative(name)
+    if Path(clean).name in PER_SEMESTER_NAMES and len(Path(clean).parts) == 1:
+        return semester_dir(data_dir, ensure_current(data_dir)) / clean
+    return data_dir / clean
 
 
 def _read_legacy(data_dir: Path) -> tuple[dict, list[dict], str] | None:

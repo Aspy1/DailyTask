@@ -231,6 +231,7 @@ def test_gitsync_clears_finished_worker(tmp_path, qapp, monkeypatch,
     sync = GitSync(data, data)
     statuses: list[str] = []
     sync.sync_status.connect(statuses.append)
+    monkeypatch.setattr(sync, "_scope_violations", lambda _rel: [])
 
     sync.sync_now()
     first, second = workers

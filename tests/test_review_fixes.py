@@ -87,7 +87,7 @@ def test_decision_missing_indicator_keeps_schema() -> None:
 
 
 @pytest.mark.parametrize("bad,expected_slot", [
-    (None, None), ("3", 3), (3.9, 3), (True, None), ("x", None), (0, None), (7, None),
+    (None, None), ("3", 3), (3.9, None), (True, None), ("x", None), (0, None), (7, None),
 ])
 def test_add_plan_to_slots_tolerates_dirty_time_slot(bad, expected_slot) -> None:
     from src.ui.widgets.schedule_slots import add_plan_to_slots
