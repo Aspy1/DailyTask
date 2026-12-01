@@ -13,6 +13,7 @@
 """
 
 import logging
+from copy import deepcopy
 from datetime import date, timedelta
 
 from src.models.inventory import ITEM_FIELDS, InventoryModel
@@ -34,22 +35,44 @@ def _model(tmp_path) -> InventoryModel:
     return InventoryModel(tmp_path / "inventory.json")
 
 
-def test_add_item_keeps_every_writable_field(tmp_path) -> None:
+def test_add_item_preserves_c_class_fields_after_save_and_reload(tmp_path) -> None:
+    """专项回归：八个 C 类字段在新增及保存重载后保持原值。"""
+    expected = deepcopy(C_CLASS_FIELDS)
+    payload = {"name": "会员卡", "quantity": 1, **deepcopy(expected)}
     m = _model(tmp_path)
-    iid = m.add_item({"name": "会员卡", "quantity": 1, **C_CLASS_FIELDS})
+    iid = m.add_item(payload)
     item = m.items[0]
-    for key, value in C_CLASS_FIELDS.items():
-        assert item.get(key) == value, f"add_item 丢了字段 {key}"
+    for key, value in expected.items():
+        assert payload.get(key) == value, f"add_item 原地改了输入字段 {key}"
+        assert item.get(key) == value, f"add_item 丢了或改了字段 {key}"
     assert iid == item["id"]
 
+    m.save()
+    again = _model(tmp_path)
+    assert len(again.items) == 1
+    restored = again.items[0]
+    assert restored["id"] == iid
+    for key, value in expected.items():
+        assert restored.get(key) == value, f"保存重载后丢了或改了 C 类字段 {key}"
 
-def test_update_item_persists_every_writable_field(tmp_path) -> None:
-    """回归：会员弹窗的保存路径（`update_item(iid, {"membership": …})`）曾经**什么都不存**。"""
-    m = _model(tmp_path)
-    m.add_item({"name": "会员卡", "quantity": 1})
-    for key, value in C_CLASS_FIELDS.items():
-        assert m.update_item("i_001", {key: value}) is True
-        assert m.items[0].get(key) == value, f"update_item 丢了字段 {key}"
+
+def test_update_item_persists_every_writable_field(sandbox) -> None:
+    """逐字段更新后，全部可写字段须同时保留，并经保存及独立重载保持完整。"""
+    m = _model(sandbox)
+    iid = m.add_item({"name": "会员卡", "quantity": 1})
+    expected_fields = deepcopy(SAMPLES)
+    for key, value in deepcopy(expected_fields).items():
+        assert m.update_item(iid, {key: value}) is True
+
+    updated = next(item for item in m.items if item["id"] == iid)
+    assert {key: updated[key] for key in expected_fields} == expected_fields, \
+        "后续更新丢了或改了先前写入的字段"
+    expected_item = deepcopy(updated)
+    m.save()
+
+    again = _model(sandbox)
+    assert again is not m
+    assert again.items == [expected_item], "保存重载后物品结构或字段值发生变化"
 
 
 def test_update_item_warns_on_unknown_field(tmp_path, caplog) -> None:

@@ -1,3 +1,4 @@
+# ruff: noqa: ANN202, F401, F811, SIM300
 """方案 A-1：首屏延迟构建面板（`MD-files/PERFORMANCE_WORKFLOW.md` §3.1-1）。
 
 **验收口径**（手册 §4.1：先写回归测试再动代码）：
@@ -27,6 +28,7 @@ from src.ui.components.main_workspace import (
     KEY_TO_DOMAIN,
     MainWorkspace,
 )
+from src.ui.panels.task_cells import TITLE_COL
 from src.ui.widgets import schedule_focus
 
 
@@ -67,67 +69,134 @@ def test_first_screen_is_ready_and_the_rest_is_deferred(tmp_path, qapp, monkeypa
     """⭐ 首屏面板已就绪；其余面板在首次进入前**没有构造**。
 
     这里用 `_panel_of(key)`（不触发构造的内部接口）判断 —— 直接读 `_task_panel`
-    会按设计**立即构造**，那就测不到"延迟"了。
+    会按设计**立即构造**，那就测不到"延迟"了。设置页直接查实例字典，
+    避免属性读取触发构造后让断言误通过。
     """
     ws = _workspace(tmp_path, monkeypatch, lazy=True)
 
     assert ws.schedule_view is not None, "日程是首屏，必须已构造"
-    assert ws._settings_panel is not None, "设置页由菜单直达，保持立即构造"
+    assert vars(ws).get("_settings_panel") is not None, "设置页由菜单直达，保持立即构造"
     for key in ATTR_TO_KEY.values():
         assert ws._panel_of(key) is None, f"{key} 不该在启动时构造"
 
 
-def test_first_switch_builds_the_panel_and_shows_data(tmp_path, qapp, monkeypatch) -> None:
-    """首次切过去：真的构造出来，并且刷过一次（不是空壳）。"""
-    ws = _workspace(tmp_path, monkeypatch, lazy=True)
+def test_first_switch_builds_the_panel_and_shows_data(sandbox, qapp, monkeypatch) -> None:
+    """首次切页自身完成构建，并显示正确面板与任务标题。"""
+    ws = _workspace(sandbox, monkeypatch, lazy=True)
     ws._dm.tasks.add({"title": "算法实验"})
-    ws._dm.tasks.save()
+    assert ws._dm.tasks.save()
+    assert ws._panel_of("tasks") is None, "首次切页前不应构造作业面板"
 
     ws.switch_to("tasks")
 
-    assert ws._task_panel is not None
-    assert ws._task_panel._table.rowCount() == 1
+    panel = ws._panel_of("tasks")
+    assert panel is not None, "switch_to 必须自行构造面板，不能靠断言读取属性补建"
+    assert ws._stack.currentIndex() == ws._panel_map["tasks"]
+    assert ws._stack.currentWidget() is panel
+    assert panel._table.rowCount() == 1
+    title_item = panel._table.item(0, TITLE_COL)
+    assert title_item is not None
+    assert title_item.text() == "算法实验"
 
 
 def test_event_before_construction_is_replayed(tmp_path, qapp, monkeypatch) -> None:
-    """⭐ 面板还没建时到达的事件，建好后必须补刷（否则显示旧数据）。"""
+    """待刷新事件必须在构造后恰好消费一次，不能靠构造或切页刷新蒙混过关。"""
     ws = _workspace(tmp_path, monkeypatch, lazy=True)
-    # 面板未构造时就能收到事件（连接在 workspace 上，与面板无关）
+    slot = ws._slots["tasks"]
+    assert ws._panel_of("tasks") is None
+    assert not slot.built
+    assert slot._pending == []
+
+    refresh_calls = []
+    build_panel = slot._build
+
+    def build_with_refresh_spy():
+        panel = build_panel()
+        refresh = panel._refresh
+
+        def record_refresh():
+            refresh_calls.append(panel)
+            refresh()
+
+        # 构造函数可以自行读取最新模型；这里只计构造完成后的真正刷新。
+        monkeypatch.setattr(panel, "_refresh", record_refresh)
+        return panel
+
+    monkeypatch.setattr(slot, "_build", build_with_refresh_spy)
     ws._dm.data_changed.emit("task")
+    assert slot._pending == ["task"]
+    assert ws._panel_of("tasks") is None
+    assert not slot.built
+    assert refresh_calls == []
     ws._dm.tasks.add({"title": "后来的作业"})
 
-    ws.switch_to("tasks")
+    panel = slot.panel()
 
-    assert ws._task_panel._table.rowCount() == 1, "建好之后要补刷到最新"
+    assert panel is ws._panel_of("tasks")
+    assert slot.built
+    assert slot._pending == []
+    assert refresh_calls == [panel], "构造后必须实际回放一次，构造时读到新数据不算"
+    assert panel._table.rowCount() == 1, "回放应刷新到最新数据"
+    title_item = panel._table.item(0, TITLE_COL)
+    assert title_item is not None
+    assert title_item.text() == "后来的作业"
+
+    assert slot.panel() is panel
+    assert slot._pending == []
+    assert refresh_calls == [panel], "再次取面板不能重复消费已回放事件"
+    ws.switch_to("tasks", refresh=False)
+    assert ws._stack.currentWidget() is panel
+    assert refresh_calls == [panel], "禁用切页刷新后，不应掩盖或重复pending回放"
 
 
 def test_every_nav_key_still_resolves(tmp_path, qapp, monkeypatch) -> None:
-    """所有导航键都能切过去（`_panel_map` 的键集不变）。"""
+    """导航键集固定为这 10 项，索引须一一覆盖整个堆栈；新增键需显式更新契约。"""
     ws = _workspace(tmp_path, monkeypatch, lazy=True)
+    expected_keys = (
+        "schedule", "tasks", "exams", "daily", "routines",
+        "study", "expenses", "inventory", "meals", "settings",
+    )
 
-    for key in ("schedule", "tasks", "exams", "daily", "routines",
-                "study", "expenses", "inventory", "meals", "settings"):
-        assert key in ws._panel_map, key
+    assert set(ws._panel_map) == set(expected_keys)
+    assert ws._stack.count() == len(expected_keys)
+    assert set(ws._panel_map.values()) == set(range(len(expected_keys)))
+
+    for key in expected_keys:
         ws.switch_to(key)
         assert ws._stack.currentIndex() == ws._panel_map[key]
 
 
 def test_attribute_access_builds_on_demand(tmp_path, qapp, monkeypatch) -> None:
-    """既有入口 `workspace._task_panel` 直接访问时也要能用（兼容旧测试/菜单）。"""
+    """属性首次访问才构造，再次访问复用实例；未知属性仍抛 AttributeError。"""
     ws = _workspace(tmp_path, monkeypatch, lazy=True)
+    assert ws._panel_of("tasks") is None
+
+    with pytest.raises(AttributeError):
+        _ = ws._task_panel_typo
+    assert ws._panel_of("tasks") is None, "未知属性不能触发面板构造"
 
     panel = ws._task_panel
 
     assert panel is not None and hasattr(panel, "_refresh")
+    assert ws._panel_of("tasks") is panel
+    assert ws._task_panel is panel, "重复属性访问必须复用首次构造的面板"
+
+    with pytest.raises(AttributeError):
+        _ = ws._task_panel_typo
+    assert ws._panel_of("tasks") is panel, "未知属性不能替换已构造面板"
 
 
 def test_eager_mode_behaves_the_same_outwardly(tmp_path, qapp, monkeypatch) -> None:
     """回退开关：`LAZY_PANELS=0` 全构造，对外行为一致。"""
     ws = _workspace(tmp_path, monkeypatch, lazy=False)
 
-    assert ws._task_panel is not None, "非延迟模式启动即构造"
+    for key in ATTR_TO_KEY.values():
+        assert ws._built.get(key) is not None, f"{key} 非延迟模式启动即构造"
+    panel = ws._built["tasks"]
+    assert ws._task_panel is panel, "兼容属性必须复用启动时构造的面板"
     ws.switch_to("tasks")
     assert ws._stack.currentIndex() == ws._panel_map["tasks"]
+    assert ws._stack.currentWidget() is panel
 
 
 def test_event_mapping_is_unchanged(tmp_path, qapp, monkeypatch) -> None:
@@ -145,14 +214,14 @@ def test_every_lazy_key_translates_to_a_registered_domain() -> None:
     去比对域名集合（`task`），单复数不符 → 事件静默不刷；只有 `inventory`
     恰好同名才正常工作。靠人眼看不出来，必须逐键核对。
     """
-    from src.ui.components.main_workspace import EVENT_PANELS
+    from src.ui.components.main_workspace import EVENT_PANELS, KEY_TO_DOMAIN
 
     assert ATTR_TO_KEY
     assert KEY_TO_DOMAIN
     assert EVENT_PANELS
     assert set(ATTR_TO_KEY.values()) == set(EXPECTED_KEY_TO_DOMAIN)
     assert KEY_TO_DOMAIN == EXPECTED_KEY_TO_DOMAIN
-    assert frozenset(EXPECTED_KEY_TO_DOMAIN.values()) == ALL_PANELS
+    assert ALL_PANELS == frozenset(EXPECTED_KEY_TO_DOMAIN.values())
     for domain in EXPECTED_KEY_TO_DOMAIN.values():
         assert EVENT_PANELS.get(domain) == frozenset({domain})
 

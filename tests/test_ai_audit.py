@@ -12,7 +12,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import Mock
+from unittest.mock import Mock, mock_open
 
 import pytest
 
@@ -573,20 +573,50 @@ def test_for_data_dir_without_a_directory_returns_none(data_dir, sandbox, monkey
     assert list(sandbox.iterdir()) == before
 
 
-def test_write_failure_does_not_raise(tmp_path, monkeypatch, caplog) -> None:
-    """审计写失败不能把主流程带崩（日志是旁路证据）。"""
-    log = ai_audit.AuditLog(tmp_path / "nope" / "deep" / "a.jsonl")
+def test_append_creates_missing_parent_directories(sandbox) -> None:
+    log = ai_audit.AuditLog(sandbox / "nope" / "deep" / "a.jsonl")
+    assert not log.path.parent.exists()
 
-    def fail_fsync(_file_descriptor: int) -> None:
-        raise OSError("injected audit fsync failure")
-
-    monkeypatch.setattr(ai_audit.os, "fsync", fail_fsync)
     record = log.append("misc", value=1)
 
-    assert {key: value for key, value in record.items() if key != "ts"} == {
-        "kind": "misc", "value": 1,
-    }
-    assert isinstance(record["ts"], str)
+    assert log.path.parent.is_dir()
     assert json.loads(log.path.read_text(encoding="utf-8")) == record
-    assert "审计日志写入失败" in caplog.text
-    assert "OSError: injected audit fsync failure" in caplog.text
+    assert log.read() == [record]
+
+
+@pytest.mark.parametrize("failure_point", ["write", "fsync"])
+def test_write_failure_does_not_raise(sandbox, monkeypatch, caplog, failure_point) -> None:
+    """实际写入或同步失败时，返回完整脱敏事件并保留异常诊断。"""
+    log = _log(sandbox)
+    failure = OSError(f"injected audit {failure_point} failure")
+    fail = Mock(side_effect=failure)
+
+    with monkeypatch.context() as patch:
+        if failure_point == "write":
+            opener = mock_open()
+            opener.return_value.write = fail
+            patch.setattr(type(log.path), "open", opener)
+        else:
+            patch.setattr(ai_audit.os, "fsync", fail)
+        record = log.append("misc", request_id="write-failure", value=1, notes="private memo")
+
+    fail.assert_called_once()
+    assert record == {
+        "ts": record["ts"], "kind": "misc", "request_id": "write-failure",
+        "value": 1, "notes": ai_audit.REDACTED,
+    }
+    timestamp = datetime.fromisoformat(record["ts"])
+    assert timestamp.tzinfo is not None
+    assert timestamp.utcoffset().total_seconds() == 0
+    if failure_point == "write":
+        opener.assert_called_once_with("a", encoding="utf-8", newline="")
+        fail.assert_called_once_with(json.dumps(record, ensure_ascii=False) + "\n")
+        assert not log.path.exists()
+    else:
+        assert json.loads(log.path.read_text(encoding="utf-8")) == record
+    errors = [entry for entry in caplog.records if entry.name == ai_audit.__name__]
+    assert len(errors) == 1
+    assert errors[0].levelname == "ERROR"
+    assert errors[0].getMessage() == f"审计日志写入失败（不影响主流程）：{log.path}"
+    assert errors[0].exc_info is not None
+    assert errors[0].exc_info[1] is failure

@@ -1,8 +1,8 @@
-# ruff: noqa: PLR0913
-"""「近期安排」面板接线：卡片数量、三态点击、拖动排序落到模型。
+# ruff: noqa: B905, PLR0913, RUF007
+"""「近期安排」面板接线：卡片数量、三态点击、排序视图与持久化。
 
-界面本身（拖动）难以在测试里真的"用手拖"，所以拖动的两个端点分开测：
-`RoutineBoard.index_at()`（落点 → 序号）+ `reordered` → `RoutineModel.move()`。
+分层验证鼠标事件发起带 id 的拖动、落点事件发出 reordered，以及信号驱动
+模型、卡片顺序和隔离文件重载；系统原生拖放的端到端交互仍待宿主机验证。
 """
 
 from pathlib import Path
@@ -14,7 +14,8 @@ from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt
 from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import QLabel
 
-from src.models.routine import STATUS_DONE
+from src.i18n.loader import tr
+from src.models.routine import STATUS_DONE, STATUS_SKIPPED, RoutineModel
 from src.services.data_manager import DataManager
 from src.ui.panels.routine_panel import MAX_ROUTINE_ID_BYTES, MIME_ROUTINE, RoutinePanel
 
@@ -36,48 +37,164 @@ def test_one_card_per_item(tmp_path, qapp) -> None:
     dm.routines.add("背单词")
     dm.routines.add("跑步")
     panel._refresh()
-    assert len(panel._board.cards()) == 2
+    cards = panel._board.cards()
+    items = dm.routines.items
+    assert len(cards) == len(items) == 2
+    assert len({card._rid for card in cards}) == len(cards)
+    assert [(card._rid, _title_of(card)) for card in cards] == [
+        (item["id"], item["title"]) for item in items
+    ]
 
 
-def test_empty_state_shows_hint(tmp_path, qapp) -> None:
-    _dm, panel = _panel(tmp_path, qapp)
+def test_empty_state_shows_hint(sandbox, qapp) -> None:
+    _dm, panel = _panel(sandbox, qapp)
+    panel.show()
+    qapp.processEvents()
+
     assert panel._board.cards() == []
-    assert panel._board.layout().count() == 2      # 提示 + 末尾 stretch
+    labels = panel._board.findChildren(QLabel)
+    for key in ("panel.routine.empty_title", "panel.routine.empty"):
+        expected = tr(key)
+        assert expected.strip() and expected != key
+        hints = [label for label in labels if label.text() == expected]
+        assert len(hints) == 1, f"Missing or duplicate empty-state hint: {key}"
+        assert hints[0].isVisible(), f"Hidden empty-state hint: {key}"
 
 
-def test_click_cycles_status_and_rebuilds_card(tmp_path, qapp) -> None:
+def test_click_cycles_status_and_rebuilds_card(tmp_path, qapp, monkeypatch) -> None:
+    day = "2026-11-30"
+    monkeypatch.setattr("src.models.routine._today", lambda: day)
     dm, panel = _panel(tmp_path, qapp)
     rid = dm.routines.add("背单词")
     panel._refresh()
-    panel._board.cards()[0]._box.click()
+    assert dm.routines.status_on(rid) == ""
+    assert panel._board.cards()[0]._box.text() == ""
 
-    assert dm.routines.status_on(rid) == STATUS_DONE
-    assert _title_of(panel._board.cards()[0]) == "背单词"
-    assert panel._board.cards()[0]._box.text() == "✔"
+    for expected_status, expected_text in (
+        (STATUS_DONE, "✔"),
+        (STATUS_SKIPPED, "✗"),
+        ("", ""),
+    ):
+        panel._board.cards()[0]._box.click()
+
+        # 每次点击后重新取当前卡片，兼容重建和原地更新两种实现。
+        cards = panel._board.cards()
+        assert len(cards) == 1
+        card = cards[0]
+        assert card._rid == rid
+        assert dm.routines.status_on(rid) == expected_status
+        assert _title_of(card) == "背单词"
+        assert card._box.text() == expected_text
+
+        # 用新模型读盘，不能用原模型的内存状态代替持久化验证。
+        reloaded = RoutineModel(dm.routines.file_path)
+        assert reloaded.items == dm.routines.items
+        assert reloaded.status_on(rid) == expected_status
+        if not expected_status:
+            assert rid not in dm.routines.logs.get(day, {})
+            assert rid not in reloaded.logs.get(day, {})
 
 
-def test_reorder_signal_moves_item_in_model(tmp_path, qapp) -> None:
-    dm, panel = _panel(tmp_path, qapp)
+def test_reorder_signal_moves_item_in_model(sandbox, qapp) -> None:
+    dm, panel = _panel(sandbox, qapp)
     a = dm.routines.add("A")
     b = dm.routines.add("B")
-    panel._refresh()
-    panel._board.reordered.emit(b, 0)
-    assert [i["id"] for i in dm.routines.items] == [b, a]
-
-
-def test_index_at_maps_drop_position_to_slot(tmp_path, qapp) -> None:
-    """落点在第二张卡中线上方 → 插到它前面；下方 → 后面。"""
-    dm, panel = _panel(tmp_path, qapp)
-    dm.routines.add("A")
-    dm.routines.add("B")
+    assert dm.routines.save()
     panel._refresh()
     panel.resize(400, 400)
     panel.show()
+    qapp.processEvents()
+    assert [card._rid for card in panel._board.cards()] == [a, b]
+
+    panel._board.reordered.emit(b, 0)
+    qapp.processEvents()
+
+    assert [i["id"] for i in dm.routines.items] == [b, a]
     cards = panel._board.cards()
-    top_center = cards[0].geometry().center().y()
-    bottom_center = cards[-1].geometry().center().y()
-    assert panel._board.index_at(top_center - 1) == 0
-    assert panel._board.index_at(bottom_center + 1) == len(cards)
+    assert [card._rid for card in cards] == [b, a]
+    layout = panel._board.layout()
+    assert [layout.itemAt(index).widget()._rid for index in range(len(cards))] == [b, a]
+    assert cards[0].geometry().bottom() < cards[1].geometry().top()
+    reloaded = RoutineModel(dm.routines.file_path)
+    assert [item["id"] for item in reloaded.items] == [b, a]
+    assert reloaded.items == dm.routines.items
+
+
+def test_drag_handle_mouse_events_start_drag_with_item_id(sandbox, qapp, monkeypatch) -> None:
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+
+    from src.ui.panels import routine_panel
+
+    dm, panel = _panel(sandbox, qapp)
+    rid = dm.routines.add("drag source")
+    panel._refresh()
+    card = panel._board.card(rid)
+    assert card is not None
+    handle = card.findChild(routine_panel._DragHandle)
+    assert handle is not None
+    drag = Mock()
+    drag_factory = Mock(return_value=drag)
+    monkeypatch.setattr(routine_panel, "QDrag", drag_factory)
+
+    def send_mouse(kind, offset, button, buttons) -> None:
+        position = QPointF(1 + offset, 1)
+        event = QMouseEvent(kind, position, position, button, buttons,
+                            Qt.KeyboardModifier.NoModifier)
+        qapp.sendEvent(handle, event)
+
+    left = Qt.MouseButton.LeftButton
+    none = Qt.MouseButton.NoButton
+    send_mouse(QEvent.Type.MouseButtonPress, 0, left, left)
+    send_mouse(QEvent.Type.MouseMove, routine_panel.DRAG_START_PX - 1, none, left)
+    drag_factory.assert_not_called()
+
+    send_mouse(QEvent.Type.MouseMove, routine_panel.DRAG_START_PX, none, left)
+
+    drag_factory.assert_called_once_with(card)
+    drag.setMimeData.assert_called_once()
+    mime = drag.setMimeData.call_args.args[0]
+    assert mime.hasFormat(MIME_ROUTINE)
+    assert bytes(mime.data(MIME_ROUTINE)) == rid.encode("utf-8")
+    drag.setPixmap.assert_called_once()
+    drag.exec.assert_called_once_with(Qt.DropAction.MoveAction)
+    send_mouse(QEvent.Type.MouseButtonRelease, routine_panel.DRAG_START_PX, left, none)
+    send_mouse(QEvent.Type.MouseMove, routine_panel.DRAG_START_PX + 1, none, none)
+    drag_factory.assert_called_once_with(card)
+
+
+@pytest.mark.parametrize("card_count,card_index,offset,expected", [
+    pytest.param(3, 0, -1, 0, id="above-first-midpoint"),
+    pytest.param(3, 0, 0, 0, id="at-first-midpoint"),
+    pytest.param(3, 0, 1, 1, id="below-first-midpoint"),
+    pytest.param(3, 1, -1, 1, id="above-second-midpoint"),
+    pytest.param(3, 1, 0, 1, id="at-second-midpoint"),
+    pytest.param(3, 1, 1, 2, id="below-second-midpoint"),
+    pytest.param(3, 2, -1, 2, id="above-last-midpoint"),
+    pytest.param(3, 2, 0, 2, id="at-last-midpoint"),
+    pytest.param(3, 2, 1, 3, id="below-last-midpoint"),
+    pytest.param(0, None, -1, 0, id="empty-negative-position"),
+    pytest.param(0, None, 0, 0, id="empty-zero-position"),
+    pytest.param(0, None, 1, 0, id="empty-positive-position"),
+])
+def test_index_at_maps_drop_position_to_slot(
+    tmp_path, qapp, card_count, card_index, offset, expected,
+) -> None:
+    """覆盖首尾、内部槽位、中线相等（仍在卡前）及空列表。"""
+    dm, panel = _panel(tmp_path, qapp)
+    for title in ("A", "B", "C")[:card_count]:
+        dm.routines.add(title)
+    panel._refresh()
+    panel.resize(400, 400)
+    panel.show()
+    qapp.processEvents()
+    cards = panel._board.cards()
+    assert len(cards) == card_count
+    centers = [card.geometry().center().y() for card in cards]
+    assert all(left + 1 < right - 1 for left, right in zip(centers, centers[1:]))
+    y = offset if card_index is None else centers[card_index] + offset
+
+    assert panel._board.index_at(y) == expected
 
 
 def test_board_accepts_routine_drag(tmp_path, qapp) -> None:

@@ -1,47 +1,67 @@
 """考研备考命令：学习 / 错题 / 模考 / 汇总 / 目标。"""
 
-from datetime import date, timedelta
+from datetime import date
 
 from helpers import read_json, run
 
 
 def test_log_study_and_summary(sandbox) -> None:
-    out = run('log_study --subject "数学一" --minutes 90 --note "极限"')
+    study_date = "2026-10-16"
+    out = run(f'log_study --subject "数学一" --minutes 90 --note "极限" --date {study_date}')
     assert out.startswith("OK"), out
     data = read_json(sandbox, "study.json")
     session = data["sessions"][0]
     assert session["subject"] == "math" and session["minutes"] == 90
+    assert session["note"] == "极限"
+    assert session["date"] == study_date
     assert data["_version"] == 1
 
-    summary = run("study_summary")
+    summary = run(f"study_summary --date {study_date}")
     assert "今日学习 90 分钟" in summary
     assert "数学一" in summary
     assert "倒计时" in summary
 
 
-def test_add_and_review_mistake(sandbox) -> None:
-    assert run('add_mistake --subject "408" --topic "页面置换"').startswith("OK")
-    mid = read_json(sandbox, "study.json")["mistakes"][0]["id"]
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
-    assert read_json(sandbox, "study.json")["mistakes"][0]["next_review"] == tomorrow
+def test_add_and_review_mistake(sandbox, monkeypatch) -> None:
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 10, 16)
+
+    monkeypatch.setattr("scripts.actions_cmds_study.date", FixedDate)
+    monkeypatch.setattr("src.models.study.date", FixedDate)
+
+    out = run('add_mistake --subject "408" --topic "页面置换"')
+    assert out.startswith("OK"), out
+    mid = out.split()[2]
+    mistake = next(m for m in read_json(sandbox, "study.json")["mistakes"]
+                   if m["id"] == mid)
+    assert mistake["next_review"] == "2026-10-17"
 
     out = run(f'review_mistake --id {mid}')
     assert out.startswith("OK"), out
-    mistake = read_json(sandbox, "study.json")["mistakes"][0]
+    mistake = next(m for m in read_json(sandbox, "study.json")["mistakes"]
+                   if m["id"] == mid)
     assert mistake["stage"] == 1 and mistake["reviewed_count"] == 1
-    assert mistake["next_review"] == (date.today() + timedelta(days=2)).isoformat()
+    assert mistake["next_review"] == "2026-10-18"
 
     assert run(f"master_mistake --id {mid}").startswith("OK")
-    assert read_json(sandbox, "study.json")["mistakes"][0]["mastered"] is True
+    mistake = next(m for m in read_json(sandbox, "study.json")["mistakes"]
+                   if m["id"] == mid)
+    assert mistake["mastered"] is True
+    assert mistake["next_review"] is None
 
 
 def test_add_mock_and_latest(sandbox) -> None:
-    assert run('add_mock --subject "408" --score 100 --duration 180').startswith("OK")
-    assert run('add_mock --subject "数学一" --score 120 --full-score 150').startswith("OK")
+    # 先录较新的考试，再补录旧考试；最近模考不能按追加顺序选择。
+    assert run('add_mock --subject "408" --score 100 --duration 180 --date 2026-10-16').startswith("OK")
+    assert run('add_mock --subject "数学一" --score 120 --full-score 150 --date 2026-10-15').startswith("OK")
     data = read_json(sandbox, "study.json")
+    assert [mock["date"] for mock in data["mocks"]] == ["2026-10-16", "2026-10-15"]
     assert data["mocks"][-1]["score"] == 120
-    summary = run("study_summary")
-    assert "最近模考" in summary and "120/150" in summary
+    summary = run("study_summary --date 2026-10-16")
+    assert "最近模考" in summary and "100/150（2026-10-16）" in summary
+    assert "120/150" not in summary
 
 
 def test_set_target_and_goal(sandbox) -> None:

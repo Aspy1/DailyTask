@@ -1,3 +1,4 @@
+# ruff: noqa: SIM300
 """AI 动作**权限分级**的回归（H1/H2/P0，2026-11-02）。
 
 判据来自论文映射（`docs/ai-harness-audit/findings.csv` H1/H2）：
@@ -44,44 +45,105 @@ def test_high_risk_actions_need_human_approval(action: str) -> None:
     decision = ai_policy.decide(_cmd(action))
     assert decision.level == ai_policy.HIGH_WRITE, action
     assert decision.requires_approval and decision.allowed
+    assert decision.writes, action
+    assert decision.operation == action.split(maxsplit=1)[0], action
 
 
-@pytest.mark.parametrize("command", [
-    'python scripts/actions.py restore --name "inventory.json" --yes',
-    "python scripts/actions.py definitely_not_a_command --x 1",
-    'python scripts/actions.py rm -rf data',
+@pytest.mark.parametrize("command, operation, reason", [
+    (
+        'python scripts/actions.py restore --name "inventory.json" --yes',
+        "restore",
+        "restore 不由 AI 执行（仅限用户手动）",
+    ),
+    (
+        "python scripts/actions.py definitely_not_a_command --x 1",
+        "definitely_not_a_command",
+        "未知操作 definitely_not_a_command（默认拒绝）",
+    ),
+    (
+        "python scripts/actions.py rm -rf data",
+        "rm",
+        "未知操作 rm（默认拒绝）",
+    ),
 ])
-def test_restore_and_unknown_are_blocked(command: str) -> None:
-    """⭐ `restore` 与**未知操作**都不许 AI 执行（未知 = 默认拒绝）。"""
+def test_restore_and_unknown_are_blocked(command: str, operation: str, reason: str) -> None:
+    """合法入口须因恢复禁用或未知操作被拒绝，不能因格式异常而误通过。"""
     decision = ai_policy.decide(command)
-    assert decision.level == ai_policy.BLOCKED
-    assert not decision.allowed and not decision.requires_approval
+    assert decision.level == ai_policy.BLOCKED, command
+    assert not decision.allowed and not decision.requires_approval, command
+    assert not decision.writes, command
+    assert decision.operation == operation, command
+    assert decision.reason == reason, command
 
 
 def test_restore_is_not_ai_callable() -> None:
     assert ai_policy.is_ai_callable("restore") is False
     assert ai_policy.is_ai_callable("add_item") is True
     assert ai_policy.is_ai_callable("no_such_action") is False
+    for action in (*sorted(ai_policy.OP_LEVEL), "no_such_action"):
+        decision = ai_policy.decide(_cmd(action))
+        assert decision.operation == action, action
+        assert ai_policy.is_ai_callable(action) is decision.allowed, action
 
 
-@pytest.mark.parametrize("command", [
-    "cd scripts && python scripts/actions.py status",
-    "sudo python scripts/actions.py status",
-    'echo "python scripts/actions.py status" > x.txt',
-    "python scripts/other.py status",
-    "./scripts/actions.py status",
-    "python scripts/actions.py status | head -3",
-    "python scripts/actions.py status; rm -rf data",
+@pytest.mark.parametrize("command, reason", [
+    (
+        "cd scripts && python scripts/actions.py status",
+        "不是 `python scripts/actions.py <动作>` 形式",
+    ),
+    (
+        "sudo python scripts/actions.py status",
+        "只接受 `python scripts/actions.py <动作>` 形式",
+    ),
+    (
+        'echo "python scripts/actions.py status" > x.txt',
+        "只接受 `python scripts/actions.py <动作>` 形式",
+    ),
+    (
+        "python scripts/other.py status",
+        "不是 `python scripts/actions.py <动作>` 形式",
+    ),
+    (
+        "./scripts/actions.py status",
+        "不是 `python scripts/actions.py <动作>` 形式",
+    ),
+    (
+        "python scripts/actions.py status | head -3",
+        "命令里不允许 shell 语法（| ; & < > `）",
+    ),
+    (
+        "python scripts/actions.py status; rm -rf data",
+        "不是 `python scripts/actions.py <动作>` 形式",
+    ),
 ])
-def test_non_standard_command_shapes_are_blocked(command: str) -> None:
-    """⭐ 只认 `python scripts/actions.py <动作>`；别的形态不是本项目的写入入口。"""
-    assert ai_policy.classify(command) == ai_policy.BLOCKED
+def test_non_standard_command_shapes_are_blocked(command: str, reason: str) -> None:
+    """格式非法须保留入口拒绝原因，不能误归为未知操作。"""
+    decision = ai_policy.decide(command)
+    assert decision.level == ai_policy.BLOCKED, command
+    assert not decision.allowed and not decision.requires_approval, command
+    assert not decision.writes, command
+    assert decision.operation == "", command
+    assert decision.reason == reason, command
+    assert ai_policy.classify(command) == ai_policy.BLOCKED, command
 
 
 def test_quoted_gt_is_not_shell_syntax() -> None:
-    """引号里的 `>` 是**数据**（`--note "5 > 3"`），不能因此判成 shell 语法。"""
-    decision = ai_policy.decide('python scripts/actions.py add_expense --amount 5 --note "5 > 3"')
+    """引号里的 `>` 是**数据**（`--note "5 > 3"`），须允许写入并保留完整备注。"""
+    from src.services.ai_instructions import InstructionParser
+
+    command = 'python scripts/actions.py add_expense --amount 5 --note "5 > 3"'
+    decision = ai_policy.decide(command)
     assert decision.level == ai_policy.LOW_WRITE
+    assert decision.allowed and decision.writes
+    assert not decision.requires_approval
+
+    parsed = InstructionParser.parse_result(f"```sh\n{command}\n```")
+    assert parsed.commands == [command]
+    assert not parsed.dropped_invalid and not parsed.truncated
+
+    args = actions._build_action_namespace(actions._split_command_parts(parsed.commands[0]))
+    assert args.action == "add_expense"
+    assert args.note == "5 > 3"
 
 
 def test_every_handler_is_classified() -> None:
@@ -126,9 +188,9 @@ def test_policy_table_has_all_levels() -> None:
     grouped = [action for group in table.values() for action in group]
     assert len(grouped) == len(set(grouped))
     assert set(grouped) == set(actions.HANDLERS) == set(ai_policy.OP_LEVEL)
-    assert {
+    assert ai_policy.OP_LEVEL == {
         action: level for level, operations in expected.items() for action in operations
-    } == ai_policy.OP_LEVEL
+    }
 
 
 def test_audit_and_undo_are_not_ai_commands() -> None:

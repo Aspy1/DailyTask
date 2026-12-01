@@ -4,6 +4,8 @@
 （删掉 `c_002` 后再新增，len 仍为 2 → 又生成 `c_002`）。
 """
 
+import pytest
+
 from src.models.base import next_id
 from src.models.course import CourseModel
 from src.models.expense import ExpenseModel
@@ -19,8 +21,42 @@ def test_next_id_uses_max_suffix_not_length() -> None:
     assert next_id("c", ["c_001", "c_005"]) == "c_006"
 
 
-def test_next_id_width_is_configurable() -> None:
-    assert next_id("rem", ["rem_0009"], width=4) == "rem_0010"
+@pytest.mark.parametrize(
+    ("existing_ids", "width", "expected"),
+    [
+        ([], 1, "rem_1"),
+        ([], 4, "rem_0001"),
+        (["rem_0009"], 4, "rem_0010"),
+        (["rem_0099"], 2, "rem_100"),
+        (["rem_9999"], 4, "rem_10000"),
+        (["rem_12345"], 4, "rem_12346"),
+    ],
+)
+def test_next_id_width_is_configurable(
+    existing_ids: list[str], width: int, expected: str,
+) -> None:
+    assert next_id("rem", existing_ids, width=width) == expected
+
+
+@pytest.mark.parametrize(
+    ("existing_ids", "expected"),
+    [([], "rem_1"), (["rem_0009"], "rem_10")],
+)
+def test_next_id_zero_width_disables_padding(
+    existing_ids: list[str], expected: str,
+) -> None:
+    """现有格式化契约：width=0 不补零，也不截断序号。"""
+    assert next_id("rem", existing_ids, width=0) == expected
+
+
+@pytest.mark.parametrize("width", [-1, -4])
+@pytest.mark.parametrize("existing_ids", [[], ["rem_0009"]])
+def test_next_id_negative_width_raises_value_error(
+    existing_ids: list[str], width: int,
+) -> None:
+    """负宽度沿用整数格式化的 ValueError 契约。"""
+    with pytest.raises(ValueError):
+        next_id("rem", existing_ids, width=width)
 
 
 def test_next_id_ignores_non_numeric_and_empty_suffixes() -> None:

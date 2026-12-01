@@ -119,10 +119,14 @@ def test_manual_status_survives_later_updates(tmp_path) -> None:
     assert m.items[0]["status"] == "需购"
     assert status_is_manual(m.items[0])
 
-    m.update_item(iid, {"quantity": 9})              # 数量变了，但状态是手动定的
+    assert m.update_item(iid, {"quantity": 9}) is True  # 数量变了，但状态是手动定的
+    assert m.items[0]["quantity"] == 9, "数量未更新"
     assert m.items[0]["status"] == "需购", "手动状态被自动推导覆盖了"
     m.save()
-    assert InventoryModel(path).items[0]["status"] == "需购", "读盘后又丢了"
+    reloaded = InventoryModel(path).items[0]
+    assert reloaded["quantity"] == 9, "读盘后数量更新丢失"
+    assert reloaded["status"] == "需购", "读盘后又丢了"
+    assert status_is_manual(reloaded), "读盘后手动状态标志丢失"
 
 
 def test_manual_status_beats_the_date_rule(tmp_path) -> None:
@@ -135,9 +139,26 @@ def test_manual_status_beats_the_date_rule(tmp_path) -> None:
 
 
 def test_status_without_a_manual_value_still_auto_derives(tmp_path) -> None:
-    """没手动给过状态的，照旧自动推导（别把自动规则堵死）。"""
+    """未手动设状态时自动推导；清除手动锁定后也要恢复推导。"""
     m = InventoryModel(tmp_path / "inventory.json")
-    iid = m.add_item({"name": "纸巾", "quantity": 0, "min_quantity": 1})
+    iid = m.add_item({"name": "纸巾", "quantity": 0, "min_quantity": 2})
     assert m.items[0]["status"] == "需购"
-    m.update_item(iid, {"quantity": 9})
+    assert not status_is_manual(m.items[0]), "创建时未给状态，不应被标成手动"
+    # 单位级阈值是“低于才不足”：恰好达到 min_quantity 时应为充足。
+    for quantity, expected in ((1, "不足"), (2, "充足"), (9, "充足"), (0, "需购")):
+        assert m.update_item(iid, {"quantity": quantity}) is True
+        assert m.items[0]["quantity"] == quantity
+        assert m.items[0]["status"] == expected
+        assert not status_is_manual(m.items[0]), "自动更新不应设置手动标志"
+
+    assert m.update_item(iid, {"status": "充足"}) is True
     assert m.items[0]["status"] == "充足"
+    assert status_is_manual(m.items[0])
+    # 余量仍为 0；仅解除锁定就应立即从手动“充足”恢复为自动“需购”。
+    assert m.update_item(iid, {"status_locked": False}) is True
+    assert not status_is_manual(m.items[0])
+    assert m.items[0]["status"] == "需购", "清除手动锁定后未恢复自动推导"
+    assert m.update_item(iid, {"quantity": 2}) is True
+    assert m.items[0]["quantity"] == 2
+    assert m.items[0]["status"] == "充足"
+    assert not status_is_manual(m.items[0]), "解除锁定后的数量更新不应重新锁定"
