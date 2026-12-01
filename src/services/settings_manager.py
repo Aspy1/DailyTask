@@ -10,12 +10,16 @@
 """
 
 import configparser
+import contextlib
 import logging
 import os
 import shutil
 import threading
 from datetime import datetime
 from pathlib import Path
+
+from src.atomic_io import atomic_text_writer
+from src.models.base import file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -112,14 +116,25 @@ class SettingsManager:
         return configparser.ConfigParser(interpolation=None)
 
     def _read_disk_into(self, target: configparser.ConfigParser) -> bool:
-        """把磁盘内容读进 `target`；读不出来返回 False（保留现场，不覆盖）。"""
+        """把磁盘内容读进 `target`；读不出来返回 False（保留现场，不覆盖）。
+
+        先解析到独立 parser，成功后才合并 —— 半截 INI 不会把部分键发布进内存。
+        日志只记异常类型/行号，不记异常文本（可能含密钥原行）。
+        """
+        fresh = self._new_parser()
         try:
             with open(self.file_path, encoding="utf-8") as f:
-                target.read_file(f)
-            return True
+                fresh.read_file(f)
         except (OSError, configparser.Error, UnicodeDecodeError) as e:
-            logger.error("settings.ini 无法解析：%s", e)
+            logger.error("settings.ini 无法解析（%s，行 %s），本次读取已丢弃",
+                         type(e).__name__, getattr(e, "lineno", "?"))
             return False
+        for section in fresh.sections():
+            if not target.has_section(section):
+                target.add_section(section)
+            for key, value in fresh.items(section, raw=True):
+                target.set(section, key, value)
+        return True
 
     def _apply_defaults(self) -> None:
         for section, items in DEFAULT_SETTINGS.items():
@@ -130,10 +145,12 @@ class SettingsManager:
                     self._config.set(section, key, value)
 
     def load(self) -> None:
-        """重新从磁盘加载（丢弃内存里的未保存改动）。"""
+        """重新从磁盘加载（丢弃内存里的未保存改动）。读不出来时保留当前内存配置。"""
         with self._lock:
             fresh = self._new_parser()
-            self._read_disk_into(fresh)
+            if not self._read_disk_into(fresh) and self.file_path.exists():
+                logger.error("settings.ini 读取失败，保留当前内存配置")
+                return
             self._config = fresh
             self._apply_defaults()
             self._dirty.clear()
@@ -144,53 +161,72 @@ class SettingsManager:
             if not self._dirty:
                 return False
 
-            disk = self._new_parser()
-            disk_ok = (not self.file_path.exists()) or self._read_disk_into(disk)
-            if not disk_ok:
-                # 磁盘那份坏了：先留档再重写，绝不静默覆盖现场（Q-I2 / ERRORS #041 同类）
-                self._quarantine_corrupt()
+            # 跨进程锁覆盖"重读 → 合并 → 替换"整段：两个进程各读旧版再写回会互相覆盖。
+            with file_lock(self.file_path):
                 disk = self._new_parser()
+                disk_ok = (not self.file_path.exists()) or self._read_disk_into(disk)
+                if not disk_ok:
+                    # 磁盘那份坏了：先留档再重写，绝不静默覆盖现场（Q-I2 / ERRORS #041 同类）
+                    if self.file_path.exists() and self._quarantine_corrupt() is None:
+                        logger.error("settings.ini 留档失败，拒绝覆盖（脏键保留，可重试）")
+                        return False
+                    disk = self._new_parser()
 
-            changed = False
-            for section, key in sorted(self._dirty):
-                if not self._config.has_section(section):
-                    continue
-                value = self._config.get(section, key, fallback="", raw=True)
-                if disk.has_option(section, key) and disk.get(section, key) == value:
-                    continue
-                if not disk.has_section(section):
-                    disk.add_section(section)
-                disk.set(section, key, value)
-                changed = True
+                changed = False
+                for section, key in sorted(self._dirty):
+                    if not self._config.has_section(section):
+                        continue
+                    value = self._config.get(section, key, fallback="", raw=True)
+                    if disk.has_option(section, key) and disk.get(section, key) == value:
+                        continue
+                    if not disk.has_section(section):
+                        disk.add_section(section)
+                    disk.set(section, key, value)
+                    changed = True
 
-            if changed:
-                self._atomic_write(disk)
-                self._config = disk
-            self._dirty.clear()
-            return changed
+                if changed:
+                    self._atomic_write(disk)
+                    self._config = disk
+                self._dirty.clear()
+                return changed
 
     def _atomic_write(self, config: configparser.ConfigParser) -> None:
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.file_path.with_name(self.file_path.name + ".tmp")
-        try:
-            with open(tmp, "w", encoding="utf-8", newline="") as f:
-                config.write(f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.file_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        # 每次独立临时文件：并发进程不会互相截断/删除对方的 .tmp。
+        with atomic_text_writer(self.file_path) as f:
+            config.write(f)
 
-    def _quarantine_corrupt(self) -> None:
-        """把坏掉的 settings.ini 改名留档（保留密钥现场，便于人工恢复）。"""
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        keep = self.file_path.with_name(
-            f"{self.file_path.stem}.corrupt-{stamp}{self.file_path.suffix}")
-        try:
-            shutil.copy2(self.file_path, keep)
+    def _quarantine_corrupt(self) -> Path | None:
+        """把坏掉的 settings.ini 留档（保留密钥现场），返回留档路径；失败返回 None。"""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        for attempt in range(100):
+            suffix = f"-{attempt}" if attempt else ""
+            keep = self.file_path.with_name(
+                f"{self.file_path.stem}.corrupt-{stamp}{suffix}{self.file_path.suffix}")
+            try:
+                # 排他创建：同秒同微秒也不会覆盖上一份留档。
+                fd = os.open(keep, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                logger.error("settings.ini 损坏且留档失败（无法创建 %s）", keep,
+                             exc_info=True)
+                return None
+            try:
+                with os.fdopen(fd, "wb") as dst, open(self.file_path, "rb") as src:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                with contextlib.suppress(OSError):
+                    shutil.copystat(self.file_path, keep)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    keep.unlink()
+                logger.error("settings.ini 损坏且留档失败（复制中断）", exc_info=True)
+                return None
             logger.error("settings.ini 损坏，已留档到 %s（将重建一份）", keep)
-        except OSError:
-            logger.error("settings.ini 损坏且留档失败：%s", self.file_path, exc_info=True)
+            return keep
+        logger.error("settings.ini 损坏且留档名耗尽，拒绝覆盖")
+        return None
 
     # ── getters / setters ───────────────────────────────────
 

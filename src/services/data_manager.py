@@ -12,13 +12,13 @@
 
 import json
 import logging
-import os
 from datetime import date, datetime
 from pathlib import Path
 from typing import ClassVar
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from src.atomic_io import atomic_text_writer
 from src.models import semester_paths
 from src.models.base import DataCorrupted, Unreadable
 from src.models.course import CourseModel
@@ -43,13 +43,18 @@ logger = logging.getLogger(__name__)
 
 
 def _write_conflict_copy(doc: dict, name: str, folder: Path) -> Path:
-    """把我方版本写成冲突副本（原子写：`.tmp` → `os.replace`，**不碰原文件**）。"""
+    """把我方版本写成冲突副本（原子写，**不碰原文件**）。"""
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{name}.{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
-    tmp = path.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    for attempt in range(1000):
+        suffix = f"-{attempt}" if attempt else ""
+        path = folder / f"{name}.{stamp}{suffix}.json"
+        if not path.exists():
+            break
+    else:
+        raise OSError(f"冲突副本名耗尽：{folder}")
+    with atomic_text_writer(path) as f:
         json.dump(doc, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
     return path
 
 

@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from src import atomic_io
 from src.services import settings_manager as settings_module
 from src.services.settings_manager import DEFAULT_SETTINGS, SettingsManager
 
@@ -29,12 +30,22 @@ def _read(path: Path) -> configparser.ConfigParser:
 
 def _spy_writes(settings: SettingsManager, monkeypatch) -> tuple[Mock, Mock]:
     atomic_write = Mock(wraps=settings._atomic_write)
-    replace = Mock(wraps=settings_module.os.replace)
+    replace = Mock(wraps=atomic_io.os.replace)
     monkeypatch.setattr(settings, "_atomic_write", atomic_write)
-    monkeypatch.setattr(settings_module, "os", SimpleNamespace(
-        fsync=settings_module.os.fsync, replace=replace,
+    monkeypatch.setattr(atomic_io, "os", SimpleNamespace(
+        fsync=atomic_io.os.fsync, replace=replace, fdopen=atomic_io.os.fdopen,
     ))
     return atomic_write, replace
+
+
+def _assert_atomic_replace(replace: Mock, path: Path) -> None:
+    """替换只调用一次，且临时文件是同目录下的独立隐藏文件。"""
+    replace.assert_called_once()
+    tmp, target = replace.call_args.args
+    assert target == path
+    assert tmp.parent == path.parent
+    assert tmp.name.startswith(f".{path.name}.")
+    assert tmp.name.endswith(".tmp")
 
 
 def test_first_run_writes_defaults(sandbox) -> None:
@@ -62,12 +73,12 @@ def test_first_run_propagates_replace_failure(sandbox, monkeypatch) -> None:
     path = sandbox / "settings.ini"
     replace = Mock(side_effect=OSError("replace blocked"))
     with monkeypatch.context() as patch:
-        patch.setattr(settings_module, "os", SimpleNamespace(
-            fsync=settings_module.os.fsync, replace=replace,
+        patch.setattr(atomic_io, "os", SimpleNamespace(
+            fsync=atomic_io.os.fsync, replace=replace, fdopen=atomic_io.os.fdopen,
         ))
         with pytest.raises(OSError, match="replace blocked"):
             SettingsManager(path)
-    replace.assert_called_once_with(path.with_name(path.name + ".tmp"), path)
+    _assert_atomic_replace(replace, path)
     assert not path.exists()
     assert not list(sandbox.glob("*.tmp"))
     assert SettingsManager(path).get("AI", "model") == "deepseek-chat"
@@ -209,12 +220,12 @@ def test_replace_failure_preserves_file_and_can_retry(sandbox, monkeypatch) -> N
     settings.set("AI", "model", "retry-model")
     replace = Mock(side_effect=OSError("replace blocked"))
     with monkeypatch.context() as patch:
-        patch.setattr(settings_module, "os", SimpleNamespace(
-            fsync=settings_module.os.fsync, replace=replace,
+        patch.setattr(atomic_io, "os", SimpleNamespace(
+            fsync=atomic_io.os.fsync, replace=replace, fdopen=atomic_io.os.fdopen,
         ))
         with pytest.raises(OSError, match="replace blocked"):
             settings.save()
-        replace.assert_called_once_with(path.with_name(path.name + ".tmp"), path)
+        _assert_atomic_replace(replace, path)
         assert path.read_bytes() == original
         assert _read(path).get("AI", "model") == "deepseek-chat"
         assert SettingsManager(path).get("AI", "model") == "deepseek-chat"
@@ -279,3 +290,69 @@ def test_load_discards_unsaved_changes(tmp_path, monkeypatch) -> None:
     assert reopened.save() is False
     atomic_write.assert_called_once()
     replace.assert_called_once()
+
+
+def test_partial_parse_is_not_published(sandbox, caplog) -> None:
+    """坏 INI 中途失败：已解析出的半份配置不能进内存，日志不能带密钥原行。"""
+    path = sandbox / "settings.ini"
+    path.write_text("[General]\ntheme = dark\n[AI\napi_key = sk-secret\n",
+                    encoding="utf-8")
+
+    settings = SettingsManager(path)
+
+    assert settings.get("General", "theme") == "light", "半份配置被采纳了"
+    assert "sk-secret" not in caplog.text
+
+
+def test_quarantine_failure_refuses_overwrite(sandbox, monkeypatch) -> None:
+    """留档失败时不许覆盖坏配置；脏键保留，等下一次重试。"""
+    path = sandbox / "settings.ini"
+    path.write_text("[AI\nbad", encoding="utf-8")
+    settings = SettingsManager(path)
+    settings.set("AI", "model", "new-model")
+
+    def boom(*_args: object) -> None:
+        raise OSError("copy blocked")
+
+    monkeypatch.setattr(settings_module.shutil, "copyfileobj", boom)
+
+    assert settings.save() is False
+    assert path.read_text(encoding="utf-8") == "[AI\nbad"
+    assert settings.get("AI", "model") == "new-model"
+    assert not list(sandbox.glob("settings.corrupt-*.ini"))
+
+
+def test_quarantine_keeps_each_corrupt_copy(sandbox, monkeypatch) -> None:
+    """同一秒的两次损坏各留一份，后一份不覆盖前一份。"""
+    from datetime import datetime as real_datetime
+
+    class _FixedDateTime:
+        @classmethod
+        def now(cls):
+            return real_datetime(2026, 12, 1, 12, 0, 0)
+
+    monkeypatch.setattr(settings_module, "datetime", _FixedDateTime)
+    path = sandbox / "settings.ini"
+    path.write_text("bad-1", encoding="utf-8")
+    settings = SettingsManager(path)
+
+    first = settings._quarantine_corrupt()
+    path.write_text("bad-2", encoding="utf-8")
+    second = settings._quarantine_corrupt()
+
+    assert first is not None and second is not None and first != second
+    assert first.read_text(encoding="utf-8") == "bad-1"
+    assert second.read_text(encoding="utf-8") == "bad-2"
+
+
+def test_load_keeps_memory_when_disk_unreadable(sandbox) -> None:
+    """磁盘读不出来时 load() 不能把内存配置换成默认值。"""
+    path = sandbox / "settings.ini"
+    settings = SettingsManager(path)
+    settings.set("AI", "model", "keep-me")
+    assert settings.save() is True
+
+    path.write_text("[AI\nbad", encoding="utf-8")
+    settings.load()
+
+    assert settings.get("AI", "model") == "keep-me"

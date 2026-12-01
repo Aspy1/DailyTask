@@ -28,6 +28,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from src.atomic_io import atomic_text_writer
 from src.models.semester import DEFAULT_SEMESTER_ID, default_semester
 
 # 当前学期 id 的进程内缓存：`resolve()` 每次 `load("tasks.json")` 都要读注册表，
@@ -45,18 +46,13 @@ def _signature(path: Path) -> int:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """原子写文本（`.tmp` → `os.replace`）。
+    """原子写文本（独立临时文件 → `os.replace`）。
 
-    注册表/学期文件也会被 CLI 与应用同时访问；非原子写会让对方读到半份 JSON，
-    `read_registry()` 便会把它当损坏留档 → 看起来像"学期丢了"。
+    注册表/学期文件也会被 CLI 与应用同时访问；共用固定 `.tmp` 会互相截断/删除，
+    非原子写则会让对方读到半份 JSON，`read_registry()` 便会把它当损坏留档。
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8", newline="")
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    with atomic_text_writer(path) as f:
+        f.write(text)
 
 logger = logging.getLogger(__name__)
 
@@ -65,50 +61,88 @@ SEMESTER_DIR = "semesters"
 PER_SEMESTER_NAMES = ("courses.json", "tasks.json", "exams.json")
 
 
+class RegistryUnreadable(RuntimeError):
+    """注册表存在但读不出来（权限/IO 错误），**不得**按空注册表重建。"""
+
+
+def _plain_component(value: str, what: str) -> str:
+    """只接受单个文件名/目录名；拒绝绝对路径、点段、分隔符和盘符。"""
+    text = str(value)
+    if (not text or text in (".", "..") or "\x00" in text
+            or Path(text).is_absolute() or Path(text).name != text
+            or "/" in text or "\\" in text or ":" in text):
+        raise ValueError(f"非法{what}：{text!r}")
+    return text
+
+
 def registry_path(data_dir: Path) -> Path:
     return data_dir / REGISTRY_NAME
 
 
 def semester_dir(data_dir: Path, semester_id: str) -> Path:
-    return data_dir / SEMESTER_DIR / (semester_id or DEFAULT_SEMESTER_ID)
+    sid = _plain_component(semester_id or DEFAULT_SEMESTER_ID, "学期 id")
+    return data_dir / SEMESTER_DIR / sid
 
 
 def is_per_semester(name: str) -> bool:
     return Path(name).name in PER_SEMESTER_NAMES
 
 
-def read_registry(data_dir: Path) -> dict:
-    """读注册表：缺文件 → 空 dict；**坏 JSON → 留档后按空处理**（不静默覆盖，审查 #5）。"""
+def read_registry(data_dir: Path, *, strict: bool = False) -> dict:
+    """读注册表：缺文件 → 空 dict；**坏 JSON → 留档后按空处理**（不静默覆盖，审查 #5）。
+
+    `strict=True` 时，读不出来（OSError）或留档失败会抛 `RegistryUnreadable`，
+    避免 `ensure_current()` 把"读不到"误当"可重建空状态"覆盖原件。
+    """
     path = registry_path(data_dir)
     if not path.exists():
         return {}
     for attempt in range(2):
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except OSError:
+        except OSError as e:
+            if strict:
+                raise RegistryUnreadable(f"注册表无法读取：{path}") from e
+            logger.error("注册表无法读取：%s", path, exc_info=True)
             return {}
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
             if attempt == 0:
                 # 可能是另一个进程刚写完（旧版本非原子写）→ 50ms 后重试一次，
                 # 避免把"正在写"误判成"已损坏"而留档重建。
                 time.sleep(0.05)
                 continue
             keep = _quarantine(path)
+            if keep is None:
+                if strict:
+                    raise RegistryUnreadable(f"注册表损坏且留档失败：{path}") from e
+                logger.error("学期注册表无法解析且留档失败，按空注册表继续：%s", path)
+                return {}
             logger.error("学期注册表无法解析，现场已留档到 %s（将重建一份）", keep)
             return {}
     return {}
 
 
-def _quarantine(path: Path) -> Path:
-    """把坏文件改名留档，返回留档路径 —— **保留现场**，绝不直接覆盖（审查 #5）。"""
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    keep = path.with_name(f"{path.stem}.corrupt-{stamp}{path.suffix}")
-    try:
-        os.replace(path, keep)
-    except OSError:
-        keep = path                         # 没搬成 → 返回原路径
-        logger.error("留档失败：%s", path, exc_info=True)
-    return keep
+def _quarantine(path: Path) -> Path | None:
+    """把坏文件改名留档，返回留档路径；失败返回 None。
+
+    名称带微秒并排他改名 —— 同一秒的两次损坏不会互相覆盖现场。
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    for attempt in range(100):
+        suffix = f"-{attempt}" if attempt else ""
+        keep = path.with_name(f"{path.stem}.corrupt-{stamp}{suffix}{path.suffix}")
+        if keep.exists():
+            continue
+        try:
+            os.rename(path, keep)          # Windows 上目标存在会抛 FileExistsError
+        except FileExistsError:
+            continue
+        except OSError:
+            logger.error("留档失败：%s", path, exc_info=True)
+            return None
+        return keep
+    logger.error("留档名耗尽：%s", path)
+    return None
 
 
 def read_current_id(data_dir: Path) -> str:
@@ -148,7 +182,7 @@ def ensure_current(data_dir: Path) -> str:
     from src.models.base import file_lock
 
     with file_lock(path):
-        registry = read_registry(data_dir)
+        registry = read_registry(data_dir, strict=True)
         current = _valid_current(registry)
         if not current:
             registry, current = _with_default_semester(registry)
@@ -163,9 +197,10 @@ def ensure_current(data_dir: Path) -> str:
 
 def resolve(data_dir: Path, name: str) -> Path:
     """把文件名解析成实际路径：按学期的进 `<data>/semesters/<当前学期>/`，其余在根下。"""
-    if not is_per_semester(name):
-        return data_dir / name
-    return semester_dir(data_dir, ensure_current(data_dir)) / Path(name).name
+    clean = _plain_component(name, "数据文件名")
+    if not is_per_semester(clean):
+        return data_dir / clean
+    return semester_dir(data_dir, ensure_current(data_dir)) / clean
 
 
 def _read_legacy(data_dir: Path) -> tuple[dict, list[dict], str] | None:
@@ -219,17 +254,23 @@ def migrate_legacy(data_dir: Path) -> bool:
     """
     if registry_path(data_dir).exists():
         return False
-    parsed = _read_legacy(data_dir)
-    if parsed is None:
-        return False                      # 全新目录：交给 ensure_current()
-    old, semesters, current = parsed
+    from src.models.base import file_lock
 
-    target = _write_new_layout(data_dir, old, semesters, current)
-    if not (target / "courses.json").exists():
-        logger.error("迁移校验失败，保留旧文件")
-        return False
-    (data_dir / "courses.json").unlink()
-    for name in ("tasks.json", "exams.json"):
-        (data_dir / name).unlink(missing_ok=True)
-    logger.info("数据已迁移到按学期布局：%s → %s", data_dir, target)
-    return True
+    # 与 ensure_current 共用同一把跨进程锁：检查、写入、删旧文件必须是一段。
+    with file_lock(registry_path(data_dir)):
+        if registry_path(data_dir).exists():
+            return False
+        parsed = _read_legacy(data_dir)
+        if parsed is None:
+            return False                  # 全新目录：交给 ensure_current()
+        old, semesters, current = parsed
+
+        target = _write_new_layout(data_dir, old, semesters, current)
+        if not (target / "courses.json").exists():
+            logger.error("迁移校验失败，保留旧文件")
+            return False
+        (data_dir / "courses.json").unlink()
+        for name in ("tasks.json", "exams.json"):
+            (data_dir / name).unlink(missing_ok=True)
+        logger.info("数据已迁移到按学期布局：%s → %s", data_dir, target)
+        return True
