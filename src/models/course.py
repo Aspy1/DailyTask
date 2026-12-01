@@ -152,6 +152,8 @@ class CourseModel(BaseJsonModel):
         course["day_of_week"] = _iso_weekday(course.get("day_of_week", 1))
         courses = self._data.setdefault("courses", [])
         course["id"] = course.get("id") or next_id("c", (c.get("id", "") for c in courses))
+        if any(c.get("id") == course["id"] for c in courses):
+            raise ValueError(f"课程 id 已存在：{course['id']}")
         course.setdefault("weeks", {"start": 1, "end": 20})
         course.setdefault("week_parity", "all")
 

@@ -12,6 +12,7 @@
 import configparser
 import contextlib
 import logging
+import math
 import os
 import shutil
 import threading
@@ -137,12 +138,16 @@ class SettingsManager:
         return True
 
     def _apply_defaults(self) -> None:
+        self._seed_defaults(self._config)
+
+    @staticmethod
+    def _seed_defaults(parser: configparser.ConfigParser) -> None:
         for section, items in DEFAULT_SETTINGS.items():
-            if not self._config.has_section(section):
-                self._config.add_section(section)
+            if not parser.has_section(section):
+                parser.add_section(section)
             for key, value in items.items():
-                if not self._config.has_option(section, key):
-                    self._config.set(section, key, value)
+                if not parser.has_option(section, key):
+                    parser.set(section, key, value)
 
     def load(self) -> None:
         """重新从磁盘加载（丢弃内存里的未保存改动）。读不出来时保留当前内存配置。"""
@@ -170,6 +175,9 @@ class SettingsManager:
                 if changed:
                     self._atomic_write(disk)
                     self._config = disk
+                else:
+                    # 没有脏键差异时也吸收磁盘上的外部更新，避免内存一直停在旧值。
+                    self._config = disk
                 self._dirty.clear()
                 return changed
 
@@ -183,7 +191,9 @@ class SettingsManager:
         if self._quarantine_corrupt() is None:
             logger.error("settings.ini 留档失败，拒绝覆盖（脏键保留，可重试）")
             return None
-        return self._new_parser()
+        rebuilt = self._new_parser()
+        self._seed_defaults(rebuilt)
+        return rebuilt
 
     def _merge_dirty(self, disk: configparser.ConfigParser) -> bool:
         """把脏键合并进磁盘副本；磁盘已有的同值键跳过。"""
@@ -246,15 +256,28 @@ class SettingsManager:
 
     def get_bool(self, section: str, key: str, fallback: bool = False) -> bool:
         with self._lock:
-            return self._config.getboolean(section, key, fallback=fallback)
+            try:
+                return self._config.getboolean(section, key, fallback=fallback)
+            except ValueError:
+                logger.warning("settings.ini 的 %s/%s 不是布尔值，使用回退值", section, key)
+                return fallback
 
     def get_int(self, section: str, key: str, fallback: int = 0) -> int:
         with self._lock:
-            return self._config.getint(section, key, fallback=fallback)
+            try:
+                return self._config.getint(section, key, fallback=fallback)
+            except ValueError:
+                logger.warning("settings.ini 的 %s/%s 不是整数，使用回退值", section, key)
+                return fallback
 
     def get_float(self, section: str, key: str, fallback: float = 0.0) -> float:
         with self._lock:
-            return self._config.getfloat(section, key, fallback=fallback)
+            try:
+                value = self._config.getfloat(section, key, fallback=fallback)
+            except ValueError:
+                logger.warning("settings.ini 的 %s/%s 不是数字，使用回退值", section, key)
+                return fallback
+            return value if math.isfinite(value) else fallback
 
     def set(self, section: str, key: str, value: str) -> None:
         """设置一个键；值没变就不登记脏键（避免无意义写盘）。"""
