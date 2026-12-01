@@ -18,16 +18,39 @@
 - `unverified`    没有验收器 / 读不到数据 → **不许当成通过** ✗
 """
 
-import json
+import logging
 import shlex
 from datetime import date
 from pathlib import Path
+
+from src.models.coerce import as_int
+from src.services.ai_verify_finance import check_finance_set as _check_finance_set
+from src.services.ai_verify_read import (
+    item as _item,
+)
+from src.services.ai_verify_read import (
+    read_checked as _read_checked,
+)
+from src.services.ai_verify_read import (
+    read_path as _read_path,
+)
+from src.services.ai_verify_read import (
+    read_semester as _read_semester,
+)
+from src.services.ai_verify_read import (
+    read_semester_checked as _read_semester_checked,
+)
+
+logger = logging.getLogger(__name__)
 
 VERIFIED = "verified"
 NOOP = "verified_noop"
 MISMATCH = "mismatch"
 FAILED = "failed"
 UNVERIFIED = "unverified"
+
+# 这些验收器的判据是"写后的绝对值"，不依赖执行前快照。
+_BEFORE_OPTIONAL = frozenset({"finance_set"})
 
 def parse_command(command: str) -> tuple[str, dict[str, str]]:
     """Parse CLI evidence without losing quoted, empty, or option-like values."""
@@ -51,6 +74,7 @@ def _parse_options(parts: list[str]) -> dict[str, str]:
         if not token.startswith("--"):
             continue
         key, separator, value = token[2:].partition("=")
+        key = key.replace("-", "_")
         if not separator:
             if index >= len(parts) or parts[index].startswith("--"):
                 continue
@@ -63,17 +87,6 @@ def _parse_options(parts: list[str]) -> dict[str, str]:
 def _read(data_dir: Path, name: str) -> dict:
     """读一个数据文件；读不到 → 空 dict（验收读不到就报"未验收"，不猜 ✗）。"""
     return _read_path(Path(data_dir) / name)
-
-
-def _read_path(path: Path) -> dict:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
-def _item(data: dict, iid: str) -> dict:
-    return next((it for it in data.get("items", []) if it.get("id") == iid), {})
 
 
 def observe(command: str, data_dir: Path) -> dict:
@@ -100,12 +113,14 @@ def _observe_update_item(args: dict, data_dir: Path) -> dict:
 
 
 def _observe_complete_plan(args: dict, data_dir: Path) -> dict:
-    plans = (_read(data_dir, "daily_logs.json").get("plans") or {}).get(args.get("date", ""))
-    try:
-        plan = (plans or [])[int(args.get("index", "-1"))]
-    except (IndexError, ValueError):
+    data = _read_checked(Path(data_dir) / "daily_logs.json")
+    index = as_int(args.get("index", "-1"))
+    if data is None or index is None or index < 0:
         return {}
-    return {"done": bool(plan.get("done"))}
+    plans = (data.get("plans") or {}).get(args.get("date", ""))
+    if not isinstance(plans, list) or index >= len(plans) or not isinstance(plans[index], dict):
+        return {}
+    return {"done": plans[index].get("done") is True}
 
 
 def _observe_add_item(args: dict, data_dir: Path) -> dict:
@@ -174,22 +189,13 @@ def label_of(command: str, data_dir: Path) -> str:
     if not data_dir:
         return fallback
     labeler = _LABELERS.get(operation)
-    return (labeler(args, data_dir) if labeler is not None else "") or fallback
-
-
-def _read_semester(data_dir: Path, name: str) -> dict:
-    """读**按学期分**的数据文件（`tasks.json` 这类在 `semesters/<id>/` 下）。
-
-    ⚠ 不调用 `semester_paths.resolve()`：它在注册表缺失时会**创建**默认学期（写盘）——
-    验收是只读路径，不该产生副作用。这里只按现有注册表**读**。
-    """
-    from src.models import semester_paths
-
-    registry = semester_paths.read_registry(Path(data_dir))
-    sid = str(registry.get("current_semester") or "")
-    if not sid:
-        return {}
-    return _read_path(semester_paths.semester_dir(Path(data_dir), sid) / name)
+    if labeler is None:
+        return fallback
+    try:
+        return labeler(args, data_dir) or fallback
+    except Exception:
+        logger.exception("验收标签读取失败（%s）", operation)
+        return fallback
 
 
 def check(command: str, before: dict, result: str, data_dir: Path) -> tuple[str, str]:
@@ -199,14 +205,21 @@ def check(command: str, before: dict, result: str, data_dir: Path) -> tuple[str,
     验收器按**操作**查表（`_CHECKS`）；没登记的操作明说"未验收" ✗（不许当成通过）。
     """
     operation, args = parse_command(command)
-    if not str(result).startswith("OK"):
+    ok = str(result) == "OK" or str(result).startswith("OK ")
+    if not ok:
         return FAILED, f"命令没成功（{str(result)[:80]}）"
     verifier = _CHECKS.get(operation)
     if verifier is None:
         return UNVERIFIED, "未验收（这条命令没有验收器）"
-    if not data_dir or not before:
+    if not data_dir:
         return UNVERIFIED, "未验收（读不到数据，没法核对）"
-    return verifier(before, args, data_dir)
+    if not before and operation not in _BEFORE_OPTIONAL:
+        return UNVERIFIED, "未验收（读不到数据，没法核对）"
+    try:
+        return verifier(before, args, data_dir)
+    except Exception:
+        logger.exception("验收器异常（%s）", operation)
+        return UNVERIFIED, "验收器异常，未核验"
 
 
 def _check_add_item(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
@@ -292,10 +305,15 @@ def _check_complete_task(before: dict, args: dict, data_dir: Path) -> tuple[str,
 
 
 def _check_delete_item(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
-    """删物品：那条**真的没了**（而且原来是在的）。"""
+    """删物品：**读取成功**且那条真的没了（读不到只能报未验收）。"""
     iid = args.get("id", "")
-    items = _read(data_dir, "inventory.json").get("items") or []
-    gone = not any(it.get("id") == iid for it in items)
+    data = _read_checked(Path(data_dir) / "inventory.json")
+    if data is None:
+        return UNVERIFIED, "验收读不到 inventory.json，无法确认删除结果"
+    items = data.get("items")
+    if not isinstance(items, list):
+        return UNVERIFIED, "inventory.json 的 items 结构不对，无法确认删除结果"
+    gone = not any(it.get("id") == iid for it in items if isinstance(it, dict))
     if gone and before.get("exists"):
         return VERIFIED, f"{iid} 已删除"
     if not gone:
@@ -309,17 +327,31 @@ def _check_update_item(before: dict, args: dict, data_dir: Path) -> tuple[str, s
     return check_update_item(before, args, data_dir)
 
 
+def _consume_amount(args: dict) -> int | None:
+    amount = as_int(args.get("amount", "1"))
+    return amount if amount is not None and amount > 0 else None
+
+
 def _check_consume(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
     """扣减：余量必须**正好**少掉 `--amount`（默认 1）。
 
     ⚠ 特别注意"命令说 OK 但余量没变" —— 那是**不一致**，不是"无变化也算成功" ✗。
     """
-    amount = int(args.get("amount", "1") or 1)
-    item = _item(_read(data_dir, "inventory.json"), args.get("id", ""))
+    amount = _consume_amount(args)
+    if amount is None:
+        return UNVERIFIED, f"扣减量不是有效正整数（{args.get('amount')!r}），未验收"
+    data = _read_checked(Path(data_dir) / "inventory.json")
+    if data is None:
+        return UNVERIFIED, "验收读不到 inventory.json，无法确认扣减结果"
+    item = _item(data, args.get("id", ""))
     if not item:
         return MISMATCH, f"物品 {args.get('id', '')} 不在了"
-    was, now = before.get("remaining_doses"), item.get("remaining_doses")
-    if not isinstance(was, int) or not isinstance(now, int):
+    return _consume_verdict(before.get("remaining_doses"), item.get("remaining_doses"), amount)
+
+
+def _consume_verdict(was: object, now: object, amount: int) -> tuple[str, str]:
+    if (not isinstance(was, int) or isinstance(was, bool)
+            or not isinstance(now, int) or isinstance(now, bool)):
         return UNVERIFIED, "余量字段读不到，未验收"
     if now == was - amount:
         return VERIFIED, f"余量 {was} → {now}（正好扣了 {amount}）"
@@ -345,14 +377,19 @@ def _check_location(before: dict, args: dict, data_dir: Path) -> tuple[str, str]
 
 
 def _check_complete_plan(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
-    """计划完成：那一条的 `done` 必须为真。"""
-    plans = (_read(data_dir, "daily_logs.json").get("plans") or {}).get(args.get("date", ""))
-    try:
-        plan = (plans or [])[int(args.get("index", "-1"))]
-    except (IndexError, ValueError):
+    """计划完成：那一条的 `done` 必须为真（索引/布尔都严格）。"""
+    data = _read_checked(Path(data_dir) / "daily_logs.json")
+    index = as_int(args.get("index", "-1"))
+    if data is None:
+        return UNVERIFIED, "验收读不到 daily_logs.json，无法确认计划状态"
+    plans = (data.get("plans") or {}).get(args.get("date", ""))
+    if index is None or index < 0 or not isinstance(plans, list) or index >= len(plans):
         return MISMATCH, "那条计划不在了"
-    if plan.get("done"):
-        if before.get("done"):
+    plan = plans[index]
+    if not isinstance(plan, dict):
+        return UNVERIFIED, "计划记录结构不对，未验收"
+    if plan.get("done") is True:
+        if before.get("done") is True:
             return NOOP, "那条计划本来就是完成状态"
         return VERIFIED, "计划已标记完成"
     return MISMATCH, "那条计划**没有**被标记完成"
@@ -467,7 +504,13 @@ def _check_update_course(before: dict, args: dict, data_dir: Path) -> tuple[str,
 
 def _check_delete_course(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
     cid = args.get("id", "")
-    gone = not any(c.get("id") == cid for c in _courses(data_dir))
+    data = _read_semester_checked(data_dir, "courses.json")
+    if data is None:
+        return UNVERIFIED, "验收读不到课程表，无法确认删除结果"
+    courses = data.get("courses")
+    if not isinstance(courses, list):
+        return UNVERIFIED, "课程表的 courses 结构不对，无法确认删除结果"
+    gone = not any(c.get("id") == cid for c in courses if isinstance(c, dict))
     if gone and before.get("exists"):
         return VERIFIED, f"课程 {cid} 已删除"
     if not gone:
@@ -551,8 +594,13 @@ def _observe_delete_expense(args: dict, data_dir: Path) -> dict:
 
 def _check_delete_expense(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
     rid = args.get("id", "")
-    gone = not any(r.get("id") == rid
-                   for r in _read(data_dir, "expenses.json").get("records") or [])
+    data = _read_checked(Path(data_dir) / "expenses.json")
+    if data is None:
+        return UNVERIFIED, "验收读不到 expenses.json，无法确认删除结果"
+    records = data.get("records")
+    if not isinstance(records, list):
+        return UNVERIFIED, "expenses.json 的 records 结构不对，无法确认删除结果"
+    gone = not any(r.get("id") == rid for r in records if isinstance(r, dict))
     if gone and before.get("exists"):
         return VERIFIED, f"支出 {rid} 已删除"
     if not gone:
@@ -564,23 +612,6 @@ def _observe_finance_set(args: dict, data_dir: Path) -> dict:
     return {"finance": dict(_read(data_dir, "expenses.json").get("finance") or {})}
 
 
-def _check_finance_set(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
-    after = _read(data_dir, "expenses.json").get("finance") or {}
-    failed = []
-    for field in ("balance", "monthly_income", "fixed_expenses"):
-        if field not in args:
-            continue
-        try:
-            want = float(args[field])
-        except ValueError:
-            continue
-        if abs(float(after.get(field) or 0) - want) >= 0.005:
-            failed.append(field)
-    if failed:
-        return MISMATCH, f"没写进去：{'、'.join(failed)}"
-    return VERIFIED, "财务初始值已核对"
-
-
 def _observe_add_location(args: dict, data_dir: Path) -> dict:
     return {"locations": list(_read(data_dir, "inventory.json").get("locations") or [])}
 
@@ -589,24 +620,39 @@ def _check_add_location(before: dict, args: dict, data_dir: Path) -> tuple[str, 
     from src.models.inventory import canonical_location
 
     want = canonical_location(args.get("name", ""))
-    locations = _read(data_dir, "inventory.json").get("locations") or []
+    data = _read_checked(Path(data_dir) / "inventory.json")
+    if data is None:
+        return UNVERIFIED, "验收读不到 inventory.json，无法确认位置清单"
+    raw = data.get("locations")
+    if not isinstance(raw, list):
+        return UNVERIFIED, "位置清单结构不对，未验收"
+    locations = [canonical_location(str(item)) for item in raw if isinstance(item, str)]
+    before_locations = [canonical_location(str(item))
+                        for item in (before.get("locations") or []) if isinstance(item, str)]
     if want in locations:
-        if want in (before.get("locations") or []):
+        if want in before_locations:
             return NOOP, f"位置「{want}」本来就在清单里"
         return VERIFIED, f"位置「{want}」已加入清单"
     return MISMATCH, f"位置清单里找不到「{want}」"
 
 
 def _observe_set_locations(args: dict, data_dir: Path) -> dict:
-    return {"locations": list(_read(data_dir, "inventory.json").get("locations") or [])}
+    data = _read_checked(Path(data_dir) / "inventory.json")
+    raw = data.get("locations") if data is not None else None
+    return {"locations": list(raw)} if isinstance(raw, list) else {}
 
 
 def _check_set_locations(before: dict, args: dict, data_dir: Path) -> tuple[str, str]:
     from src.models.inventory import InventoryModel
 
+    data = _read_checked(Path(data_dir) / "inventory.json")
+    if data is None:
+        return UNVERIFIED, "验收读不到 inventory.json，无法确认位置清单"
     raw = [v for v in str(args.get("values", "")).split(",")]
     want = InventoryModel.normalize_locations(raw)   # 与写入端同一套规则（复盘 595）
-    got = _read(data_dir, "inventory.json").get("locations") or []
+    got = data.get("locations")
+    if not isinstance(got, list):
+        return UNVERIFIED, "位置清单结构不对，未验收"
     if got == want:
         return VERIFIED, f"位置清单已设为 {len(got)} 项"
     return MISMATCH, f"位置清单是 {got}，期望 {want}"
