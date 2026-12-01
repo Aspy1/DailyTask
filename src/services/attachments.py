@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
@@ -106,14 +107,21 @@ def _split_ext(name: str) -> tuple[str, str]:
 
 
 def _escape_reserved(stem: str, ext: str) -> str:
-    """Windows 保留名（`CON` / `com1.txt` …）前加 `_`。"""
-    if stem.upper() in _RESERVED_NAMES or (not stem and ext.upper() in _RESERVED_NAMES):
+    """Windows 保留名（`CON` / `com1.txt` / `CON.foo.txt` …）前加 `_`。
+
+    判据是**第一个点之前**的设备名：`CON.foo.txt` 的 stem 是 `CON.foo`，
+    上游按最后一个点拆扩展名时也必须命中。
+    """
+    head = stem.split(".", 1)[0]
+    if head.upper() in _RESERVED_NAMES or (not stem and ext.upper() in _RESERVED_NAMES):
         return f"_{stem}" if stem else "_"
     return stem
 
 
 def _truncate_stem(stem: str, ext: str) -> str:
-    """超长时截断主名（保留扩展名）。"""
+    """超长时截断主名（保留扩展名）；扩展名本身超长时先截扩展名。"""
+    if ext and len(ext) + 1 >= MAX_NAME_LEN:
+        ext = ext[:MAX_NAME_LEN // 4]
     limit = MAX_NAME_LEN - (len(ext) + 1 if ext else 0)
     return stem[:max(1, limit)]
 
@@ -129,11 +137,21 @@ def sanitize_filename(name: str, fallback: str = "file") -> str:
     """
     raw = _strip_illegal(_basename_only(str(name or "")))
     if raw in ("", ".", ".."):
-        return fallback
+        return _clean_fallback(fallback)
     stem, ext = _split_ext(raw)
+    if ext and len(ext) + 1 >= MAX_NAME_LEN:
+        ext = ext[:MAX_NAME_LEN // 4]
     stem = _truncate_stem(_escape_reserved(stem, ext), ext)
+    stem = _escape_reserved(stem, ext)      # 截断后可能又变成 CON 之类
     built = f"{stem}.{ext}" if ext else stem
-    return built.rstrip(". ") or fallback
+    return built.rstrip(". ") or _clean_fallback(fallback)
+
+
+def _clean_fallback(fallback: str) -> str:
+    raw = _strip_illegal(_basename_only(str(fallback or "")))
+    if raw in ("", ".", ".."):
+        return "file"
+    return sanitize_filename(raw, fallback="file")
 
 
 def task_key(task_id: str) -> str:
@@ -166,6 +184,12 @@ def _sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 class AttachmentStore:
     """`<root>/<task_key>/<stored_name>` 的读写门面。
 
@@ -176,8 +200,9 @@ class AttachmentStore:
     def __init__(self, root: Path, max_bytes: int = MAX_FILE_BYTES,
                  max_files: int = MAX_FILES_PER_TASK) -> None:
         self.root = Path(root)
-        self.max_bytes = int(max_bytes)
-        self.max_files = int(max_files)
+        self.max_bytes = _positive_int(max_bytes, "max_bytes")
+        self.max_files = _positive_int(max_files, "max_files")
+        self._lock = threading.RLock()
 
     # ── 路径 ────────────────────────────────────────────────
 
@@ -235,10 +260,11 @@ class AttachmentStore:
             return dup
         # 数量以**磁盘上已有的文件数**为准（调用方漏传 existing 也拦得住），
         # 元数据条数只作下界（文件被手工删过时仍按索引计）
-        used = max(len(entries), self._file_count(task_id))
-        if used >= self.max_files:
-            raise AttachmentLimitReached(f"{used} >= {self.max_files}")
-        return self._store_new(task_id, src, size, digest)
+        with self._lock:
+            used = max(len(entries), self._file_count(task_id))
+            if used >= self.max_files:
+                raise AttachmentLimitReached(f"{used} >= {self.max_files}")
+            return self._store_new(task_id, src, size, digest)
 
     def _checked_source(self, source: str | Path) -> tuple[Path, int]:
         """校验源文件：必须是普通文件、可读、不超过大小上限。"""
@@ -260,8 +286,10 @@ class AttachmentStore:
             if entry.get("sha256") != digest:
                 continue
             stored = str(entry.get("stored_name") or "")
-            if stored:
-                self._copy_atomic(src, self._target(task_id, stored), replace_missing=True)
+            if not stored:
+                logger.warning("忽略缺少 stored_name 的重复附件元数据")
+                continue
+            self._copy_atomic(src, self._target(task_id, stored), replace_missing=True)
             logger.debug("附件重复（sha256 命中），复用条目：%s", stored)
             return dict(entry)
         return None
@@ -269,7 +297,8 @@ class AttachmentStore:
     def _store_new(self, task_id: str, src: Path, size: int, digest: str) -> dict:
         """真正复制一份新文件，返回它的元数据。"""
         name = sanitize_filename(src.name)
-        stored_name = f"{digest[:HASH_PREFIX_LEN]}-{name}"
+        # 先拼 hash 前缀，再按最终单段长度清洗：否则长名字会在 _target 里被截断后对不上。
+        stored_name = sanitize_filename(f"{digest[:HASH_PREFIX_LEN]}-{name}")
         self._copy_atomic(src, self._target(task_id, stored_name))
         return {
             "name": name,
@@ -341,7 +370,11 @@ class AttachmentStore:
             shutil.rmtree(folder)
         except OSError:
             logger.error("删除任务附件目录失败：%s", folder, exc_info=True)
-            return 0
+            try:
+                remaining = sum(1 for p in folder.iterdir() if p.is_file())
+            except OSError:
+                remaining = 0
+            return max(0, count - remaining)
         return count
 
     # ── 诊断 ────────────────────────────────────────────────
