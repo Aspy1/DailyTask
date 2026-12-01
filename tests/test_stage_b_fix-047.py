@@ -4,7 +4,7 @@
 
 import logging
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
