@@ -175,7 +175,7 @@ def test_auto_reload_reminder_recomputes_ddl_on_external(
 
     request.addfinalizer(_shutdown_reminder)
     monkeypatch.setattr("src.services.reminder_service.schedule_date",
-                        lambda: date(2026, 11, 29))
+                        lambda *_args: date(2026, 11, 29))
     counts: list[int] = []
     rem.ddl_alert.connect(counts.append)
 

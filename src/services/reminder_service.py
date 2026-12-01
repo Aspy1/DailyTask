@@ -78,7 +78,7 @@ def _persist_last_check(svc, force: bool = False) -> None:
     svc._last_persist = now
 
 
-def _safe_check(name: str, func, *args) -> None:
+def _safe_check(name: str, func, *args: object) -> None:
     """单个提醒分支失败不能中断本轮其它提醒（A02-0183）。"""
     try:
         func(*args)
@@ -295,6 +295,7 @@ class ReminderService(QObject):
         self._meal_sent: set[str] = set()         # 吃饭提醒已发：slot@日期（用户 2026-10-30）
 
         self._timer = QTimer(self)
+        self._timer.setInterval(60_000)
         self._timer.timeout.connect(self._check)
         self._started = False
         self._early_notified: set[str] = set()
@@ -304,7 +305,7 @@ class ReminderService(QObject):
         if self._started:
             return
         self._started = True
-        self._timer.start(60_000)
+        self._timer.start()
         self._catch_up()
         self._check_ddl()
         self._check_balances()
@@ -405,7 +406,8 @@ class ReminderService(QObject):
         if today_str != self._notified_date:
             self._notified_today.clear()
             self._meal_sent.clear()      # 新的日期前缀本来就不会命中，这里顺手防无限增长
-            self._early_notified.clear()
+            if hasattr(self, "_early_notified"):
+                self._early_notified.clear()
             # 这些集合的键都带日期，常驻应用跨天后会无限增长；每天清一次
             self._attendance_sent.clear()
             # 6 小时紧急邮件保留跨日状态：只清掉截止时间已过去很久的键。

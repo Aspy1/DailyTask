@@ -66,7 +66,7 @@ def test_remove_task_reports_partial_progress(tmp_path, monkeypatch) -> None:
 
     real_rmtree = attachments.shutil.rmtree
 
-    def partial(path, *args, **kwargs):
+    def partial(path, *args: object, **kwargs: object) -> None:
         (Path(path) / "a.txt").unlink()
         raise OSError("locked")
 

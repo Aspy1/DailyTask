@@ -1,6 +1,6 @@
 """P1：提醒服务的启动幂等、分支隔离、预告去重与 DDL 邮件键。"""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -98,7 +98,7 @@ def test_ddl_email_key_includes_due_and_keeps_legacy_ids() -> None:
 def test_aware_last_check_is_normalized(tmp_path, qapp) -> None:
     settings = _settings(tmp_path)
     settings.set("Email", "last_reminder_check",
-                 datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc).isoformat())
+                 datetime(2026, 12, 1, 8, 0, tzinfo=UTC).isoformat())
     settings.save()
 
     service = reminder_service.ReminderService(
