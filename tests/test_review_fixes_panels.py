@@ -489,8 +489,8 @@ def _settings_save_form(directory: Path):
     "_save_weather_settings", "_save_balance_settings",
 ])
 def test_settings_entry_save_failure_stops_side_effects(qapp, monkeypatch, sandbox, name: str) -> None:
-    from src import app
     from src.i18n.loader import tr
+    from src.services import autostart
     from src.ui import animations
     from src.ui.panels import settings_panel as sp
 
@@ -500,7 +500,7 @@ def test_settings_entry_save_failure_stops_side_effects(qapp, monkeypatch, sandb
     monkeypatch.setattr(sp.QMessageBox, "warning", effects.warning)
     monkeypatch.setattr(sp.QMessageBox, "information", effects.information)
     monkeypatch.setattr(animations, "set_enabled", effects.animations)
-    monkeypatch.setattr(app, "set_autostart", effects.autostart)
+    monkeypatch.setattr(autostart, "set_autostart", effects.autostart)
     monkeypatch.setattr(sp, "publish_reminder_preference", effects.preference)
 
     getattr(sp.SettingsPanel, name)(panel)

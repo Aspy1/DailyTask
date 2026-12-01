@@ -724,6 +724,6 @@ class SettingsPanel(QWidget):
             return
         animations.set_enabled(self._animations.isChecked())
         publish_reminder_preference(self._settings.file_path.parent, self._reminder.isChecked())
-        from src.app import set_autostart
+        from src.services.autostart import set_autostart
         set_autostart(self._auto_start.isChecked())
         QMessageBox.information(self, tr("panel.settings.dialog_title"), tr("panel.settings.msg_general_saved"))

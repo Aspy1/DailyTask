@@ -31,3 +31,13 @@ modules =
     src.models.routine
     src.models.study
     src.models.task
+
+# S-03 P2：UI 不得反向 import 组装入口 src.app。
+# 自启注册表读写已下沉到 src.services.autostart，UI 只依赖服务层。
+[importlinter:contract:ui-not-app]
+name = UI 不得反向依赖组装入口 app
+type = forbidden
+source_modules =
+    src.ui
+forbidden_modules =
+    src.app

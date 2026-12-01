@@ -3,19 +3,45 @@
   "reviewed_head": "593131b",
   "scope": "Current worktree src static imports; includes local and TYPE_CHECKING imports",
   "edges": [
-    ["src.app", "src.ui.main_window"],
-    ["src.services.ai_ledger", "src.services.ai_verify"],
-    ["src.services.ai_verify", "src.services.ai_verify_coverage"],
-    ["src.services.ai_verify", "src.services.ai_verify_inventory"],
-    ["src.services.ai_verify", "src.services.ai_verify_plans"],
-    ["src.services.ai_verify", "src.services.ai_verify_study"],
-    ["src.services.ai_verify_coverage", "src.services.ai_ledger"],
-    ["src.services.ai_verify_coverage", "src.services.ai_verify"],
-    ["src.services.ai_verify_inventory", "src.services.ai_verify"],
-    ["src.services.ai_verify_plans", "src.services.ai_verify"],
-    ["src.services.ai_verify_study", "src.services.ai_verify"],
-    ["src.ui.components.main_workspace", "src.ui.panels.settings_panel"],
-    ["src.ui.main_window", "src.ui.components.main_workspace"],
-    ["src.ui.panels.settings_panel", "src.app"]
+    [
+      "src.services.ai_ledger",
+      "src.services.ai_verify"
+    ],
+    [
+      "src.services.ai_verify",
+      "src.services.ai_verify_coverage"
+    ],
+    [
+      "src.services.ai_verify",
+      "src.services.ai_verify_inventory"
+    ],
+    [
+      "src.services.ai_verify",
+      "src.services.ai_verify_plans"
+    ],
+    [
+      "src.services.ai_verify",
+      "src.services.ai_verify_study"
+    ],
+    [
+      "src.services.ai_verify_coverage",
+      "src.services.ai_ledger"
+    ],
+    [
+      "src.services.ai_verify_coverage",
+      "src.services.ai_verify"
+    ],
+    [
+      "src.services.ai_verify_inventory",
+      "src.services.ai_verify"
+    ],
+    [
+      "src.services.ai_verify_plans",
+      "src.services.ai_verify"
+    ],
+    [
+      "src.services.ai_verify_study",
+      "src.services.ai_verify"
+    ]
   ]
 }

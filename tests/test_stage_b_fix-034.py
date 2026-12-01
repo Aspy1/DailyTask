@@ -202,7 +202,7 @@ def test_animation_preference_applies_only_after_successful_save(form, monkeypat
     autostart = Mock()
     monkeypatch.setattr(animations, "set_enabled", enable)
     monkeypatch.setattr(sp, "publish_reminder_preference", publish)
-    monkeypatch.setitem(sys.modules, "src.app", SimpleNamespace(set_autostart=autostart))
+    monkeypatch.setitem(sys.modules, "src.services.autostart", SimpleNamespace(set_autostart=autostart))
     sp.SettingsPanel._save_general_settings(form)
     assert events == (["save", ("animations", True)] if saved else ["save"])
     if saved:

@@ -2,7 +2,6 @@
 
 import logging
 import sys
-import winreg
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -12,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from src.i18n.loader import t as i18n
 from src.i18n.loader import tr
+from src.services.autostart import set_autostart
 from src.services.data_manager import DataManager
 from src.services.git_sync import GitSync
 from src.services.paths import get_data_dir
@@ -34,8 +34,6 @@ from src.ui.styles.theme import FONT_CN, SIZE_TITLE, init_theme
 DATA_DIR = get_data_dir()
 # 单实例通道的 key 与委派协议见 `src/services/single_instance.py`
 # （CLI 也要用同一个 key，所以别在这儿重定义 —— 见 PLAN.md P17 阶段 3）
-REGISTRY_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-APP_REGISTRY_NAME = "StudentScheduler"
 
 
 logger = logging.getLogger(__name__)
@@ -50,15 +48,6 @@ def configure_locale() -> None:
     from src.ui.styles.theme import configure_locale as _configure
 
     _configure()
-
-
-def _get_startup_command() -> str:
-    """Build the command line for auto-start (uses pythonw to avoid console)."""
-    main_py = str(Path(__file__).parent.parent / "main.py")
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    if pythonw.exists():
-        return f'"{pythonw}" "{main_py}"'
-    return f'"{sys.executable}" "{main_py}"'
 
 
 def _set_windows_app_id() -> None:
@@ -77,28 +66,6 @@ def _set_windows_app_id() -> None:
     except (AttributeError, OSError):
         logger.debug("设置 AppUserModelID 失败（只影响通知标题，不影响功能）", exc_info=True)
         return
-
-
-def set_autostart(enabled: bool) -> None:
-    """Write or remove the Windows registry Run entry for auto-start."""
-    try:
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, REGISTRY_RUN_KEY, 0,
-            winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE,
-        )
-    except OSError:
-        return
-
-    try:
-        if enabled:
-            winreg.SetValueEx(key, APP_REGISTRY_NAME, 0, winreg.REG_SZ, _get_startup_command())
-        else:
-            try:
-                winreg.DeleteValue(key, APP_REGISTRY_NAME)
-            except OSError:
-                logger.debug("set_autostart 中忽略异常", exc_info=True)
-    finally:
-        key.Close()
 
 
 _RESOURCES_DIR = Path(__file__).parent.parent / "resources"
