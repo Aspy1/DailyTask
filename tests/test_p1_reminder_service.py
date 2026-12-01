@@ -49,7 +49,7 @@ def test_check_isolates_a_failing_branch(tmp_path, qapp, monkeypatch) -> None:
 
     service._check()
 
-    later.assert_called_once()
+    assert later.call_count == 1
 
 
 def test_early_habit_notice_is_deduplicated() -> None:
