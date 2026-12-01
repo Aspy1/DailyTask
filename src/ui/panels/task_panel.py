@@ -1,4 +1,4 @@
-"""Task panel — table with filters, pagination, checkboxes, archive, notes."""
+"""Task panel — table with filters, pagination, checkboxes and notes."""
 
 import logging
 from datetime import date, timedelta
@@ -9,7 +9,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -83,32 +82,42 @@ def _blank_item() -> QTableWidgetItem:
     return QTableWidgetItem("")
 
 
+VALID_TIME_BUCKETS = frozenset({
+    "overdue", "today", "tomorrow", "this_week", "next_week", "this_month", "no_date",
+})
+
+
+def _in_week(due: date, today: date, weeks_ahead: int) -> bool:
+    start = today - timedelta(days=today.weekday()) + timedelta(days=7 * weeks_ahead)
+    return start <= due <= start + timedelta(days=6)
+
+
+_SIMPLE_BUCKETS = {
+    "overdue": lambda due, today: due < today,
+    "today": lambda due, today: due == today,
+    "tomorrow": lambda due, today: due == today + timedelta(days=1),
+}
+
+
 def _match_time_bucket(due_str: str, bucket: str | None) -> bool:
     if bucket is None:
         return True
+    if bucket not in VALID_TIME_BUCKETS:
+        return False                    # 未知键不匹配任何任务，不静默放行
     due = _parse_due(due_str)
-    today = date.today()
+    if bucket == "no_date":
+        return due is None              # 先处理 no_date：有日期就不再落到其它分支
     if due is None:
-        return bucket == "no_date"
-    if bucket == "overdue":
-        return due < today
-    if bucket == "today":
-        return due == today
-    if bucket == "tomorrow":
-        return due == today + timedelta(days=1)
+        return False
+    today = schedule_date()
+    predicate = _SIMPLE_BUCKETS.get(bucket)
+    if predicate is not None:
+        return predicate(due, today)
     if bucket == "this_week":
-        weekday = today.weekday()
-        week_start = today - timedelta(days=weekday)
-        week_end = week_start + timedelta(days=6)
-        return week_start <= due <= week_end
+        return _in_week(due, today, 0)
     if bucket == "next_week":
-        weekday = today.weekday()
-        week_start = today - timedelta(days=weekday) + timedelta(days=7)
-        week_end = week_start + timedelta(days=6)
-        return week_start <= due <= week_end
-    if bucket == "this_month":
-        return due.year == today.year and due.month == today.month
-    return True
+        return _in_week(due, today, 1)
+    return due.year == today.year and due.month == today.month
 
 
 class TaskPanel(QWidget):
@@ -277,13 +286,13 @@ class TaskPanel(QWidget):
         return tasks
 
     def _status_filtered(self) -> list[dict]:
-        """按完成状态筛选（全部 / 未完成 / 已完成）。"""
+        """按完成状态筛选（全部 / 未完成 / 已完成）；未知状态按未完成处理。"""
         tasks = self._dm.tasks.active
         if self._status_filter == "completed":
             return [t for t in tasks if t.get("status") == "completed"]
-        if self._status_filter == "pending":
-            return [t for t in tasks if t.get("status") != "completed"]
-        return tasks
+        if self._status_filter == "all":
+            return tasks
+        return [t for t in tasks if t.get("status") != "completed"]
 
     def _course_set(self) -> list[str]:
         names = set()
@@ -294,7 +303,6 @@ class TaskPanel(QWidget):
         return sorted(names)
 
     def _show_course_filter(self) -> None:
-        self._highlight_ddl = False
         menu = new_menu(self)
 
         add_action(menu, tr("panel.task.filter_all_courses"),
@@ -322,6 +330,8 @@ class TaskPanel(QWidget):
         self._highlight_ddl = True
         self._time_bucket = None
         self._selected_courses = set()
+        self._status_filter = "pending"
+        self._status_btn.setText(tr("panel.task.status_pending"))
         self._filter_btn.setText(tr("panel.task.btn_course_filter"))
         self._time_btn.setText(tr("panel.task.btn_time_filter"))
         self._page = 0
@@ -335,6 +345,7 @@ class TaskPanel(QWidget):
         self._refresh()
 
     def _apply_course_filter(self, sel: set[str]) -> None:
+        self._highlight_ddl = False
         self._selected_courses = sel
         self._page = 0
         if sel:
@@ -352,7 +363,7 @@ class TaskPanel(QWidget):
         show_below(menu, self._time_btn)
 
     def _apply_time_filter(self, bucket: str | None) -> None:
-        self._time_bucket = bucket
+        self._time_bucket = bucket if bucket in VALID_TIME_BUCKETS else None
         self._page = 0
         if bucket:
             label = next((lbl for lbl, k in TIME_BUCKETS if k == bucket), bucket)
@@ -412,15 +423,17 @@ class TaskPanel(QWidget):
 
     def _fill_due_cell(self, row: int, task: dict, colors: dict) -> None:
         """截止列：临期（3 天内）用富文本 QLabel，其余走普通 item。"""
-        due = task.get("due_date", "")
-        due_display = due[:16].replace("T", " ") if due and due != "None" else "—"
-        due_date = _parse_due(due)
-        if is_near_ddl(due_date, self._highlight_ddl):
+        raw = task.get("due_date", "")
+        text = str(raw or "")
+        due_display = text[:16].replace("T", " ") if text and text != "None" else "—"
+        due_date = _parse_due(text)
+        today = schedule_date()
+        if is_near_ddl(due_date, self._highlight_ddl, today=today):
             self._table.setItem(row, DUE_COL, _blank_item())
             self._table.setCellWidget(
                 row, DUE_COL,
                 make_ddl_cell(self._table.font(), self._table.columnWidth(DUE_COL),
-                              due_display, (due_date - schedule_date()).days, colors))
+                              due_display, (due_date - today).days, colors))
         else:
             self._table.setItem(row, DUE_COL, make_due_item(due_display))
 
@@ -492,22 +505,6 @@ class TaskPanel(QWidget):
         self._status_btn.setText(labels[self._status_filter])
         self._page = 0
         self._refresh()
-
-    def _show_archive(self) -> None:
-        archived = self._dm.tasks.archived
-        if not archived:
-            QMessageBox.information(self, tr("panel.task.dialog_archived_title"),
-                                    tr("panel.task.dialog_archived_empty"))
-            return
-        lines = []
-        for t in archived[-20:]:
-            name = t.get("title", "")
-            due = (t.get("due_date", "") or "")[:10]
-            lines.append(tr("panel.task.archive_line", name=name, due=due))
-        QMessageBox.information(
-            self, tr("panel.task.dialog_archived_recent_title"),
-            "\n".join(lines) if lines else tr("panel.task.dialog_archived_none"))
-
 
 def _align_header_item(table: QTableWidget, col: int) -> None:
     """表头**逐列**与正文对齐（标题列正文左对齐，表头也必须左对齐）。

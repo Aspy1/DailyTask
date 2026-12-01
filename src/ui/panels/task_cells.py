@@ -110,11 +110,11 @@ def detail_tooltip(task: dict) -> str:
     return tr("panel.task.detail_tooltip_notes", chars=len(notes))
 
 
-def is_near_ddl(due_date, highlight: bool) -> bool:
+def is_near_ddl(due_date, highlight: bool, today=None) -> bool:
     """高亮所有已逾期任务和未来 3 天内的截止列，日期按逻辑日计算。"""
     if not highlight or due_date is None:
         return False
-    return due_date <= schedule_date() + timedelta(days=3)
+    return due_date <= (today or schedule_date()) + timedelta(days=3)
 
 
 def make_course_item(task: dict) -> QTableWidgetItem:
