@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -112,7 +113,7 @@ def next_id(prefix: str, existing_ids: Iterable[str], width: int = 3) -> str:
     max_n = 0
     for raw in existing_ids:
         suffix = str(raw or "").rsplit("_", 1)[-1]
-        if suffix.isdigit():
+        if re.fullmatch(r"[0-9]+", suffix):
             max_n = max(max_n, int(suffix))
     return f"{prefix}_{max_n + 1:0{width}d}"
 
@@ -136,7 +137,8 @@ class BaseJsonModel:
 
     def __init__(self, file_path: Path, default_data: dict[str, Any] | None = None) -> None:
         self.file_path = file_path
-        self._default_data = default_data or {"_version": 1}
+        source = {"_version": 1} if default_data is None else default_data
+        self._default_data = copy.deepcopy(source)
         self._data = {}
         self._ensure_file()
 
@@ -356,7 +358,7 @@ class BaseJsonModel:
         try:
             with open(self.file_path, encoding="utf-8") as f:
                 return "ok", self._fingerprint(json.load(f))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return "unreadable", None
 
     def atomic_write(self) -> None:
@@ -374,7 +376,7 @@ class BaseJsonModel:
         tmp_path = self.file_path.with_suffix(".tmp")
         bak_path = self.file_path.with_suffix(".bak")
         try:
-            payload = json.dumps(self._data, ensure_ascii=False, indent=2)
+            payload = json.dumps(self._data, ensure_ascii=False, indent=2, allow_nan=False)
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(payload)                 # 一次写：不再逐 token 调用
 
@@ -427,6 +429,8 @@ class BaseJsonModel:
           旧实现找不到方法也照样把 `_version` 抬上去，数据"看起来迁过了"其实没有
         - 任一步抛错 → `MigrationFailed`，版本与文件都保持原样
         """
+        if type(target_version) is not int or target_version <= 0:
+            raise ValueError(f"target_version must be a positive integer: {target_version!r}")
         current = self.version
         if current >= target_version:
             return
@@ -466,7 +470,7 @@ class BaseJsonModel:
         steps = []
         for from_v in range(current, target):
             method = getattr(self, f"_migrate_v{from_v}_to_v{from_v + 1}", None)
-            if method is None:
+            if method is None or not callable(method):
                 raise MigrationUnavailable(
                     f"{type(self).__name__} 缺少 v{from_v}→v{from_v + 1} 的迁移实现，"
                     f"拒绝把版本抬到 v{target}（数据未改动）")

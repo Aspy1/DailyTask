@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from src.models.base import BaseJsonModel, next_id
+from src.models.course import schedule_date
 
 if TYPE_CHECKING:
     from src.models.inventory import InventoryModel
@@ -31,7 +32,14 @@ class HabitModel(BaseJsonModel):
     @property
     def _habit_by_id(self) -> dict[str, dict]:
         # habits 暴露可变列表；动态构建映射，避免外部改动 id 后留下过期索引。
-        return {h["id"]: h for h in self.habits if h.get("id")}
+        index: dict[str, dict] = {}
+        for habit in self.habits:
+            if not isinstance(habit, dict):
+                continue
+            habit_id = habit.get("id")
+            if isinstance(habit_id, str) and habit_id:
+                index[habit_id] = habit
+        return index
 
     @property
     def habits(self) -> list[dict]:
@@ -49,20 +57,22 @@ class HabitModel(BaseJsonModel):
         for field, expected_type in (
             ("schedule", dict), ("attached_tasks", list), ("canceled_on", list),
         ):
-            if field in habit and not isinstance(habit[field], expected_type):
+            if habit.get(field) is not None and not isinstance(habit[field], expected_type):
                 raise TypeError(f"{field} must be a {expected_type.__name__}")
         habits = self._data.setdefault("habits", [])
         hid = habit.get("id") or next_id("h", (h.get("id", "") for h in habits))
         habit["id"] = hid
-        habit.setdefault("streak", 0)
-        habit.setdefault("longest_streak", 0)
-        habit.setdefault("remind_enabled", True)
-        habit.setdefault("reminder_time", "")
-        habit.setdefault("duration_minutes", 30)
-        habit.setdefault("attached_tasks", [])
-        habit.setdefault("schedule", {"type": "interval", "value": 1, "unit": "day"})
-        habit.setdefault("postpone_until", None)
-        habit.setdefault("canceled_on", [])
+        for field, default in (
+            ("streak", 0), ("longest_streak", 0), ("remind_enabled", True),
+            ("reminder_time", ""), ("duration_minutes", 30), ("attached_tasks", []),
+            ("schedule", {"type": "interval", "value": 1, "unit": "day"}),
+            ("postpone_until", None), ("canceled_on", []),
+        ):
+            if habit.get(field) is None:
+                habit[field] = default
+        duration = habit.get("duration_minutes")
+        if type(duration) is not int or duration <= 0:
+            raise ValueError("duration_minutes must be a positive integer")
         habit.setdefault("created_at", datetime.now().isoformat())
         habits.append(habit)
         return hid
@@ -82,7 +92,7 @@ class HabitModel(BaseJsonModel):
 
     def cancel_today(self, habit_id: str) -> bool:
         """Cancel today's instance of a habit."""
-        today = date.today().isoformat()
+        today = schedule_date().isoformat()
         habit = self._habit_by_id.get(habit_id)
         if habit:
             canceled = habit.setdefault("canceled_on", [])
@@ -96,7 +106,7 @@ class HabitModel(BaseJsonModel):
         if not habit:
             return False
 
-        today = date.today()
+        today = schedule_date()
         today_str = today.isoformat()
 
         postponed = self._check_postponed(habit, today_str)
@@ -144,22 +154,30 @@ class HabitModel(BaseJsonModel):
         """按 schedule.type（weekly/monthly/interval/daily）判定今天是否激活。"""
         st = schedule.get("type", "daily")
         if st == "weekly":
-            days = schedule.get("days", [])
+            days = schedule.get("days")
+            if not isinstance(days, (list, tuple)):
+                return False
             return today.isoweekday() in days
         if st == "monthly":
-            # 本月已完成次数未达配额才激活。注意 logs 是**两层**结构
-            # （`logs[日期][habit_id] = {completed: ...}`），顶层键是日期不是 habit_id。
-            this_month = today.strftime("%Y-%m")
-            done = sum(
-                1
-                for day_str, day_log in self.logs.items()
-                if day_str[:7] == this_month and day_log.get(habit_id, {}).get("completed")
-            )
-            return done < schedule.get("value", 4)
+            return self._monthly_remaining(habit_id, schedule, today)
         if st == "interval":
             return self._is_active_by_interval(schedule, today)
         # daily — always active
         return True
+
+    def _monthly_remaining(self, habit_id: str, schedule: dict, today: date) -> bool:
+        """本月已完成次数未达配额才激活（logs 是 `logs[日期][habit_id]` 两层）。"""
+        this_month = today.strftime("%Y-%m")
+        done = sum(
+            1
+            for day_str, day_log in self.logs.items()
+            if isinstance(day_log, dict) and day_str[:7] == this_month
+            and isinstance(day_log.get(habit_id), dict)
+            and day_log[habit_id].get("completed") is True
+        )
+        quota = schedule.get("value", 4)
+        quota = quota if type(quota) is int and quota >= 0 else 4
+        return done < quota
 
     @staticmethod
     def _is_active_by_interval(schedule: dict, today: date) -> bool:
@@ -182,7 +200,8 @@ class HabitModel(BaseJsonModel):
 
     def get_pending_today(self) -> list[dict]:
         return [h for h in self.habits
-                if h.get("id") and self.is_active_today(h["id"]) and not self.is_done_today(h["id"])]
+                if isinstance(h, dict) and isinstance(h.get("id"), str) and h["id"]
+                and self.is_active_today(h["id"]) and not self.is_done_today(h["id"])]
 
     @staticmethod
     def _validate_template_timing(template: dict) -> None:
@@ -225,7 +244,7 @@ class HabitModel(BaseJsonModel):
                         "priority": "medium",
                         "tags": ["附加事项", habit.get("name", "")],
                     })
-        today = date.today().isoformat()
+        today = schedule_date().isoformat()
         logs = self._data.setdefault("logs", {})
         day_log = logs.setdefault(today, {})
         day_log[habit_id] = {
@@ -246,15 +265,17 @@ class HabitModel(BaseJsonModel):
                 habit["longest_streak"] = streak
 
     def is_done_today(self, habit_id: str) -> bool:
-        today = date.today().isoformat()
+        if habit_id not in self._habit_by_id:
+            return False
+        today = schedule_date().isoformat()
         day_log = self.logs.get(today, {})
         entry = day_log.get(habit_id, {})
-        return entry.get("completed", False)
+        return entry.get("completed") is True
 
     def delete_habit(self, habit_id: str) -> bool:
         habits = self._data.get("habits", [])
         for i, h in enumerate(habits):
-            if h.get("id") and h.get("id") == habit_id:
+            if isinstance(h, dict) and h.get("id") == habit_id:
                 habits.pop(i)
                 return True
         return False

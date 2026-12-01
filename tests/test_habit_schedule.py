@@ -7,11 +7,12 @@
 
 from datetime import date, timedelta
 
+from src.models.course import schedule_date
 from src.models.habit import HabitModel
 
 
 def _today() -> date:
-    return date.today()
+    return schedule_date()
 
 
 def test_daily_always_active(tmp_path) -> None:

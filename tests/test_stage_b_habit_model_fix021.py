@@ -157,9 +157,9 @@ def test_valid_template_timing_generates_attached_task(sandbox, timing) -> None:
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("schedule", None), ("schedule", []), ("schedule", "daily"),
-    ("attached_tasks", None), ("attached_tasks", {}), ("attached_tasks", "invalid"),
-    ("canceled_on", None), ("canceled_on", {}), ("canceled_on", "2026-11-28"),
+    ("schedule", []), ("schedule", "daily"),
+    ("attached_tasks", {}), ("attached_tasks", "invalid"),
+    ("canceled_on", {}), ("canceled_on", "2026-11-28"),
 ])
 def test_add_habit_rejects_invalid_container_fields_without_mutation(sandbox, field, value) -> None:
     model = HabitModel(sandbox / "habits.json")
