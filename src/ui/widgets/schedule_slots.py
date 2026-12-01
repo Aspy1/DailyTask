@@ -6,7 +6,16 @@
 ⚠ `add_habit_to_slots` 需要 `dm`（判断习惯今天是否活跃）—— 显式传进来。
 """
 
+from src.models.coerce import as_int
 from src.models.course import PERIOD_TIMES
+
+
+def _slot_int(value: object) -> int | None:
+    """有限整数；bool / 小数 / NaN / Inf / 乱码一律 None。"""
+    try:
+        return as_int(value)
+    except (ValueError, OverflowError):
+        return None
 
 
 def add_course_to_slots(slot_data: dict[int, list[dict]], course: dict) -> None:
@@ -15,17 +24,19 @@ def add_course_to_slots(slot_data: dict[int, list[dict]], course: dict) -> None:
     ⚠ 教室存在 `time_slots[].location`（AI 导入与课程弹窗都写在这里），
     旧实现只读 `course["location"]` → **日视图永远不显示教室**。
     """
-    for slot in course.get("time_slots", []):
+    slots = course.get("time_slots")
+    if not isinstance(slots, (list, tuple)):
+        return
+    for slot in slots:
+        if not isinstance(slot, dict):
+            continue
         location = str(slot.get("location") or course.get("location") or "")
-        try:
-            start = int(slot.get("start") or 0)
-            end = int(slot.get("end") or 0)
-        except (TypeError, ValueError):
+        start = _slot_int(slot.get("start"))
+        end = _slot_int(slot.get("end"))
+        if start is None or end is None or start < 1:
             continue            # 脏节次：跳过这一节，别让整页日程崩（复盘 401）
-        if start < 1:
-            continue            # 缺 start 也不能从 0 开始铺（会落到第 1 节）
         for s in range(start, end + 1):
-            if 1 <= s <= len(slot_data):
+            if s in slot_data:
                 slot_data[s].append({
                     "type": "course",
                     "course": course,
@@ -35,14 +46,10 @@ def add_course_to_slots(slot_data: dict[int, list[dict]], course: dict) -> None:
 
 def add_plan_to_slots(slot_data: dict[int, list[dict]], plan: dict) -> None:
     """把单条计划写入其时段。"""
-    ts = plan.get("time_slot", 0)
-    # ⚠ 脏数据（None / "3" / 3.7）会让范围比较抛 TypeError，整页刷新失败
-    # （2026-11-25 复盘 2002）。这里统一折成 int：字符串数字可用，其余按 0 丢弃。
-    try:
-        ts = int(ts) if not isinstance(ts, bool) else 0
-    except (TypeError, ValueError):
-        ts = 0
-    if 1 <= ts <= len(slot_data):
+    # ⚠ 脏数据（None / "3" / 3.7 / NaN）会让范围比较抛错或落到错节次
+    # （2026-11-25 复盘 2002）。字符串数字可用，其余按 0 丢弃。
+    ts = _slot_int(plan.get("time_slot")) or 0
+    if ts in slot_data:
         slot_data[ts].append({
             "type": "plan",
             "plan": plan,

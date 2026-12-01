@@ -5,15 +5,18 @@
 """
 
 from datetime import date
+from math import isfinite
 
 
 def as_int(value: object) -> int | None:
-    """宽松取整：`"5"` / `5.0` → 5；`None` / `"x"` → None。"""
+    """宽松取整：`"5"` / `5.0` → 5；`None` / `"x"` / `NaN` / `Inf` → None。"""
     if isinstance(value, bool):
         return None                  # True/False 不是数字（避免 int(True)=1）
     if isinstance(value, int):
         return value
     if isinstance(value, float):
+        if not isfinite(value):
+            return None              # int(nan/inf) 会抛 ValueError/OverflowError
         return int(value) if value == int(value) else None
     try:
         return int(str(value).strip())
