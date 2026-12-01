@@ -7,6 +7,7 @@ import time
 import uuid
 from datetime import date
 from typing import Any
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -69,6 +70,22 @@ def _strip_code_blocks(text: str) -> str:
 # 服务层沿用既有做法直接 emit 文案（与 `self.error.emit(str(e))` 一致）。
 _EMPTY_REPLY_NOTE = ("模型没有返回可执行内容（推理可能占满了输出预算）。"
                      "请重试，或提高设置里的 AI.max_tokens。")
+
+
+def _is_deepseek_provider(settings) -> bool:
+    return str(settings.get("AI", "provider", "deepseek") or "").strip().lower() == "deepseek"
+
+
+def _is_deepseek_endpoint(settings) -> bool:
+    """端点为空/DeepSeek 官方域名才允许查余额（自定义兼容端点一律不查）。"""
+    endpoint = str(settings.get("AI", "api_endpoint", "https://api.deepseek.com") or "").strip()
+    if not endpoint:
+        return True
+    try:
+        host = (urlsplit(endpoint).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "deepseek.com" or host.endswith(".deepseek.com")
 
 
 # ── Worker ─────────────────────────────────────────────────────
@@ -510,10 +527,13 @@ class AIService(QObject):
         cached = self._ds_balance_cache
         if cached and (now - cached.get("fetched_at", 0)) < 300:
             return cached.get("value", "")
-        # 余额是 DeepSeek 专属接口：换到其它 OpenAI 兼容端点（如 OpenCode Go）时
-        # 不要拿别的 key 去查 DeepSeek 余额（提示词里也就不会出现「余额」段）。
-        val = (deepseek.balance_text(self._settings.api_key)
-               if self._settings.get("AI", "provider", "deepseek") == "deepseek" else "")
+        # 余额是 DeepSeek 专属接口：provider 只是名称，端点可能被改成其它兼容服务。
+        # 只有"provider=deepseek 且端点确属 deepseek"才把 key 交给余额适配器。
+        if (_is_deepseek_provider(self._settings)
+                and _is_deepseek_endpoint(self._settings)):
+            val = deepseek.balance_text(self._settings.api_key)
+        else:
+            val = ""
         self._ds_balance_cache = {"value": val, "fetched_at": now}
         return val
 

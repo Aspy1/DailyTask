@@ -58,12 +58,58 @@ _TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _MAX_TEXT = 400
 
 # 命令里的敏感参数：`--notes "…"` / `--phone=…`。长键名优先，避免 `--note` 先吃掉 `--notes`。
-_PII_FLAGS = tuple(sorted(_PII_KEYS, key=len, reverse=True))
 # `--plans '[{"title":…,"note":"…"}]'` 这类 JSON 载荷里的备注字段
+_JSON_KEYS = tuple(sorted(_PII_KEYS | _SECRET_KEYS, key=len, reverse=True))
+# 兜底：JSON 解析失败时仍隐藏敏感键的标量值（字符串/数字/布尔/null）。
 _JSON_PII_RE = re.compile(
-    r'(?i)("(?:' + "|".join(re.escape(name) for name in _PII_FLAGS) + r')"\s*:\s*)'
-    r'"(?:[^"\\]|\\.)*"'
+    r'(?i)("(?:' + "|".join(re.escape(name) for name in _JSON_KEYS) + r')"\s*:\s*)'
+    r'("(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?)'
 )
+
+
+def _normalize_key(key: object) -> str:
+    """键名归一化：`API-Key` / `api-key` 与 `api_key` 同等对待。"""
+    return str(key).strip().lower().replace("-", "_")
+
+
+def _is_sensitive_key(key: object) -> bool:
+    name = _normalize_key(key)
+    return name in _PII_KEYS or name in _SECRET_KEYS
+
+
+def _redact_json_value(value: Any, depth: int = 0) -> Any:
+    """按 JSON 结构脱敏：敏感键的所有类型值都换掉，嵌套结构递归。"""
+    if depth > 8:
+        return REDACTED
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            name = _normalize_key(key)
+            if name in _SAFE_KEYS:
+                out[str(key)] = item
+            elif name in _PII_KEYS or name in _SECRET_KEYS:
+                out[str(key)] = REDACTED
+            else:
+                out[str(key)] = _redact_json_value(item, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_redact_json_value(item, depth + 1) for item in value]
+    if isinstance(value, str):
+        return _redact_text(value)
+    return value
+
+
+def _redact_json_payload(text: str) -> str | None:
+    """整段 JSON 载荷 → 结构化脱敏后的 JSON 文本；不是合法 JSON 返回 None。"""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    try:
+        payload = json.loads(stripped)
+    except (TypeError, ValueError):
+        return None
+    return json.dumps(_redact_json_value(payload), ensure_ascii=False,
+                      separators=(",", ":"))
 
 
 def _now() -> str:
@@ -93,7 +139,9 @@ def _redact_command_parts(parts: list[str]) -> list[str]:
             out.append(f"{flag}={REDACTED}" if separator else flag)
             hide_next = not separator
         else:
-            out.append(_JSON_PII_RE.sub(lambda match: f'{match.group(1)}"***"', part))
+            payload = _redact_json_payload(part)
+            out.append(payload if payload is not None
+                       else _JSON_PII_RE.sub(lambda match: f'{match.group(1)}"***"', part))
     return out
 
 
@@ -120,7 +168,7 @@ def user_summary(text: str) -> dict[str, Any]:
 
 def _redact_pair(key: object, item: Any, depth: int) -> Any:
     """单个字段的脱敏规则（键名 → 值）。"""
-    name = str(key).lower()
+    name = _normalize_key(key)
     if name in _SAFE_KEYS:
         return item
     if name in _PII_KEYS or name in _SECRET_KEYS:

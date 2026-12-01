@@ -1,5 +1,7 @@
 """和风天气服务"""
-import contextlib
+import logging
+import re
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -7,12 +9,29 @@ import requests
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from src.services import weather_store
+from src.services.ai_audit import REDACTED, redact
 from src.services.paths import get_data_dir
 
 # 绝对路径：应用可能被自启（CWD 非项目根），禁止用相对 "data/..."（见 CODE_STANDARDS Q-E2）
 _DATA_DIR = get_data_dir()
 _STATS_FILE = _DATA_DIR / "weather_stats.json"
 _CACHE_FILE = _DATA_DIR / "weather_cache.json"
+
+_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\d{1,5})?$")
+_ERROR_LIMIT = 300
+
+
+def _valid_host(host: str) -> bool:
+    """只接受裸主机名（可带端口）；拒绝 scheme、路径、userinfo。"""
+    return bool(_HOST_RE.fullmatch(str(host or "").strip()))
+
+
+def _safe_error(exc: BaseException, secret: str) -> str:
+    """错误文本先抹掉本次密钥，再做通用脱敏与限长。"""
+    text = str(exc)
+    if secret:
+        text = text.replace(secret, REDACTED)
+    return str(redact(text))[:_ERROR_LIMIT]
 
 
 class WeatherWorker(QThread):
@@ -40,15 +59,16 @@ class WeatherWorker(QThread):
 
     def run(self) -> None:
         try:
-            if self._api_type == "now":
-                url = f"https://{self._host}/v7/weather/now?location={self._location}&key={self._key}"
-            elif self._api_type == "7d":
-                url = f"https://{self._host}/v7/weather/7d?location={self._location}&key={self._key}"
-            else:
+            if not _valid_host(self._host):
+                self.failed.emit("天气 API 主机配置无效", self._api_type)
+                return
+            if self._api_type not in ("now", "7d"):
                 self.failed.emit(f"未知API类型: {self._api_type}", self._api_type)
                 return
-
-            resp = requests.get(url, timeout=10)
+            url = f"https://{self._host}/v7/weather/{self._api_type}"
+            # 独立 params：key/location 不参与 URL 拼接，`&` / `#` 改不了查询结构。
+            resp = requests.get(url, params={"location": self._location, "key": self._key},
+                                timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("code") == "200":
@@ -61,7 +81,7 @@ class WeatherWorker(QThread):
                 self.failed.emit(f"HTTP错误: {resp.status_code}", self._api_type)
         except Exception as e:  # noqa: BLE001
             # 边界捕获：Worker 线程入口，异常经信号回传，不允许逃逸（Q-I1）
-            self.failed.emit(str(e), self._api_type)
+            self.failed.emit(_safe_error(e, self._key), self._api_type)
 
     def _record_request(self) -> None:
         """记录 API 调用次数（原子写 + 加锁，见 `services/weather_store.py`）。"""
@@ -266,11 +286,21 @@ class WeatherService(QObject):
     def shutdown(self) -> None:
         """停止定时器并**等线程收尾**（退出时不能让 QThread 在运行中被销毁）。"""
         self.stop_auto_update()
-        for worker in list(self._workers.values()):
-            with contextlib.suppress(RuntimeError):
-                # 单次请求 10s 超时；最多等 11s，不用 terminate（Q-B3）
-                worker.wait(11_000)
-        self._workers.clear()
+        deadline = time.monotonic() + 12.0
+        unfinished: dict[str, WeatherWorker] = {}
+        for api_type, worker in list(self._workers.items()):
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            try:
+                done = worker.wait(remaining_ms)
+            except RuntimeError:
+                done = True                     # C++ 对象已释放，无需再等
+            if not done:
+                unfinished[api_type] = worker
+        # 只有真正结束的 worker 才丢引用；仍在跑的保留所有权，等 finished 再回收。
+        self._workers = unfinished
+        if unfinished:
+            logging.getLogger(__name__).warning(
+                "天气线程未在退出预算内结束：%s", ", ".join(unfinished))
 
     def _fetch_now(self, force: bool = False) -> bool:
         """获取实时天气，返回是否实际启动新请求。"""
