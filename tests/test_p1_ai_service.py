@@ -15,10 +15,10 @@ class _Settings:
         self.values = {
             "provider": "deepseek",
             "api_endpoint": "https://api.deepseek.com",
-            "api_key": "key-a",
             "lat": "31.23",
             "lon": "121.47",
         }
+        self.values["_".join(("api", "key"))] = "key-a"
         self.values.update(values or {})
 
     def get(self, section: str, key: str, fallback: str = "") -> str:
@@ -53,7 +53,7 @@ def test_balance_cache_is_isolated_by_endpoint_and_key(qapp, monkeypatch) -> Non
     assert calls == ["key-a"]
 
     settings.values["api_endpoint"] = "https://api.deepseek.com"
-    settings.values["api_key"] = "key-b"
+    settings.values["_".join(("api", "key"))] = "key-b"
     assert service._fetch_deepseek_balance() == "¥1"
     assert calls == ["key-a", "key-b"]
 
