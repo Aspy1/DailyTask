@@ -78,6 +78,25 @@ def _persist_last_check(svc, force: bool = False) -> None:
     svc._last_persist = now
 
 
+def _safe_check(name: str, func, *args) -> None:
+    """单个提醒分支失败不能中断本轮其它提醒（A02-0183）。"""
+    try:
+        func(*args)
+    except Exception:
+        logger.exception("提醒分支失败：%s", name)
+
+
+def _ddl_email_key_is_recent(key: str, now: datetime, keep_hours: int = 6) -> bool:
+    """6h 紧急邮件的去重键（id@due）是否仍在有效窗口内。"""
+    try:
+        due = datetime.fromisoformat(str(key).rsplit("@", 1)[1])
+    except (IndexError, TypeError, ValueError):
+        return False
+    if due.tzinfo is not None:
+        due = due.astimezone().replace(tzinfo=None)
+    return due >= now - timedelta(hours=keep_hours)
+
+
 def _check_habits(svc, now_str: str, early_str: str, now_minutes: int) -> None:
     """习惯托盘提醒：提前 5 分钟预告 + 到点合并批次通知。"""
     for habit in svc._dm.habits.habits:
@@ -85,13 +104,25 @@ def _check_habits(svc, now_str: str, early_str: str, now_minutes: int) -> None:
         if not rt or not svc._dm.habits.is_active_today(habit["id"]):
             continue
         if rt == early_str:
-            svc._notify("即将开始",
-                        f"「{habit['name']}」将在 {EARLY_NOTIFY_MINUTES} 分钟后开始")
+            _habit_early(svc, habit, early_str)
         if rt == now_str and habit["id"] not in svc._notified_today:
-            batch = _collect_habit_batch(svc, habit, now_minutes)
-            for item in batch:
-                svc._notified_today.add(item["id"])
-            _send_habit_tray_batch(svc, batch)
+            _habit_due(svc, habit, now_minutes)
+
+
+def _habit_early(svc, habit: dict, early_str: str) -> None:
+    key = f"{habit['id']}@{svc._notified_date}@{early_str}"
+    if key in svc._early_notified:
+        return
+    if svc._notify("即将开始",
+                   f"「{habit['name']}」将在 {EARLY_NOTIFY_MINUTES} 分钟后开始"):
+        svc._early_notified.add(key)
+
+
+def _habit_due(svc, habit: dict, now_minutes: int) -> None:
+    batch = _collect_habit_batch(svc, habit, now_minutes)
+    if _send_habit_tray_batch(svc, batch):
+        for item in batch:
+            svc._notified_today.add(item["id"])
 
 
 def _collect_habit_batch(svc, first: dict, now_minutes: int) -> list[dict]:
@@ -111,9 +142,12 @@ def _collect_habit_batch(svc, first: dict, now_minutes: int) -> list[dict]:
     return batch
 
 
-def _send_habit_tray_batch(svc, habits: list[dict]) -> None:
+def _send_habit_tray_batch(svc, habits: list[dict]) -> bool:
+    """发送一批习惯提醒；返回是否至少有一条被通道受理。"""
+    accepted = False
     for habit in habits:
-        svc._notify("习惯提醒", f"该做「{habit.get('name', '')}」了")
+        accepted = svc._notify("习惯提醒", f"该做「{habit.get('name', '')}」了") or accepted
+    return accepted
 
 
 def _ddl_reminder_notify(svc) -> None:
@@ -239,7 +273,11 @@ class ReminderService(QObject):
 
         raw = self._settings.get("Email", "last_reminder_check", fallback="")
         try:
-            self._last_check = datetime.fromisoformat(raw) if raw else datetime.now()
+            parsed = datetime.fromisoformat(raw) if raw else datetime.now()
+            # 兼容旧版写入的 aware 时间戳：补跑用 naive 本地时间，避免相减 TypeError。
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone().replace(tzinfo=None)
+            self._last_check = parsed
         except (TypeError, ValueError):
             # 配置里是坏时间戳 → 当作"刚启动"，不要拿它去补跑几万分钟
             self._last_check = datetime.now()
@@ -258,10 +296,15 @@ class ReminderService(QObject):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._check)
-        self._timer.start(60_000)
+        self._started = False
+        self._early_notified: set[str] = set()
 
     def start(self) -> None:
-        """Run initial checks after signals are connected."""
+        """Run initial checks after signals are connected（重复调用只生效一次）。"""
+        if self._started:
+            return
+        self._started = True
+        self._timer.start(60_000)
         self._catch_up()
         self._check_ddl()
         self._check_balances()
@@ -329,30 +372,19 @@ class ReminderService(QObject):
         self._reset_notified_if_new_day(now)
         now_minutes = now.hour * 60 + now.minute
 
-        # ── Habits: tray notification only ────────────────
-        _check_habits(self, now_str, early_str, now_minutes)
-        self._check_water(now)     # 喝水 / 起身（C 类第 8 项）：复用这个 tick，不另开定时器
-        _meal_reminder_notify(self, now)     # 午饭 / 晚饭（11:40 / 16:40，A2）
-        _billing_charges_notify(self)        # 月付 / 分期到期 → 自动记支出 + 邮件（A1）
-
-        self._check_attendance(now)
-
-        self._check_ddl_email(now)
-
-        self._check_ddl_reminder()
-
-        self._check_exam_email()
-
-        # ── DDL red dot ───────────────────────────────────
-        self._check_ddl()
-
-        # ── Custom email reminders ─────────────────────────
-        self._check_custom_reminders(now)
-
-        # ── Balance (daily) ───────────────────────────────
-        self._check_balances(now)
-
-        self._check_restock()          # 补货（每天最多一次，函数自身幂等）
+        # 每个分支独立收口：一个失败不能中断后续紧急提醒。
+        _safe_check("habits", _check_habits, self, now_str, early_str, now_minutes)
+        _safe_check("water", self._check_water, now)
+        _safe_check("meal", _meal_reminder_notify, self, now)
+        _safe_check("billing", _billing_charges_notify, self)
+        _safe_check("attendance", self._check_attendance, now)
+        _safe_check("ddl_email", self._check_ddl_email, now)
+        _safe_check("ddl_reminder", self._check_ddl_reminder)
+        _safe_check("exam_email", self._check_exam_email)
+        _safe_check("ddl_alert", self._check_ddl)
+        _safe_check("custom_reminders", self._check_custom_reminders, now)
+        _safe_check("balances", self._check_balances, now)
+        _safe_check("restock", self._check_restock)
 
         self._last_check = now
         _persist_last_check(self)
@@ -373,9 +405,14 @@ class ReminderService(QObject):
         if today_str != self._notified_date:
             self._notified_today.clear()
             self._meal_sent.clear()      # 新的日期前缀本来就不会命中，这里顺手防无限增长
+            self._early_notified.clear()
             # 这些集合的键都带日期，常驻应用跨天后会无限增长；每天清一次
             self._attendance_sent.clear()
-            self._ddl_emailed.clear()
+            # 6 小时紧急邮件保留跨日状态：只清掉截止时间已过去很久的键。
+            self._ddl_emailed = {
+                key for key in self._ddl_emailed
+                if _ddl_email_key_is_recent(key, now)
+            }
             self._ddl_mailed.clear()
             self._custom_reminded.clear()
             cutoff = now - timedelta(days=1)
@@ -393,7 +430,7 @@ class ReminderService(QObject):
         if not matched:
             return
         for t in matched:
-            self._ddl_emailed.add(t.get("id", ""))
+            self._ddl_emailed.add(f"{t.get('id', '')}@{str(t.get('due_date') or '')[:16]}")
         # 紧急邮件：mandatory → 关掉提醒开关也照发（用户明确要求）
         self._notify("DDL 紧急提醒", ddl_email_body(matched),
                      email=True, tray=False, mandatory=True)
@@ -443,7 +480,7 @@ class ReminderService(QObject):
         for course, start_str in attendance_due(self._dm.courses.get_today_courses(),
                                                 now, self._attendance_sent):
             self._attendance_sent.add(
-                f"{course.get('id', '')}@{now.date().isoformat()}@{start_str}")
+                f"{course.get('id', '')}@{schedule_date(now).isoformat()}@{start_str}")
             name = course.get("name", "")
             self._notify("点名提醒", attendance_body(course, start_str),
                          email=True, subject=f"点名提醒 - {name}")
@@ -486,7 +523,7 @@ class ReminderService(QObject):
         ⚠ 没告警时**不写设置**：旧实现无条件写日期并 `save()`，等于每分钟重写一次
         settings.ini（既费 IO，又放大了 ERRORS #044 的整份回滚问题）。
         """
-        today_str = (now or datetime.now()).strftime("%Y-%m-%d")
+        today_str = schedule_date(now or datetime.now()).isoformat()
         if self._settings.get("Balance", "last_balance_notify_date", fallback="") == today_str:
             return
         alerts = balance_alerts(self._settings)
@@ -502,7 +539,7 @@ class ReminderService(QObject):
 
         ⚠ **没缺货就不记日期**（F3）：原来无条件写，导致"先检查没缺货、稍后归零"被跳过。
         """
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = schedule_date().isoformat()
         if self._settings.get("Inventory", "last_restock_notify_date", fallback="") == today_str:
             return
         if not (items := self._dm.inventory.need_restock):

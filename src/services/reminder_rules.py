@@ -188,7 +188,8 @@ def ddl_email_due(pending: list[dict], now: datetime, sent: set[str]) -> list[di
     for t in pending:
         tid = t.get("id", "")
         due_str = t.get("due_date", "")
-        if not due_str or tid in sent:
+        key = f"{tid}@{str(due_str)[:16]}"
+        if not due_str or key in sent or tid in sent:
             continue
         due_dt = parse_notify_time(due_str)
         if due_dt is None:
