@@ -274,13 +274,13 @@ def test_quarantine_failure_blocks_writes(qapp, tmp_path, monkeypatch, sandbox) 
     replacements: list[tuple[Path, Path]] = []
 
     class _BoomOs:
-        """仅拦截 base 模块的 replace，其余 os 接口委托给真实模块。"""
+        """仅拦截 base 模块的 rename，其余 os 接口委托给真实模块。"""
 
         def __getattr__(self, name: str) -> object:
             return getattr(real_os, name)
 
         @staticmethod
-        def replace(source: Path, destination: Path) -> None:
+        def rename(source: Path, destination: Path) -> None:
             replacements.append((source, destination))
             raise OSError("模拟：改名失败（文件被占用）")
 

@@ -235,8 +235,11 @@ class SnapshotStore:
         with file_lock(self._index_file()), self._index_lock:
             items = self.list()
             items.append(snapshot)
-            self._prune(items)
+            pruned = self._prune(items)
             self._write_index(items)
+            # 索引替换成功后才删旧 blob：写失败时这些证据必须还在。
+            for old in pruned:
+                (self.root / old.blob).unlink(missing_ok=True)
         return snapshot
 
     def finalize(self, snapshot: Snapshot | None, receipt: dict | None = None) -> Snapshot | None:
@@ -320,13 +323,38 @@ class SnapshotStore:
             return {}
         return raw if isinstance(raw, dict) else {}
 
-    def _prune(self, items: list[Snapshot]) -> None:
-        """只保留最近 `keep` 条（更老的 blob 一起删掉，避免无限增长）。"""
-        over = items[:-self.keep] if len(items) > self.keep else []
-        for old in over:
-            (self.root / old.blob).unlink(missing_ok=True)
-        if over:
-            del items[:len(over)]
+    def _prune(self, items: list[Snapshot]) -> list[Snapshot]:
+        """只保留最近 `keep` 条；返回待删 blob 的快照（索引写成功后才删）。
+
+        在途（capture 后尚未 finalize）与待修复记录**不参与裁剪**：
+        删掉它们的 blob 会让正在执行的动作失去撤销凭据。
+        """
+        if len(items) <= self.keep:
+            return []
+        now = datetime.now(UTC)
+        keep_tail = items[-self.keep:]
+        prunable: list[Snapshot] = []
+        kept: list[Snapshot] = []
+        for snapshot in items[:-self.keep]:
+            if snapshot.pending_repair or self._in_flight(snapshot, now):
+                kept.append(snapshot)
+            else:
+                prunable.append(snapshot)
+        items[:] = kept + keep_tail
+        return prunable
+
+    @staticmethod
+    def _in_flight(snapshot: Snapshot, now: datetime, grace_s: int = 600) -> bool:
+        """没有写后指纹、且创建不久 → 认为动作还在执行，先不裁掉。"""
+        if snapshot.after_hash:
+            return False
+        try:
+            created = datetime.fromisoformat(snapshot.created_at)
+        except (TypeError, ValueError):
+            return True
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        return (now - created).total_seconds() < grace_s
 
     # ── 撤销 ──────────────────────────────────────────────
     def latest(self) -> Snapshot | None:

@@ -143,34 +143,39 @@ class BaseJsonModel:
     def _ensure_file(self) -> None:
         if not self.file_path.exists():
             self.file_path.parent.mkdir(parents=True, exist_ok=True)
-            # 必须**深拷贝**：DEFAULT_* 是模块级常量，浅拷贝会让所有实例共享同一个
-            # 嵌套 list/dict，一个实例 append 后，之后新建的实例（哪怕指向另一个数据
-            # 目录）会凭空多出这些条目（ERRORS #024）。
+            # 锁内二次确认：两个进程同时首次创建时，后到者不能再写默认模板
+            # 覆盖先写者的数据（P0 初建竞争）。
+            with file_lock(self.file_path):
+                if not self.file_path.exists():
+                    # 必须**深拷贝**：DEFAULT_* 是模块级常量，浅拷贝会让所有实例共享同一个
+                    # 嵌套 list/dict，一个实例 append 后，之后新建的实例（哪怕指向另一个数据
+                    # 目录）会凭空多出这些条目（ERRORS #024）。
+                    self._data = copy.deepcopy(self._default_data)
+                    self.atomic_write()
+                    self._disk_fingerprint = self._fingerprint(self._data)
+                    return
+        try:
+            self.load()
+        except DataCorrupted:
+            # 已留档（`load()` 干的）→ 用默认值继续，别让应用起不来。
+            # 现场路径记在 `recovered_from`，`DataManager` 会汇总进日志
             self._data = copy.deepcopy(self._default_data)
-            self.save()
-        else:
-            try:
-                self.load()
-            except DataCorrupted:
-                # 已留档（`load()` 干的）→ 用默认值继续，别让应用起不来。
-                # 现场路径记在 `recovered_from`，`DataManager` 会汇总进日志
-                self._data = copy.deepcopy(self._default_data)
-                self._disk_fingerprint = None
-                if self.recovered_from is None:
-                    # 留档**失败** → 损坏现场还在原地 → **不许**建替代文件
-                    # （否则一写就把现场毁了，审查 2026-10-17 #3）
-                    self._write_blocked = True
-                    logger.error("%s 损坏且留档失败，已禁止写入以免毁掉现场",
-                                 self.file_path.name)
-                else:
-                    self.save()
-            except Unreadable as e:
-                # **暂时**读不出来：现场是好的，绝不能留档，也不能覆盖它。
-                # 用默认值让应用起来，写入一律拒绝（等下一次轮询重试）。
-                self._data = copy.deepcopy(self._default_data)
-                self._disk_fingerprint = None
+            self._disk_fingerprint = None
+            if self.recovered_from is None:
+                # 留档**失败** → 损坏现场还在原地 → **不许**建替代文件
+                # （否则一写就把现场毁了，审查 2026-10-17 #3）
                 self._write_blocked = True
-                logger.warning("%s %s —— 暂用默认值，本次不写入", self.file_path.name, e)
+                logger.error("%s 损坏且留档失败，已禁止写入以免毁掉现场",
+                             self.file_path.name)
+            else:
+                self.save()
+        except Unreadable as e:
+            # **暂时**读不出来：现场是好的，绝不能留档，也不能覆盖它。
+            # 用默认值让应用起来，写入一律拒绝（等下一次轮询重试）。
+            self._data = copy.deepcopy(self._default_data)
+            self._disk_fingerprint = None
+            self._write_blocked = True
+            logger.warning("%s %s —— 暂用默认值，本次不写入", self.file_path.name, e)
 
     def load(self) -> dict[str, Any]:
         """读盘 → 分类处理（审计 2026-11-21 P1：五种状态必须分开）。
@@ -257,17 +262,25 @@ class BaseJsonModel:
         """把当前文件改名留档（**保留现场**）；**失败返回 None**。
 
         返回 None 时调用方必须拒绝写入 —— 现场还在原地，写替代文件等于毁掉它
-        （审查 2026-10-17 #3）。
+        （审查 2026-10-17 #3）。名称带微秒并排他改名，同一秒的两次损坏不会互相覆盖。
         """
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        keep = self.file_path.with_name(
-            f"{self.file_path.stem}.corrupt-{stamp}{self.file_path.suffix}")
-        try:
-            os.replace(self.file_path, keep)
-        except OSError:
-            logger.error("留档失败：%s", self.file_path, exc_info=True)
-            return None
-        return keep
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        for attempt in range(100):
+            suffix = f"-{attempt}" if attempt else ""
+            keep = self.file_path.with_name(
+                f"{self.file_path.stem}.corrupt-{stamp}{suffix}{self.file_path.suffix}")
+            if keep.exists():
+                continue
+            try:
+                os.rename(self.file_path, keep)   # Windows：目标存在会抛 FileExistsError
+            except FileExistsError:
+                continue
+            except OSError:
+                logger.error("留档失败：%s", self.file_path, exc_info=True)
+                return None
+            return keep
+        logger.error("留档名耗尽：%s", self.file_path)
+        return None
 
     def reload(self) -> None:
         """Re-read data from disk, discarding in-memory changes.

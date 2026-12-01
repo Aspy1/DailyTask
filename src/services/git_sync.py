@@ -60,6 +60,35 @@ def classify_sync(pushed: bool) -> str:
     return "pushed" if pushed else "up-to-date"
 
 
+def _status_paths(status_output: str) -> list[str]:
+    """解析 `git status --porcelain -z --no-renames` 的 NUL 记录。"""
+    paths: list[str] = []
+    for record in status_output.split("\0"):
+        if len(record) > 3 and record[2] == " ":
+            paths.append(record[3:])
+    return paths
+
+
+def scope_violations(status_output: str, tracked: set[str], data_rel: str) -> list[str]:
+    """状态里出现的路径是否都能归入同步清单（已跟踪的旧文件视为已批准）。
+
+    `.gitignore` 命中的文件不会出现在 `git status` 里，所以这里只拦"新增的、
+    既不在清单也没被忽略"的文件 —— 它们才可能把未知内容悄悄推上去。
+    """
+    prefix = "" if data_rel in ("", ".") else data_rel.rstrip("/") + "/"
+    violations: set[str] = set()
+    for path in _status_paths(status_output):
+        if prefix and not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        if rel in tracked or rel in DATA_FILES:
+            continue
+        if rel.split("/")[0] in DATA_DIRS:
+            continue
+        violations.add(rel)
+    return sorted(violations)
+
+
 class _GitWorker(QThread):
     """git add/commit/push 子进程。
 
@@ -131,11 +160,35 @@ class GitSync(QObject):
         self._sync(manual=True)
 
     def _data_rel(self) -> str:
-        """数据目录相对仓库根的路径（通常是 `data`）。"""
+        """数据目录相对仓库根的路径（通常是 `data`）；不在仓库内返回空串。"""
         try:
             return self._data_dir.relative_to(self._repo).as_posix()
-        except ValueError:                      # 数据目录不在仓库里 → 退回目录名
-            return self._data_dir.name
+        except ValueError:
+            return ""
+
+    def _scope_violations(self, data_rel: str) -> list[str] | None:
+        """同步前核对：`git status` 里不能出现清单外的新文件；无法核对返回 None。"""
+        def _run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(  # noqa: S603 — 参数为列表，无 shell
+                ["git", *args],  # noqa: S607 — PATH 上的 git 是应用依赖
+                cwd=self._repo, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=15, check=False)
+
+        try:
+            status = _run("status", "--porcelain", "-z", "--no-renames",
+                          "--untracked-files=all", "--", data_rel)
+            tracked_result = _run("ls-files", "-z", "--", data_rel)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning("无法核对同步范围", exc_info=True)
+            return None
+        if status.returncode != 0 or tracked_result.returncode != 0:
+            logger.warning("git 范围检查失败：%s", status.stderr or tracked_result.stderr)
+            return None
+        tracked = set(tracked_result.stdout.split("\0"))
+        tracked.discard("")
+        prefix = "" if data_rel in ("", ".") else data_rel.rstrip("/") + "/"
+        tracked_rel = {path[len(prefix):] for path in tracked if path.startswith(prefix)}
+        return scope_violations(status.stdout, tracked_rel, data_rel)
 
     def _sync(self, manual: bool = False) -> None:
         if not (self._repo / ".git").exists():
@@ -145,9 +198,23 @@ class GitSync(QObject):
             self._debounce.start()
             return
 
+        data_rel = self._data_rel()
+        if not data_rel:
+            self.sync_status.emit("error: 数据目录不在 git 仓库内，拒绝同步")
+            return
+        violations = self._scope_violations(data_rel)
+        if violations is None:
+            self.sync_status.emit("error: 无法核对同步范围，已取消本次同步")
+            return
+        if violations:
+            self.sync_status.emit(
+                "error: 同步范围外文件：" + ", ".join(violations[:3])
+                + (" 等" if len(violations) > 3 else ""))
+            return
+
         self.sync_status.emit("syncing")
         message = "data: manual sync [skip ci]" if manual else "data: auto-sync [skip ci]"
-        cmds = build_sync_commands(self._data_rel(), message)
+        cmds = build_sync_commands(data_rel, message)
         self._worker = _GitWorker(self._repo, cmds, self)
         self._worker.done.connect(self._on_done)
         # 回收连基类 QThread.finished（结果信号发出时线程还没结束）

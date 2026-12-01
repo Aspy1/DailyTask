@@ -186,10 +186,14 @@ def _billing_charges_notify(svc) -> None:
 
 
 def _commit_billing_expense(expenses, key: str, amount: float, note: str, today: date) -> bool:
-    expenses.ensure_charge(key, amount=amount, note=note, day=today.isoformat())
+    added = expenses.ensure_charge(key, amount=amount, note=note, day=today.isoformat())
+    new_record = expenses.records[-1] if added and expenses.records else None
     if _save_billing_model(expenses):
         return True
-    expenses.records[:] = [record for record in expenses.records if record.get("billing_key") != key]
+    # 只撤销**本次新增**的那条：同键的既有记录或并发写入不能一起删。
+    if new_record is not None:
+        expenses.records[:] = [record for record in expenses.records
+                               if record is not new_record]
     return False
 
 
@@ -520,17 +524,23 @@ class ReminderService(QObject):
             reminders, now, now - timedelta(minutes=5))
         for r in to_fire:
             rid = r.get("id", "")
-            self._fire_custom_reminder(r, rid)
-            to_delete.append(rid)
+            # 只有通道真的受理（未被总开关拦下）才消费这条提醒；
+            # 开关关着时保留，打开后仍能补发。
+            if self._fire_custom_reminder(r, rid):
+                to_delete.append(rid)
         expired_custom_reminder_ids(reminders, now, to_delete)
 
         if to_delete:
-            for rid in to_delete:
+            snapshot = list(reminders)
+            for rid in set(to_delete):
                 self._dm.daily_logs.delete_reminder(rid)
-            self._dm.daily_logs.save()
+            if not self._dm.daily_logs.save():
+                # 保存失败：恢复内存里的提醒，下一轮还能重试。
+                reminders[:] = snapshot
+                logger.warning("自定义提醒清理未能落盘，已恢复内存列表")
 
-    def _fire_custom_reminder(self, reminder: dict, rid: str) -> None:
-        """发送一条自定义提醒（邮件 + 托盘）并登记为已提醒。"""
+    def _fire_custom_reminder(self, reminder: dict, rid: str) -> bool:
+        """发送一条自定义提醒（邮件 + 托盘）并登记为已提醒；返回是否已被受理。"""
         logger.info("Firing custom reminder %s: %s at %s",
                     rid, reminder.get("item_name", ""), reminder.get("notify_time", ""))
         item_name = reminder.get("item_name", "")
@@ -539,9 +549,11 @@ class ReminderService(QObject):
         type_names = {"course": "课程", "plan": "计划", "habit": "习惯"}
         type_name = type_names.get(item_type, item_type)
         body = f"「{item_name}」\n日期: {item_date}\n类型: {type_name}"
-        self._notify("日程提醒", f"「{item_name}」", email=True,
-                     subject=f"日程提醒 - {item_name}", email_body=body)
-        self._custom_reminded.add(rid)
+        accepted = self._notify("日程提醒", f"「{item_name}」", email=True,
+                                subject=f"日程提醒 - {item_name}", email_body=body)
+        if accepted:
+            self._custom_reminded.add(rid)
+        return accepted
 
     # ── Notifier（所有提醒的唯一出口）────────────────────
 
