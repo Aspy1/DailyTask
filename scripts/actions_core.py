@@ -93,7 +93,7 @@ def load(name) -> dict:
     if not p.exists():
         # ⚠ 缺失也要**记一笔**（指纹记 None）：否则"读缺失文件 → 切学期 / 别人先建了它 →
         # 保存"会绕过路径与状态检查，把别人的数据覆盖掉（审查 2026-10-17 第四轮 #1）
-        _LOADED[_load_key(name)] = (str(p), None)
+        _loaded()[_load_key(name)] = (str(p), None)
         return {}
     try:
         with open(p, encoding='utf-8') as f:
@@ -108,7 +108,7 @@ def load(name) -> dict:
     # 记下"**哪个文件** + 那时的内容指纹"：`save()` 必须用同一组 ——
     # 只记指纹不够：`save()` 会**重新解析**当前学期，切学期后就会把旧学期的快照
     # 写进新学期（审查 2026-10-17 第三轮 #1）。
-    _LOADED[_load_key(name)] = (str(p), fingerprint(data))
+    _loaded()[_load_key(name)] = (str(p), fingerprint(data))
     return data
 
 
@@ -119,9 +119,22 @@ def _load_key(name: str) -> tuple[str, str]:
     return str(DATA), name
 
 
-# 载入时的 (目标路径, 内容指纹)，按 (数据目录, 文件名) 记 —— `save()` 用它判断
-# "这份数据在我手上期间，目标文件变了没 / 内容被改过没"
-_LOADED: dict[tuple[str, str], tuple[str, str]] = {}
+# 载入时的 (目标路径, 内容指纹)，按线程记 —— 两个线程各自 load 同一文件时，
+# 不能共用"最后写入者"的基准，否则 T1 会拿 T2 的基准通过检查并覆盖 T2 的提交。
+_LOADED = threading.local()
+
+
+def _loaded() -> dict[tuple[str, str], tuple[str, str]]:
+    mapping = getattr(_LOADED, "mapping", None)
+    if mapping is None:
+        mapping = {}
+        _LOADED.mapping = mapping
+    return mapping
+
+
+def reset_thread_baselines() -> None:
+    """清空当前线程的载入基准（每条命令/每个请求结束时调用，避免跨命令串状态）。"""
+    _LOADED.mapping = {}
 
 
 def _disk_fingerprint(p: Path) -> str | None:
@@ -204,7 +217,7 @@ def save(name, obj, *, operation: str = "") -> None:
     obj.setdefault("_version", _schema_version(name))
     operation_id = uuid.uuid4().hex[:12]
     with file_lock(p):
-        seen = _LOADED.get(_load_key(name))
+        seen = _loaded().get(_load_key(name))
         if seen is not None:
             recorded, recorded_fp = seen
             if str(p) != recorded:
@@ -237,7 +250,7 @@ def save(name, obj, *, operation: str = "") -> None:
             tmp.unlink(missing_ok=True)
         # 回执必须在**锁内**产生：锁外读盘可能就是别人的版本了
         _record_receipt(name, p, obj, before_doc, before_sha, operation_id, operation)
-        _LOADED[_load_key(name)] = (str(p), fingerprint(obj))
+        _loaded()[_load_key(name)] = (str(p), fingerprint(obj))
 
 
 def _record_receipt(name, p: Path, obj: dict, before_doc: dict, before_sha: str,
@@ -269,7 +282,7 @@ def forget_loaded(name: str) -> None:
     """
     from scripts import actions_receipt
 
-    _LOADED.pop(_load_key(name), None)
+    _loaded().pop(_load_key(name), None)
     actions_receipt.clear(DATA, name)
 
 

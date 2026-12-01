@@ -615,7 +615,7 @@ def run_argv_in_process(argv: list[str]) -> str:
     `sys.stdout`（Q-B4）。两个线程同时执行命令，各自拿到自己的输出。
     参数校验在 handler **之前**：非法输入只回 `ERROR ...`，**一个字节都不写**。
     """
-    from scripts.actions_core import capture_output
+    from scripts.actions_core import capture_output, reset_thread_baselines
     from scripts.actions_receipt import RECEIPT_FLAG, pack, reset
 
     with_receipt = argv[:1] == [RECEIPT_FLAG]
@@ -625,9 +625,13 @@ def run_argv_in_process(argv: list[str]) -> str:
     if not argv:
         return "ERROR: empty command"
 
-    with capture_output() as buf:
-        _run_argv(argv)
-    output = buf.getvalue().strip()
+    try:
+        with capture_output() as buf:
+            _run_argv(argv)
+        output = buf.getvalue().strip()
+    finally:
+        # 每条命令独立：基准不能泄漏到下一条（也可能换线程）。
+        reset_thread_baselines()
     return pack(output) if with_receipt else output
 
 
