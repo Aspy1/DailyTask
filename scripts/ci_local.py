@@ -32,6 +32,8 @@ def _steps(with_audit: bool = True, commit_msg_file: str | None = None) -> list[
         ("公开入口", [PY, "scripts/check_public_api.py", "--strict",
                     "--policy", "scripts/public_api_policy.json",
                     "--baseline", "scripts/public_api_baseline.json"]),
+        ("重复代码", [PY, "scripts/check_duplicate_code.py", "--strict",
+                  "--baseline", "scripts/duplicate_code_baseline.json"]),
         ("ruff", [PY, "-m", "ruff", "check", "main.py", "src", "scripts", "plugins", "tests"]),
         ("UI 令牌门禁", [PY, "scripts/check_ui_tokens.py", "--strict", "--check-px"]),
         ("工程规范门禁", [PY, "scripts/check_quality.py", "--strict"]),
