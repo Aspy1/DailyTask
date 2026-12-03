@@ -137,7 +137,9 @@ class DataManager(QObject):
         """切换当前学期：改指针 → **重定向**按学期的模型 → 通知界面刷新。"""
         if not self.semesters.set_current_semester(semester_id):
             return False
-        self.semesters.save()
+        if not self.semesters.save():
+            logger.error("切换学期失败：注册表未能落盘，保持原学期")
+            return False
         self._bind_semester_models()
         self._capture_mtimes()
         logger.info("已切换学期：%s", semester_id)
@@ -281,14 +283,22 @@ class DataManager(QObject):
         logger.warning("%s 保存被拒：磁盘内容已被外部改动（我方版本存 %s）", name, path)
         self.save_conflict.emit(name, str(path))
 
-    def save_all(self) -> None:
-        """**无条件**落盘全部模型（勿漏 exams/inventory —— ERRORS #026）。
+    def save_all(self) -> bool:
+        """**无条件**落盘全部模型；返回是否全部成功。
 
         ⚠ 退出 / 重启**不要**用这个（会覆盖外部改动）→ 用 `flush_on_exit()`。
         保留它是给"明确知道没有外部写入"的场合：测试与 `acceptance_check.py`。
         """
-        for model, _name in self._models():
-            model.save()
+        all_ok = True
+        for model, name in self._models():
+            try:
+                if not model.save():
+                    all_ok = False
+                    logger.warning("保存模型失败：%s", name)
+            except Exception:
+                all_ok = False
+                logger.exception("保存模型异常：%s", name)
+        return all_ok
 
     def flush_on_exit(self) -> None:
         """退出 / 重启前落盘，但**不覆盖**别人改过的文件。
@@ -307,18 +317,21 @@ class DataManager(QObject):
           不一致（真实外部改动）/ 损坏 → `_report_conflict()` → 留副本 + 发信号；
           没有基线（`_disk_fingerprint is None`）→ 同样 fail-closed，禁止覆盖
         """
-        for model, _name in self._models():
-            if not model.file_path.exists():
+        for model, name in self._models():
+            try:
+                if not model.file_path.exists():
+                    model.save()
+                    continue
+                state, current = model._read_disk_state()
+                if state == "ok" and current == model._fingerprint(model.data):
+                    continue
+                if model._disk_fingerprint is None:
+                    # 没有基线就无法区分"自愈"与"外部改动" → 按冲突处理，禁止覆盖
+                    model._report_conflict()
+                    continue
                 model.save()
-                continue
-            state, current = model._read_disk_state()
-            if state == "ok" and current == model._fingerprint(model.data):
-                continue
-            if model._disk_fingerprint is None:
-                # 没有基线就无法区分"自愈"与"外部改动" → 按冲突处理，禁止覆盖
-                model._report_conflict()
-                continue
-            model.save()
+            except Exception:
+                logger.exception("退出保存异常：%s", name)
         self._capture_mtimes()
 
     def get_today_summary(self) -> dict:
