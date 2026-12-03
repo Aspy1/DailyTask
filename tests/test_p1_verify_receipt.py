@@ -14,7 +14,7 @@ def test_created_id_only_accepts_ok_operation_id() -> None:
 def test_check_passes_created_id_to_verifier(tmp_path, monkeypatch) -> None:
     seen: list[dict] = []
 
-    def verifier(_before, args, _data_dir):
+    def verifier(_before: dict, args: dict, _data_dir) -> tuple[str, str]:
         seen.append(args)
         return ai_verify.VERIFIED, "ok"
 
