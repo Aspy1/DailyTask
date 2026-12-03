@@ -40,6 +40,7 @@ from src.services.ai_verify_read import (
 from src.services.ai_verify_read import (
     read_semester_checked as _read_semester_checked,
 )
+from src.services.ai_verify_receipt import created_id as _created_id
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,9 @@ def check(command: str, before: dict, result: str, data_dir: Path) -> tuple[str,
     verifier = _CHECKS.get(operation)
     if verifier is None:
         return UNVERIFIED, "未验收（这条命令没有验收器）"
+    new_id = _created_id(operation, str(result))
+    if new_id:
+        args = {**args, "_created_id": new_id}
     if not data_dir:
         return UNVERIFIED, "未验收（读不到数据，没法核对）"
     if not before and operation not in _BEFORE_OPTIONAL:
